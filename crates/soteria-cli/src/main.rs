@@ -1,5 +1,7 @@
 //! Soteria CLI binary entrypoint wiring authoritative runtime, storage, provider, and Ratatui TUI.
 
+mod workbench_cli;
+
 use anyhow::{Context, Result};
 use clap::Parser;
 use soteria_core::events::{RuntimeEvent, StreamDeltaKind};
@@ -12,6 +14,7 @@ use soteria_tui::{RunTuiOptions, run_interactive_tui};
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::Arc;
+use workbench_cli::{WorkbenchCommand, run_workbench_subcommand};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -51,6 +54,10 @@ struct Cli {
     /// Disable terminal mouse capture
     #[arg(long = "no-mouse")]
     no_mouse: bool,
+
+    /// Deterministic zero-LLM workbench subcommands
+    #[command(subcommand)]
+    command: Option<WorkbenchCommand>,
 }
 
 #[tokio::main]
@@ -74,6 +81,15 @@ async fn main() -> Result<()> {
     let config_dir = cli.config_dir.unwrap_or_else(resolve_config_dir);
     let storage = StorageDb::open_in_dir(&config_dir)
         .with_context(|| format!("open storage DB in {}", config_dir.display()))?;
+
+    if let Some(subcmd) = cli.command {
+        let code = run_workbench_subcommand(subcmd, &storage).await?;
+        if code != 0 {
+            std::process::exit(code);
+        }
+        return Ok(());
+    }
+
     let prefs = storage.load_preferences().unwrap_or_default();
 
     let palette = cli
