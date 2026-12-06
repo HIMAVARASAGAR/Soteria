@@ -51,7 +51,9 @@ impl ToolRegistry {
             tools: vec![
                 Box::new(ReadFileTool),
                 Box::new(GlobTool),
+                Box::new(GrepTool),
                 Box::new(EditFileTool),
+                Box::new(WriteFileTool),
                 Box::new(BashTool),
             ],
         }
@@ -414,6 +416,170 @@ impl RuntimeTool for BashTool {
                 is_error: true,
                 summary: "Spawn failed".into(),
             },
+        }
+    }
+}
+
+pub struct WriteFileTool;
+
+#[async_trait]
+impl RuntimeTool for WriteFileTool {
+    fn name(&self) -> &'static str {
+        "Write"
+    }
+    fn description(&self) -> &'static str {
+        "Create or overwrite a text file inside the authorized workspace."
+    }
+    fn is_read_only(&self) -> bool {
+        false
+    }
+    fn input_schema(&self) -> Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "file_path": { "type": "string" },
+                "content": { "type": "string" }
+            },
+            "required": ["file_path", "content"]
+        })
+    }
+
+    async fn execute(
+        &self,
+        workspace_root: &Path,
+        input: &Value,
+        _cancel: CancellationToken,
+    ) -> ToolExecutionResult {
+        let Some(raw_path) = input
+            .get("file_path")
+            .or_else(|| input.get("path"))
+            .and_then(|v| v.as_str())
+        else {
+            return ToolExecutionResult {
+                output: "Missing `file_path`".into(),
+                is_error: true,
+                summary: "Missing file_path".into(),
+            };
+        };
+        let Some(content) = input.get("content").and_then(|v| v.as_str()) else {
+            return ToolExecutionResult {
+                output: "Missing `content`".into(),
+                is_error: true,
+                summary: "Missing content".into(),
+            };
+        };
+        let resolved = match ensure_contained_path(workspace_root, Path::new(raw_path)) {
+            Ok(p) => p,
+            Err(e) => {
+                return ToolExecutionResult {
+                    output: e.to_string(),
+                    is_error: true,
+                    summary: "Path blocked".into(),
+                };
+            }
+        };
+        if let Some(parent) = resolved.parent() {
+            let _ = tokio::fs::create_dir_all(parent).await;
+        }
+        match tokio::fs::write(&resolved, content).await {
+            Ok(()) => ToolExecutionResult {
+                output: format!("Wrote {} bytes to {raw_path}", content.len()),
+                is_error: false,
+                summary: format!("Wrote {raw_path}"),
+            },
+            Err(e) => ToolExecutionResult {
+                output: format!("Write failed: {e}"),
+                is_error: true,
+                summary: "Write failed".into(),
+            },
+        }
+    }
+}
+
+pub struct GrepTool;
+
+#[async_trait]
+impl RuntimeTool for GrepTool {
+    fn name(&self) -> &'static str {
+        "Grep"
+    }
+    fn description(&self) -> &'static str {
+        "Search workspace files for a regex pattern."
+    }
+    fn is_read_only(&self) -> bool {
+        true
+    }
+    fn input_schema(&self) -> Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "pattern": { "type": "string" }
+            },
+            "required": ["pattern"]
+        })
+    }
+
+    async fn execute(
+        &self,
+        workspace_root: &Path,
+        input: &Value,
+        _cancel: CancellationToken,
+    ) -> ToolExecutionResult {
+        let Some(pat) = input.get("pattern").and_then(|v| v.as_str()) else {
+            return ToolExecutionResult {
+                output: "Missing `pattern`".into(),
+                is_error: true,
+                summary: "Missing pattern".into(),
+            };
+        };
+        let re = match regex::Regex::new(pat) {
+            Ok(r) => r,
+            Err(e) => {
+                return ToolExecutionResult {
+                    output: format!("Invalid regex: {e}"),
+                    is_error: true,
+                    summary: "Invalid regex".into(),
+                };
+            }
+        };
+        let mut hits = Vec::new();
+        for entry in ignore::WalkBuilder::new(workspace_root)
+            .hidden(false)
+            .build()
+            .flatten()
+        {
+            if !entry.file_type().is_some_and(|ft| ft.is_file()) {
+                continue;
+            }
+            if entry.metadata().is_ok_and(|m| m.len() > 512 * 1024) {
+                continue;
+            }
+            let Ok(text) = std::fs::read_to_string(entry.path()) else {
+                continue;
+            };
+            let rel = entry
+                .path()
+                .strip_prefix(workspace_root)
+                .unwrap_or(entry.path())
+                .to_string_lossy()
+                .to_string();
+            for (idx, line) in text.lines().enumerate() {
+                if re.is_match(line) {
+                    hits.push(format!("{rel}:{}: {}", idx + 1, line.trim()));
+                    if hits.len() >= 100 {
+                        break;
+                    }
+                }
+            }
+            if hits.len() >= 100 {
+                break;
+            }
+        }
+        let count = hits.len();
+        ToolExecutionResult {
+            output: sanitize_terminal_text(&hits.join("\n")),
+            is_error: false,
+            summary: format!("{count} matches"),
         }
     }
 }

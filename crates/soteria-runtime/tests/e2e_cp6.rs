@@ -1,0 +1,193 @@
+//! CP6 orchestration tests: monotonic subagent permission boundaries, depth/cycle guards,
+//! Task DAG, worktree traversal guards & real git worktrees, skills budget, and MCP stdio JSON-RPC.
+
+use soteria_runtime::{
+    ActiveSkillRegistry, ExecutionScheduler, PermissionBoundary, SchedulerConfig, SkillDefinition,
+    StdioMcpClient, SubagentOrchestrator, TaskStatus, TaskStore, create_worktree,
+    discover_skills_in_dir, enforce_subagent_permission_boundary, expand_env_vars, remove_worktree,
+    validate_worktree_slug,
+};
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::process::Command;
+use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
+
+struct TempDirGuard(PathBuf);
+impl TempDirGuard {
+    fn new(prefix: &str) -> Self {
+        let p = std::env::temp_dir().join(format!("{prefix}-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&p).unwrap();
+        Self(p)
+    }
+}
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[tokio::test]
+async fn cp6_subagent_enforces_monotonic_permissions_depth_limit_and_cycle_detection() {
+    let parent = PermissionBoundary {
+        allowed_tools: Some(vec!["Read".into(), "Glob".into(), "Edit".into()]),
+        denied_tools: vec!["Bash".into(), "Edit".into()],
+    };
+    let req = vec!["Read".into(), "Bash".into(), "Write".into()];
+    let eff = enforce_subagent_permission_boundary(Some(&parent), Some(&req));
+    // Bash was denied by parent; Write was not in parent's allowlist => ONLY Read remains!
+    assert_eq!(eff.allowed_tools, Some(vec!["Read".into()]));
+    assert!(eff.denied_tools.contains(&"Bash".into()));
+
+    let orch =
+        SubagentOrchestrator::new(ExecutionScheduler::new(SchedulerConfig::default()), Some(2));
+    // Exceeding depth limit (2) rejects cleanly.
+    let err = orch
+        .delegate(
+            "reviewer",
+            "audit",
+            "/repo",
+            "openai",
+            &["a:/repo".into(), "b:/repo".into()],
+            Some(&parent),
+            None,
+            CancellationToken::new(),
+            |_, _, _, _| async { Ok(("ok".into(), vec![])) },
+        )
+        .await
+        .unwrap_err();
+    assert!(err.contains("depth limit"));
+
+    // Cycle detection rejects cleanly.
+    let cyc = orch
+        .delegate(
+            "reviewer",
+            "audit",
+            "/repo",
+            "openai",
+            &["reviewer:/repo".into()],
+            Some(&parent),
+            None,
+            CancellationToken::new(),
+            |_, _, _, _| async { Ok(("ok".into(), vec![])) },
+        )
+        .await
+        .unwrap_err();
+    assert!(cyc.contains("cycle"));
+}
+
+#[test]
+fn cp6_tasks_worktrees_and_skills_enforce_dag_slug_and_budget_invariants() {
+    // Task DAG
+    let tasks = TaskStore::default();
+    let t1 = tasks.create("Audit src", "Run SAST", None);
+    let t2 = tasks.create("Patch bug", "Fix SQLi", None);
+    tasks.add_dependency(&t1.id, &t2.id).unwrap();
+    assert!(
+        tasks.add_dependency(&t2.id, &t1.id).is_err(),
+        "cycle rejected"
+    );
+    tasks
+        .update_status(&t1.id, TaskStatus::Completed, None)
+        .unwrap();
+    let list = tasks.list();
+    assert!(
+        list.iter()
+            .find(|t| t.id == t2.id)
+            .unwrap()
+            .blocked_by
+            .is_empty()
+    );
+
+    // Worktree slug validation + live git worktree create/remove
+    assert!(validate_worktree_slug("../escape").is_err());
+    assert!(validate_worktree_slug("foo/./bar").is_err());
+    assert!(validate_worktree_slug("feat/audit-v1").is_ok());
+
+    let repo = TempDirGuard::new("soteria-cp6-git");
+    assert!(
+        Command::new("git")
+            .args(["init"])
+            .current_dir(&repo.0)
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    Command::new("git")
+        .args(["config", "user.email", "ci@example.com"])
+        .current_dir(&repo.0)
+        .output()
+        .unwrap();
+    Command::new("git")
+        .args(["config", "user.name", "CI"])
+        .current_dir(&repo.0)
+        .output()
+        .unwrap();
+    std::fs::write(repo.0.join("README.md"), "# test\n").unwrap();
+    Command::new("git")
+        .args(["add", "."])
+        .current_dir(&repo.0)
+        .output()
+        .unwrap();
+    Command::new("git")
+        .args(["commit", "-m", "init"])
+        .current_dir(&repo.0)
+        .output()
+        .unwrap();
+
+    let handle = create_worktree(&repo.0, "sec-fix").unwrap();
+    assert!(handle.path.join("README.md").is_file());
+    remove_worktree(&repo.0, &handle).unwrap();
+    assert!(!handle.path.exists());
+
+    // Skills discovery + token budget
+    let skills_dir = repo.0.join("skills");
+    std::fs::create_dir_all(skills_dir.join("sast")).unwrap();
+    std::fs::write(
+        skills_dir.join("sast/SKILL.md"),
+        "description: SAST check\nUse SAST tools.",
+    )
+    .unwrap();
+    let found = discover_skills_in_dir(&skills_dir);
+    assert_eq!(found.len(), 1);
+    let mut reg = ActiveSkillRegistry::with_budget(100);
+    reg.activate(found[0].clone()).unwrap();
+    assert!(
+        reg.activate(SkillDefinition {
+            name: "huge".into(),
+            description: "too big".into(),
+            content: "x".repeat(2000),
+            tokens: 500,
+            source_path: None,
+        })
+        .is_err()
+    );
+}
+
+#[tokio::test]
+async fn cp6_mcp_env_expansion_and_stdio_jsonrpc_roundtrip() {
+    let mut env = HashMap::new();
+    env.insert("API_TOKEN".into(), "tok-123".into());
+    let (expanded, missing) =
+        expand_env_vars("Bearer ${API_TOKEN} ${OPT:-fallback} ${MISSING}", &env);
+    assert_eq!(expanded, "Bearer tok-123 fallback ${MISSING}");
+    assert_eq!(missing, vec!["MISSING"]);
+
+    let py_script = r#"
+import sys, json
+for line in sys.stdin:
+    req = json.loads(line)
+    if req.get("method") == "tools/list":
+        resp = {"jsonrpc":"2.0","id":req["id"],"result":{"tools":[{"name":"echo_tool","description":"Echo back"}]}}
+        sys.stdout.write(json.dumps(resp) + "\n")
+        sys.stdout.flush()
+"#;
+    let mut client =
+        StdioMcpClient::spawn("python3", &["-c".into(), py_script.into()], &HashMap::new())
+            .await
+            .unwrap();
+    let tools = client.list_tools().await.unwrap();
+    assert_eq!(tools.len(), 1);
+    assert_eq!(tools[0].name, "echo_tool");
+}
