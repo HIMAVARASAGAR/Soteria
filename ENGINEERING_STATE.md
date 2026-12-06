@@ -1,19 +1,20 @@
 # Soteria Rust Engineering State
 
 ## Current Checkpoint
-**CP8 — Full Parity Audit, Differential Verification & Benchmarks (VERIFIED)** → Advancing to **CP9 — Final Release Qualification & Handover**
+**CP9 — Final Release Qualification & Migration Complete (VERIFIED)**
 
 ## Completed Work
-- **CP0**..**CP7** verified & committed (`13706f5`, `39bae25`, `719130f`, `2463e01`, `b1aae74`, `db151b1`, `b15eb80`, `da67798`).
-- **CP8**:
-  - Added CLI differential & security invariance test suite (`crates/soteria-cli/tests/differential_cp8.rs`): tests `capabilities --json`, fail-closed `-p` without implicit upstream gateway, SARIF 2.1.0 + secret masking + exit code `2` on CRITICAL findings vs `0` on clean directory, Markdown report rendering, SSRF metadata refusal, and round-trip JSON schema + WCAG contrast + legacy alias resolution across all 8 palettes.
-  - Audited all 14 `MIGRATION_LEDGER.md` rows against read-only `Soteria-integration` and documented exact scope boundaries and deferred secondary adapters cleanly.
-  - Executed release build & apples-to-apples benchmarks (`target/release/soteria` `14.38 MiB`, `6.49 ms` `--help` / `7.36 ms` `capabilities --json`, `7.80–12.89 MiB` RSS vs Node/TS `840.56 ms` / `622.28 ms` and `227–272 MiB` RSS).
+- **CP0** (`13706f5`): Independent 8-crate Cargo workspace & migration ledger.
+- **CP1** (`39bae25`): Vertical slice (Authoritative `RuntimeSession`, `ExecutionScheduler`, SQLite replay, OpenAI-compatible SSE, Trust/Approval Ratatui views, `Terminal.app` visual verification).
+- **CP2** (`719130f`): Multi-provider isolation (Anthropic, Gemini, GitHub Models, Mistral, Ollama), chunked `<think>` filter, error classification + `Retry-After` backoff, `ToolFailureLoopGuard`, SQLite `--resume`.
+- **CP3** (`2463e01`): Context governor + strict accounting invariants, FTS5 virtual conversation memory + SHA-256 blobs + corruption recovery, incremental repo intelligence & capability selection.
+- **CP4** (`b1aae74`): Async DNS SSRF protection, strict `ReadOnly` precedence over `allow` rules, fail-closed container/Seatbelt/bwrap builders, `UntrustedContentEnvelope` + secret redaction.
+- **CP5** (`db151b1`): Deterministic zero-LLM cybersecurity workbench (`capabilities`, `scan`, `inspect-url`, `inspect-artifact`, `inspect-log`, `report`, `evidence`), SARIF 2.1.0 + Markdown, remediation verification.
+- **CP6** (`b15eb80`): `SubagentOrchestrator` monotonic bounds, `TaskStore` DAG, `git worktree` manager, skill token budgets, stdio MCP JSON-RPC client, `Write` & `Grep` tools.
+- **CP7** (`da67798`): Full interactive Ratatui overlays (`CommandPalette`, `ThemeStudio` w/ live full-canvas preview & revert, `ContextInspector`, async `FindingsDrawer` w/ Rule/Match/Fix inspector, `CapabilitiesView`, `SessionPicker`, `DiffReview`, `ConfigDrawer`, `Help`, `!cmd` lane, `/` autocomplete).
+- **CP8** (`5b99d34`): CLI differential verification suite (`differential_cp8.rs`), honest ledger parity audit, and apples-to-apples Rust release vs read-only TS benchmarks.
+- **CP9**: Clean release packaging (`target/release/soteria`), full workspace verification, clean `Terminal.app` release launch check, and read-only TS worktree integrity audit.
 
-## Verification Results
-- **CP8 Cargo suite**: `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` (48/48 passed including 3 `differential_cp8` tests), `cargo build --release --workspace` PASS.
-
-## Next Implementation Steps (CP9)
-1. Verify clean read-only state across all 4 existing TS worktrees (`Soteria`, `Soteria-integration`, `Soteria-performance`, `Soteria-tui`).
-2. Run clean final release qualification (`target/release/soteria --help`, `capabilities --json`, clean `Terminal.app` release launch check, full test/clippy/fmt pass).
-3. Commit CP9 and deliver the final engineering report.
+## Qualification Criteria
+- Zero dependencies on Node.js, Bun, Ink, OpenTUI, JavaScript runtimes, or upstream `Soteria-*` worktrees at build or runtime.
+- Strict `cargo fmt --all --check`, `cargo check --workspace --all-targets`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, and `cargo build --release --workspace` passing with zero warnings and zero failures.
