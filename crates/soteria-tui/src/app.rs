@@ -34,6 +34,39 @@ pub enum ModalState {
         request: Box<StructuredApprovalRequest>,
         selected_idx: usize,
     },
+    CommandPalette {
+        query: String,
+        selected_idx: usize,
+    },
+    ThemeStudio {
+        saved_id: SoteriaPaletteId,
+        selected_idx: usize,
+        palettes: Vec<SoteriaPaletteId>,
+    },
+    ContextInspector {
+        report: soteria_workbench::ContextAccountingReport,
+    },
+    FindingsDrawer {
+        scan: soteria_workbench::UnifiedScanResult,
+        selected_idx: usize,
+    },
+    CapabilitiesView {
+        report: soteria_workbench::HostCapabilityReport,
+    },
+    SessionPicker {
+        sessions: Vec<soteria_storage::SessionRecord>,
+        selected_idx: usize,
+    },
+    ConfigDrawer {
+        filter: String,
+        searching: bool,
+        selected_idx: usize,
+    },
+    DiffReview {
+        changes: Vec<soteria_core::workbench::FileChangeRecord>,
+        selected_idx: usize,
+    },
+    HelpDrawer,
 }
 
 #[derive(Debug, Clone)]
@@ -94,6 +127,7 @@ pub struct AppStateSnapshot {
     pub focus: FocusTarget,
     pub modal: ModalState,
     pub last_tokens: Option<(u64, u64)>,
+    pub modal_tx: Option<tokio::sync::mpsc::UnboundedSender<ModalState>>,
 }
 
 pub struct RunTuiOptions {
@@ -116,6 +150,7 @@ pub async fn run_interactive_tui(
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| cwd_str.clone());
     let branch = detect_git_branch(&session.cwd);
+    let (modal_tx, mut modal_rx) = tokio::sync::mpsc::unbounded_channel::<ModalState>();
     let diag = session.diagnostics();
     let provider_label = diag.model.as_ref().map(|_| "configured".to_string());
 
@@ -141,6 +176,7 @@ pub async fn run_interactive_tui(
             ModalState::None
         },
         last_tokens: None,
+        modal_tx: Some(modal_tx),
     };
 
     let mut rx = session.subscribe();
@@ -167,6 +203,9 @@ pub async fn run_interactive_tui(
                 if let Ok(rt_ev) = ev {
                     apply_runtime_event(&mut state, rt_ev, &session);
                 }
+            }
+            Some(new_modal) = modal_rx.recv() => {
+                state.modal = new_modal;
             }
             term_ev = reader.next() => {
                 match term_ev {
@@ -385,7 +424,172 @@ fn handle_key_event(
             }
             return false;
         }
+        ModalState::CommandPalette {
+            query,
+            selected_idx,
+        } => {
+            let items = crate::overlays::filter_palette_commands(query);
+            match key.code {
+                KeyCode::Esc => state.modal = ModalState::None,
+                KeyCode::Up if !items.is_empty() => {
+                    *selected_idx = (*selected_idx + items.len() - 1) % items.len();
+                }
+                KeyCode::Down if !items.is_empty() => {
+                    *selected_idx = (*selected_idx + 1) % items.len();
+                }
+                KeyCode::Backspace => {
+                    query.pop();
+                    *selected_idx = 0;
+                }
+                KeyCode::Enter => {
+                    if let Some(entry) = items.get(*selected_idx) {
+                        let cmd = entry.slash.to_string();
+                        state.modal = ModalState::None;
+                        return handle_composer_submit(state, session, cmd);
+                    }
+                    state.modal = ModalState::None;
+                }
+                KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    query.push(c);
+                    *selected_idx = 0;
+                }
+                _ => {}
+            }
+            return false;
+        }
+        ModalState::ThemeStudio {
+            saved_id,
+            selected_idx,
+            palettes,
+        } => {
+            let len = palettes.len().max(1);
+            match key.code {
+                KeyCode::Up => {
+                    *selected_idx = (*selected_idx + len - 1) % len;
+                    let pid = palettes[*selected_idx];
+                    state.theme = RatatuiTheme::from_palette(pid, state.theme.no_color);
+                }
+                KeyCode::Down => {
+                    *selected_idx = (*selected_idx + 1) % len;
+                    let pid = palettes[*selected_idx];
+                    state.theme = RatatuiTheme::from_palette(pid, state.theme.no_color);
+                }
+                KeyCode::Enter => {
+                    let chosen = palettes[*selected_idx];
+                    state.theme = RatatuiTheme::from_palette(chosen, state.theme.no_color);
+                    if let Ok(mut prefs) = session.storage().load_preferences() {
+                        prefs.theme = Some(chosen);
+                        let _ = session.storage().save_preferences(&prefs);
+                    }
+                    state.modal = ModalState::None;
+                    state.transcript.push(TranscriptItem::SystemNotice {
+                        text: format!("Theme saved: {}", state.theme.name),
+                        is_error: false,
+                    });
+                }
+                KeyCode::Esc => {
+                    let revert = *saved_id;
+                    state.theme = RatatuiTheme::from_palette(revert, state.theme.no_color);
+                    state.modal = ModalState::None;
+                }
+                _ => {}
+            }
+            return false;
+        }
+        ModalState::ConfigDrawer {
+            filter,
+            searching,
+            selected_idx,
+        } => {
+            match key.code {
+                KeyCode::Esc => {
+                    if *searching || !filter.is_empty() {
+                        *searching = false;
+                        filter.clear();
+                        *selected_idx = 0;
+                    } else {
+                        state.modal = ModalState::None;
+                    }
+                }
+                KeyCode::Char('/') if !*searching => {
+                    *searching = true;
+                }
+                KeyCode::Backspace if *searching => {
+                    filter.pop();
+                    *selected_idx = 0;
+                }
+                KeyCode::Char(c)
+                    if *searching && !key.modifiers.contains(KeyModifiers::CONTROL) =>
+                {
+                    filter.push(c);
+                    *selected_idx = 0;
+                }
+                KeyCode::Up => {
+                    *selected_idx = (*selected_idx + 5) % 6;
+                }
+                KeyCode::Down => {
+                    *selected_idx = (*selected_idx + 1) % 6;
+                }
+                _ => {}
+            }
+            return false;
+        }
+        ModalState::FindingsDrawer { scan, selected_idx } => {
+            let len = scan.findings.len().clamp(1, 14);
+            match key.code {
+                KeyCode::Esc => state.modal = ModalState::None,
+                KeyCode::Up => *selected_idx = (*selected_idx + len - 1) % len,
+                KeyCode::Down => *selected_idx = (*selected_idx + 1) % len,
+                _ => {}
+            }
+            return false;
+        }
+        ModalState::SessionPicker {
+            sessions,
+            selected_idx,
+        } => {
+            let len = sessions.len().clamp(1, 12);
+            match key.code {
+                KeyCode::Esc => state.modal = ModalState::None,
+                KeyCode::Up => *selected_idx = (*selected_idx + len - 1) % len,
+                KeyCode::Down => *selected_idx = (*selected_idx + 1) % len,
+                KeyCode::Enter => {
+                    if let Some(rec) = sessions.get(*selected_idx) {
+                        state.transcript.push(TranscriptItem::SystemNotice {
+                            text: format!(
+                                "Selected session {} (run `soteria --resume {}` to attach full turn state).",
+                                &rec.id[..8.min(rec.id.len())],
+                                rec.id
+                            ),
+                            is_error: false,
+                        });
+                    }
+                    state.modal = ModalState::None;
+                }
+                _ => {}
+            }
+            return false;
+        }
+        ModalState::ContextInspector { .. }
+        | ModalState::CapabilitiesView { .. }
+        | ModalState::DiffReview { .. }
+        | ModalState::HelpDrawer => {
+            if matches!(key.code, KeyCode::Esc | KeyCode::Enter) {
+                state.modal = ModalState::None;
+            }
+            return false;
+        }
         ModalState::None => {}
+    }
+
+    if key.modifiers.contains(KeyModifiers::CONTROL)
+        && matches!(key.code, KeyCode::Char('p') | KeyCode::Char('P'))
+    {
+        state.modal = ModalState::CommandPalette {
+            query: String::new(),
+            selected_idx: 0,
+        };
+        return false;
     }
 
     if key.modifiers.contains(KeyModifiers::CONTROL)
@@ -459,7 +663,7 @@ fn handle_mouse_event(
                             session.resolve_permission(&request.id, choice);
                             state.modal = ModalState::None;
                         }
-                        ModalState::None => {}
+                        _ => state.modal = ModalState::None,
                     }
                     return;
                 }
@@ -552,14 +756,19 @@ fn handle_composer_submit(
         });
         return false;
     }
-    if let Some(arg) = text.strip_prefix("/theme") {
+    if text == "/themes" || text == "/theme" {
+        let all = SoteriaPaletteId::ALL.to_vec();
+        let idx = all.iter().position(|&p| p == state.theme.id).unwrap_or(0);
+        state.modal = ModalState::ThemeStudio {
+            saved_id: state.theme.id,
+            selected_idx: idx,
+            palettes: all,
+        };
+        return false;
+    }
+    if let Some(arg) = text.strip_prefix("/theme ") {
         let chosen = arg.trim();
-        if chosen.is_empty() {
-            state.transcript.push(TranscriptItem::SystemNotice {
-                text: "Available themes: lavender, obsidian, paper, midnight, ember, jade, dusk, retro. Usage: /theme paper".into(),
-                is_error: false,
-            });
-        } else if let Some(id) = SoteriaPaletteId::from_name_or_alias(chosen) {
+        if let Some(id) = SoteriaPaletteId::from_name_or_alias(chosen) {
             state.theme = RatatuiTheme::from_palette(id, state.theme.no_color);
             if let Ok(mut prefs) = session.storage().load_preferences() {
                 prefs.theme = Some(id);
@@ -577,11 +786,138 @@ fn handle_composer_submit(
         }
         return false;
     }
-    if text == "/help" {
+    if text == "/commands" {
+        state.modal = ModalState::CommandPalette {
+            query: String::new(),
+            selected_idx: 0,
+        };
+        return false;
+    }
+    if text == "/context" {
+        state.modal = ModalState::ContextInspector {
+            report: session.context_usage(),
+        };
+        return false;
+    }
+    if text == "/capabilities" {
+        state.modal = ModalState::CapabilitiesView {
+            report: soteria_workbench::probe_host_capabilities(),
+        };
+        return false;
+    }
+    if text == "/audit" || text == "/scan" {
         state.transcript.push(TranscriptItem::SystemNotice {
-            text: "CP1 controls: /theme <name>, /read-only, /clear, /exit · Ctrl+O details · Esc interrupt · Wheel scroll".into(),
+            text: "Running deterministic zero-LLM workbench security scan…".into(),
             is_error: false,
         });
+        let cwd = session.cwd.clone();
+        if let Some(mtx) = state.modal_tx.clone() {
+            tokio::spawn(async move {
+                if let Ok(scan) = soteria_workbench::run_deterministic_security_scan(
+                    &cwd,
+                    soteria_workbench::UnifiedScanMode::All,
+                    true,
+                )
+                .await
+                {
+                    let _ = mtx.send(ModalState::FindingsDrawer {
+                        scan,
+                        selected_idx: 0,
+                    });
+                }
+            });
+        }
+        return false;
+    }
+    if text == "/resume" {
+        let sessions = session
+            .storage()
+            .list_recent_sessions(25)
+            .unwrap_or_default();
+        state.modal = ModalState::SessionPicker {
+            sessions,
+            selected_idx: 0,
+        };
+        return false;
+    }
+    if text == "/config" {
+        state.modal = ModalState::ConfigDrawer {
+            filter: String::new(),
+            searching: false,
+            selected_idx: 0,
+        };
+        return false;
+    }
+    if text == "/diff" {
+        let changes = session.workbench_state().file_changes;
+        state.modal = ModalState::DiffReview {
+            changes,
+            selected_idx: 0,
+        };
+        return false;
+    }
+    if text == "/compact" {
+        let ok = session.compact_now(6);
+        state.transcript.push(TranscriptItem::SystemNotice {
+            text: if ok {
+                "Compacted older history into SQLite FTS5 virtual memory."
+            } else {
+                "Conversation too short to compact yet."
+            }
+            .into(),
+            is_error: false,
+        });
+        return false;
+    }
+    if let Some(shell_cmd) = text.strip_prefix('!') {
+        let trimmed = shell_cmd.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        if state.trust_mode != TrustMode::Trusted {
+            state.transcript.push(TranscriptItem::SystemNotice {
+                text: "Direct shell lane `!` is blocked in read-only / untrusted mode.".into(),
+                is_error: true,
+            });
+            return false;
+        }
+        let out = std::process::Command::new("/bin/sh")
+            .args(["-c", trimmed])
+            .current_dir(&session.cwd)
+            .output();
+        match out {
+            Ok(o) => {
+                let combined = format!(
+                    "{}{}",
+                    String::from_utf8_lossy(&o.stdout),
+                    String::from_utf8_lossy(&o.stderr)
+                );
+                let safe = soteria_core::redaction::sanitize_terminal_text(
+                    &soteria_core::redaction::redact_secrets(&combined),
+                );
+                state.transcript.push(TranscriptItem::SystemNotice {
+                    text: format!(
+                        "!{trimmed}\n{}",
+                        if safe.trim().is_empty() {
+                            "(ok)".into()
+                        } else {
+                            safe
+                        }
+                    ),
+                    is_error: !o.status.success(),
+                });
+            }
+            Err(e) => {
+                state.transcript.push(TranscriptItem::SystemNotice {
+                    text: format!("Shell execution failed: {e}"),
+                    is_error: true,
+                });
+            }
+        }
+        return false;
+    }
+    if text == "/help" {
+        state.modal = ModalState::HelpDrawer;
         return false;
     }
 

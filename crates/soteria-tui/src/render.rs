@@ -1,6 +1,7 @@
 //! Pure Ratatui rendering functions aligned to `soteria-design` SVGs (01, 02, 10, 13, 34).
 
 use crate::app::{AppStateSnapshot, FocusTarget, HitRegions, ModalState, TranscriptItem};
+use crate::overlays::{render_active_overlay, render_autocomplete_strip};
 use crate::theme::RatatuiTheme;
 use ratatui::{
     Frame,
@@ -42,6 +43,10 @@ pub fn render_app(frame: &mut Frame<'_>, state: &AppStateSnapshot, hits: &mut Hi
     render_composer(frame, root[2], state, theme, hits);
     render_footer(frame, root[3], state, theme);
 
+    if matches!(state.modal, ModalState::None) {
+        render_autocomplete_strip(frame, root[2], &state.input, theme);
+    }
+
     match &state.modal {
         ModalState::None => {}
         ModalState::TrustDialog { selected_idx } => {
@@ -53,6 +58,7 @@ pub fn render_app(frame: &mut Frame<'_>, state: &AppStateSnapshot, hits: &mut Hi
         } => {
             render_approval_modal(frame, area, request, *selected_idx, theme, hits);
         }
+        _ => render_active_overlay(frame, area, state, theme, hits),
     }
 }
 
@@ -65,6 +71,15 @@ fn render_header(
     let breadcrumb = match &state.modal {
         ModalState::TrustDialog { .. } => "Workspace / Trust",
         ModalState::Approval { .. } => "Execution / Approval",
+        ModalState::CommandPalette { .. } => "Commands",
+        ModalState::ThemeStudio { .. } => "Theme Studio",
+        ModalState::ContextInspector { .. } => "Context Inspector",
+        ModalState::FindingsDrawer { .. } => "Security / Audit",
+        ModalState::CapabilitiesView { .. } => "Capabilities",
+        ModalState::SessionPicker { .. } => "Sessions",
+        ModalState::ConfigDrawer { .. } => "Config",
+        ModalState::DiffReview { .. } => "Diff Review",
+        ModalState::HelpDrawer => "Help",
         ModalState::None => {
             if state.active_turn_spinner.is_some() {
                 "Conversation"
@@ -582,13 +597,16 @@ fn render_footer(
     let hints = match &state.modal {
         ModalState::TrustDialog { .. } => "Tab/←→ focus · Enter select · Esc cancel ",
         ModalState::Approval { .. } => "Tab/←→ choose · Enter confirm · Esc deny ",
+        ModalState::ThemeStudio { .. } => "↑↓ preview · Enter save · Esc revert ",
+        ModalState::ConfigDrawer { .. } => "/ filter · Esc clear/close ",
         ModalState::None => {
             if state.active_turn_spinner.is_some() {
                 "Esc interrupt · Ctrl+O details · Wheel scroll "
             } else {
-                "/theme <name> · Ctrl+O details · /exit "
+                "Ctrl+P commands · Ctrl+O details · /help "
             }
         }
+        _ => "↑↓ navigate · Enter select · Esc close ",
     };
 
     let row = Rect {
@@ -878,7 +896,7 @@ fn kv_line<'a>(
     ])
 }
 
-fn centered_rect(width: u16, height: u16, area: Rect) -> Rect {
+pub(crate) fn centered_rect(width: u16, height: u16, area: Rect) -> Rect {
     let x = area.x + area.width.saturating_sub(width) / 2;
     let y = area.y + area.height.saturating_sub(height) / 2;
     Rect {
@@ -889,7 +907,7 @@ fn centered_rect(width: u16, height: u16, area: Rect) -> Rect {
     }
 }
 
-fn truncate_chars(s: &str, max_chars: usize) -> String {
+pub(crate) fn truncate_chars(s: &str, max_chars: usize) -> String {
     if s.chars().count() <= max_chars {
         return s.to_string();
     }
