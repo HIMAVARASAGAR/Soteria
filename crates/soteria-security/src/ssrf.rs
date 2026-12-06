@@ -117,6 +117,50 @@ pub fn validate_public_http_url(
     Ok(parsed)
 }
 
+/// Validates a URL statically AND resolves DNS to ensure no returned address falls into blocked private/loopback/metadata space.
+pub async fn validate_public_http_url_with_dns(
+    raw_url: &str,
+    opts: &SsrfValidationOptions,
+) -> Result<(Url, Vec<std::net::SocketAddr>), String> {
+    let parsed = validate_public_http_url(raw_url, opts)?;
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| "URL missing host".to_string())?
+        .trim_matches(['[', ']']);
+    let port = parsed
+        .port_or_known_default()
+        .ok_or_else(|| "URL missing port".to_string())?;
+
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        if !opts.allow_private_or_loopback && is_strict_blocked_ip(ip) {
+            return Err(format!("Blocked IP address: {ip}"));
+        }
+        return Ok((parsed.clone(), vec![std::net::SocketAddr::new(ip, port)]));
+    }
+
+    let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host, port))
+        .await
+        .map_err(|e| format!("DNS resolution failed for {host}: {e}"))?
+        .collect();
+
+    if addrs.is_empty() {
+        return Err(format!("DNS returned no addresses for {host}"));
+    }
+
+    if !opts.allow_private_or_loopback {
+        for addr in &addrs {
+            if is_strict_blocked_ip(addr.ip()) {
+                return Err(format!(
+                    "DNS resolved host \"{host}\" to blocked private/loopback/metadata IP {}",
+                    addr.ip()
+                ));
+            }
+        }
+    }
+
+    Ok((parsed, addrs))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
