@@ -2625,6 +2625,7 @@ version = "0.19.0"
 dependencies = [
  "async-trait",
  "futures",
+ "regex",
  "reqwest",
  "serde",
  "serde_json",
@@ -2633,6 +2634,8 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tracing",
+ "url",
+ "uuid",
 ]
 
 [[package]]

@@ -4,7 +4,7 @@ use anyhow::{Context, Result};
 use clap::Parser;
 use soteria_core::events::{RuntimeEvent, StreamDeltaKind};
 use soteria_core::theme::SoteriaPaletteId;
-use soteria_providers::{OpenAiCompatibleAdapter, ProviderAdapter, ResolvedProviderConfig};
+use soteria_providers::{ProviderAdapter, ResolvedProviderConfig, build_provider_adapter};
 use soteria_runtime::AgentSessionRuntime;
 use soteria_security::trust::TrustMode;
 use soteria_storage::{StorageDb, resolve_config_dir};
@@ -43,6 +43,10 @@ struct Cli {
     /// Automatically accept workspace trust for this session (only with explicit flag)
     #[arg(long = "trust-accept")]
     trust_accept: bool,
+
+    /// Resume an existing session ID from local SQLite history
+    #[arg(long = "resume")]
+    resume: Option<String>,
 
     /// Disable terminal mouse capture
     #[arg(long = "no-mouse")]
@@ -93,17 +97,20 @@ async fn main() -> Result<()> {
 
     let provider_cfg = ResolvedProviderConfig::from_env();
     let provider: Option<Arc<dyn ProviderAdapter>> = match provider_cfg {
-        Some(cfg) => Some(Arc::new(
-            OpenAiCompatibleAdapter::from_config(&cfg)
-                .context("initialize HTTP provider client")?,
-        )),
+        Some(ref cfg) => Some(build_provider_adapter(cfg).context("initialize provider client")?),
         None => None,
     };
 
     let runtime = AgentSessionRuntime::new(storage);
-    let session = runtime
-        .create_session(&cwd, initial_trust, provider)
-        .map_err(|e| anyhow::anyhow!(e))?;
+    let session = if let Some(ref sid) = cli.resume {
+        runtime
+            .resume_session(sid, provider)
+            .map_err(|e| anyhow::anyhow!(e))?
+    } else {
+        runtime
+            .create_session(&cwd, initial_trust, provider)
+            .map_err(|e| anyhow::anyhow!(e))?
+    };
 
     if let Some(prompt) = cli.print {
         if session.diagnostics().model.is_none() {

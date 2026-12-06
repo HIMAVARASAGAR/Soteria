@@ -1,8 +1,13 @@
-//! Provider contracts, explicit configuration resolution, and normalized stream events.
+//! Provider contracts, explicit configuration resolution, factory, model discovery, and normalized stream events.
 
+use crate::anthropic::AnthropicAdapter;
+use crate::error_classify::{ClassifiedFailure, FailureCategory};
+use crate::gemini::GeminiAdapter;
+use crate::openai::OpenAiCompatibleAdapter;
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::sync::Arc;
 use thiserror::Error;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -14,6 +19,8 @@ pub enum ProviderKind {
     Anthropic,
     Gemini,
     Ollama,
+    GitHubModels,
+    Mistral,
     DeterministicOnly,
 }
 
@@ -24,6 +31,8 @@ impl ProviderKind {
             Self::Anthropic => "anthropic",
             Self::Gemini => "gemini",
             Self::Ollama => "ollama",
+            Self::GitHubModels => "github-models",
+            Self::Mistral => "mistral",
             Self::DeterministicOnly => "deterministic",
         }
     }
@@ -39,7 +48,7 @@ pub struct ResolvedProviderConfig {
 
 impl ResolvedProviderConfig {
     /// Resolves provider configuration strictly from explicit environment/config.
-    /// Never injects hidden gateways or performs silent cross-provider fallback.
+    /// Never injects hidden gateways (`opengateway.gitlawb.com`) or performs silent cross-provider fallback.
     pub fn from_env() -> Option<Self> {
         let vars: Vec<(String, String)> = std::env::vars().collect();
         Self::from_pairs(&vars)
@@ -64,6 +73,36 @@ impl ResolvedProviderConfig {
                 })
                 .unwrap_or(false)
         };
+
+        if truthy("CLAUDE_CODE_USE_GITHUB")
+            && let Some(key) = non_empty("GITHUB_TOKEN").or_else(|| non_empty("OPENAI_API_KEY"))
+        {
+            return Some(Self {
+                kind: ProviderKind::GitHubModels,
+                model: non_empty("GITHUB_MODEL")
+                    .or_else(|| non_empty("OPENAI_MODEL"))
+                    .unwrap_or_else(|| "gpt-4o".into()),
+                base_url: Some(
+                    non_empty("GITHUB_MODELS_BASE_URL")
+                        .unwrap_or_else(|| "https://models.inference.ai.azure.com".into()),
+                ),
+                api_key: Some(key),
+            });
+        }
+
+        if truthy("CLAUDE_CODE_USE_MISTRAL")
+            && let Some(key) = non_empty("MISTRAL_API_KEY")
+        {
+            return Some(Self {
+                kind: ProviderKind::Mistral,
+                model: non_empty("MISTRAL_MODEL").unwrap_or_else(|| "mistral-large-latest".into()),
+                base_url: Some(
+                    non_empty("MISTRAL_BASE_URL")
+                        .unwrap_or_else(|| "https://api.mistral.ai/v1".into()),
+                ),
+                api_key: Some(key),
+            });
+        }
 
         if truthy("CLAUDE_CODE_USE_OPENAI")
             || non_empty("OPENAI_BASE_URL").is_some()
@@ -118,6 +157,151 @@ impl ResolvedProviderConfig {
         }
 
         None
+    }
+}
+
+/// Builds the authoritative `ProviderAdapter` matching the resolved configuration without silent cross-provider fallback.
+pub fn build_provider_adapter(
+    cfg: &ResolvedProviderConfig,
+) -> Result<Arc<dyn ProviderAdapter>, ProviderError> {
+    match cfg.kind {
+        ProviderKind::Anthropic => Ok(Arc::new(AnthropicAdapter::from_config(cfg)?)),
+        ProviderKind::Gemini => {
+            if let Some(ref b) = cfg.base_url
+                && b.contains("/openai")
+            {
+                return Ok(Arc::new(OpenAiCompatibleAdapter::from_config(cfg)?));
+            }
+            Ok(Arc::new(GeminiAdapter::from_config(cfg)?))
+        }
+        ProviderKind::OpenAiCompatible
+        | ProviderKind::Ollama
+        | ProviderKind::GitHubModels
+        | ProviderKind::Mistral => Ok(Arc::new(OpenAiCompatibleAdapter::from_config(cfg)?)),
+        ProviderKind::DeterministicOnly => Err(ProviderError::Unconfigured),
+    }
+}
+
+/// Discovers available models from explicit configured provider endpoints (`GET /models` or Ollama `/api/tags`).
+pub async fn discover_models(cfg: &ResolvedProviderConfig) -> Result<Vec<String>, ProviderError> {
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(10))
+        .build()
+        .map_err(|e| ProviderError::Transport(e.to_string()))?;
+
+    match cfg.kind {
+        ProviderKind::Anthropic => {
+            let base = cfg
+                .base_url
+                .as_deref()
+                .unwrap_or("https://api.anthropic.com")
+                .trim_end_matches('/');
+            let url = format!("{base}/v1/models");
+            let mut req = client.get(&url).header("anthropic-version", "2023-06-01");
+            if let Some(ref key) = cfg.api_key {
+                req = req.header("x-api-key", key);
+            }
+            let resp = req
+                .send()
+                .await
+                .map_err(|e| ProviderError::Transport(e.to_string()))?;
+            if !resp.status().is_success() {
+                return Err(ProviderError::Http {
+                    status: resp.status().as_u16(),
+                    message: format!("Model discovery failed at {url}"),
+                });
+            }
+            let v: Value = resp
+                .json()
+                .await
+                .map_err(|e| ProviderError::Protocol(e.to_string()))?;
+            Ok(v.get("data")
+                .and_then(|d| d.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|item| {
+                            item.get("id").and_then(|s| s.as_str()).map(String::from)
+                        })
+                        .collect()
+                })
+                .unwrap_or_default())
+        }
+        ProviderKind::Gemini => {
+            let base = cfg
+                .base_url
+                .as_deref()
+                .unwrap_or("https://generativelanguage.googleapis.com")
+                .trim_end_matches('/');
+            let key = cfg.api_key.as_deref().unwrap_or("");
+            let url = format!("{base}/v1beta/models?key={key}");
+            let resp = client
+                .get(&url)
+                .send()
+                .await
+                .map_err(|e| ProviderError::Transport(e.to_string()))?;
+            if !resp.status().is_success() {
+                return Err(ProviderError::Http {
+                    status: resp.status().as_u16(),
+                    message: "Gemini model discovery failed".into(),
+                });
+            }
+            let v: Value = resp
+                .json()
+                .await
+                .map_err(|e| ProviderError::Protocol(e.to_string()))?;
+            Ok(v.get("models")
+                .and_then(|d| d.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|item| {
+                            item.get("name")
+                                .and_then(|s| s.as_str())
+                                .map(|s| s.strip_prefix("models/").unwrap_or(s).to_string())
+                        })
+                        .collect()
+                })
+                .unwrap_or_default())
+        }
+        ProviderKind::OpenAiCompatible
+        | ProviderKind::Ollama
+        | ProviderKind::GitHubModels
+        | ProviderKind::Mistral => {
+            let base = cfg
+                .base_url
+                .as_deref()
+                .unwrap_or("https://api.openai.com/v1")
+                .trim_end_matches('/');
+            let url = format!("{base}/models");
+            let mut req = client.get(&url);
+            if let Some(ref key) = cfg.api_key {
+                req = req.bearer_auth(key);
+            }
+            let resp = req
+                .send()
+                .await
+                .map_err(|e| ProviderError::Transport(e.to_string()))?;
+            if !resp.status().is_success() {
+                return Err(ProviderError::Http {
+                    status: resp.status().as_u16(),
+                    message: format!("Model discovery failed at {url}"),
+                });
+            }
+            let v: Value = resp
+                .json()
+                .await
+                .map_err(|e| ProviderError::Protocol(e.to_string()))?;
+            Ok(v.get("data")
+                .and_then(|d| d.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|item| {
+                            item.get("id").and_then(|s| s.as_str()).map(String::from)
+                        })
+                        .collect()
+                })
+                .unwrap_or_default())
+        }
+        ProviderKind::DeterministicOnly => Ok(Vec::new()),
     }
 }
 
@@ -191,6 +375,8 @@ pub enum ProviderError {
     RateLimit { status: u16, message: String },
     #[error("Authentication failed (HTTP {status}): {message}")]
     Authentication { status: u16, message: String },
+    #[error("Context overflow (HTTP {status}): {message}")]
+    ContextOverflow { status: u16, message: String },
     #[error("Provider HTTP {status} error: {message}")]
     Http { status: u16, message: String },
     #[error("Network/transport error: {0}")]
@@ -199,6 +385,39 @@ pub enum ProviderError {
     Protocol(String),
     #[error("Request cancelled")]
     Cancelled,
+}
+
+impl ProviderError {
+    pub fn from_classified(cls: ClassifiedFailure) -> Self {
+        let with_hint = match cls.hint {
+            Some(ref h) if !h.is_empty() => format!("{} ({h})", cls.message),
+            _ => cls.message.clone(),
+        };
+        match cls.category {
+            FailureCategory::RateLimited | FailureCategory::TokenRateLimit => Self::RateLimit {
+                status: cls.status.unwrap_or(429),
+                message: with_hint,
+            },
+            FailureCategory::AuthInvalid => Self::Authentication {
+                status: cls.status.unwrap_or(401),
+                message: with_hint,
+            },
+            FailureCategory::ContextOverflow | FailureCategory::RequestTooLarge => {
+                Self::ContextOverflow {
+                    status: cls.status.unwrap_or(400),
+                    message: with_hint,
+                }
+            }
+            FailureCategory::ConnectionRefused
+            | FailureCategory::LocalhostResolutionFailed
+            | FailureCategory::RequestTimeout
+            | FailureCategory::NetworkError => Self::Transport(with_hint),
+            _ => Self::Http {
+                status: cls.status.unwrap_or(500),
+                message: with_hint,
+            },
+        }
+    }
 }
 
 #[async_trait]
@@ -234,5 +453,28 @@ mod tests {
         let cfg = ResolvedProviderConfig::from_pairs(&vars).expect("resolved");
         assert_eq!(cfg.kind, ProviderKind::OpenAiCompatible);
         assert_eq!(cfg.model, "gpt-4o");
+        assert!(!cfg.base_url.as_deref().unwrap().contains("gitlawb"));
+    }
+
+    #[test]
+    fn anthropic_gemini_and_github_resolve_isolated() {
+        let ant = ResolvedProviderConfig::from_pairs(&[(
+            "ANTHROPIC_API_KEY".into(),
+            "sk-ant-test".into(),
+        )])
+        .unwrap();
+        assert_eq!(ant.kind, ProviderKind::Anthropic);
+
+        let gem =
+            ResolvedProviderConfig::from_pairs(&[("GEMINI_API_KEY".into(), "AIzaTest".into())])
+                .unwrap();
+        assert_eq!(gem.kind, ProviderKind::Gemini);
+
+        let gh = ResolvedProviderConfig::from_pairs(&[
+            ("CLAUDE_CODE_USE_GITHUB".into(), "1".into()),
+            ("GITHUB_TOKEN".into(), "ghp_test".into()),
+        ])
+        .unwrap();
+        assert_eq!(gh.kind, ProviderKind::GitHubModels);
     }
 }

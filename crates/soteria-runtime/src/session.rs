@@ -1,5 +1,6 @@
 //! Authoritative AgentSessionRuntime coordinating scheduler, trust policy, provider streaming, tools, approvals, and SQLite semantic persistence.
 
+use crate::loop_guard::{LoopGuardDecision, StepToolOutcome, ToolFailureLoopGuard};
 use crate::scheduler::{ExecutionScheduler, SchedulerConfig, SchedulerDiagnostics};
 use crate::tools::ToolRegistry;
 use chrono::Utc;
@@ -132,6 +133,16 @@ impl RuntimeSession {
 
     pub fn last_usage(&self) -> Option<TokenUsage> {
         self.inner.lock().expect("session mutex").last_usage.clone()
+    }
+
+    pub fn messages(&self) -> Vec<ProviderMessage> {
+        self.inner.lock().expect("session mutex").messages.clone()
+    }
+
+    pub fn clear_history(&self) {
+        let mut g = self.inner.lock().expect("session mutex");
+        g.messages.clear();
+        g.last_error = None;
     }
 
     pub fn cancel_active_turn(&self) -> bool {
@@ -306,8 +317,9 @@ impl RuntimeSession {
         cancel: CancellationToken,
     ) -> Result<String, String> {
         let mut final_text = String::new();
+        let mut loop_guard = ToolFailureLoopGuard::from_env();
 
-        for _step in 0..8 {
+        for _step in 0..24 {
             if cancel.is_cancelled() {
                 return Err("Request cancelled".into());
             }
@@ -429,6 +441,7 @@ impl RuntimeSession {
 
             // Execute requested tool calls strictly through TrustPolicy + SemanticEventStore.
             self.set_phase(ExecutionPhase::Tool, None);
+            let mut step_outcomes: Vec<(String, serde_json::Value, String, bool)> = Vec::new();
             for tc in collected_tools {
                 if cancel.is_cancelled() {
                     return Err("Request cancelled".into());
@@ -576,6 +589,9 @@ impl RuntimeSession {
                     output: detail_output,
                 });
 
+                let tc_args = tc.arguments.clone();
+                let tc_name = tc.name.clone();
+                let tc_out = tool_output.clone();
                 {
                     let mut g = self.inner.lock().expect("session mutex");
                     g.messages.push(ProviderMessage::Tool {
@@ -585,6 +601,20 @@ impl RuntimeSession {
                         is_error,
                     });
                 }
+                step_outcomes.push((tc_name, tc_args, tc_out, is_error));
+            }
+
+            let borrowed: Vec<StepToolOutcome<'_>> = step_outcomes
+                .iter()
+                .map(|(n, a, o, err)| StepToolOutcome {
+                    tool_name: n,
+                    arguments: a,
+                    output: o,
+                    is_error: *err,
+                })
+                .collect();
+            if let LoopGuardDecision::Tripped { message, .. } = loop_guard.record_step(&borrowed) {
+                return Err(message);
             }
         }
 
@@ -702,6 +732,117 @@ impl AgentSessionRuntime {
             .lock()
             .expect("sessions mutex")
             .insert(session_id, session.clone());
+        Ok(session)
+    }
+
+    pub fn list_sessions(&self, limit: usize) -> Result<Vec<SessionRecord>, String> {
+        self.storage
+            .list_recent_sessions(limit)
+            .map_err(|e| e.to_string())
+    }
+
+    /// Resumes an existing persisted session from SQLite, restoring history and replaying semantic state.
+    pub fn resume_session(
+        &self,
+        session_id: &str,
+        provider: Option<Arc<dyn ProviderAdapter>>,
+    ) -> Result<RuntimeSession, String> {
+        if let Some(existing) = self
+            .sessions
+            .lock()
+            .expect("sessions mutex")
+            .get(session_id)
+            .cloned()
+        {
+            return Ok(existing);
+        }
+
+        let recent = self
+            .storage
+            .list_recent_sessions(200)
+            .map_err(|e| e.to_string())?;
+        let record = recent
+            .into_iter()
+            .find(|r| r.id == session_id)
+            .ok_or_else(|| format!("Session `{session_id}` not found"))?;
+
+        let cwd_path = PathBuf::from(&record.cwd);
+        let trust_mode = match record.trust_mode.as_str() {
+            "Trusted" => TrustMode::Trusted,
+            "ReadOnly" => TrustMode::ReadOnly,
+            _ => TrustMode::UntrustedReadOnly,
+        };
+
+        let stored_msgs = self
+            .storage
+            .load_messages(session_id)
+            .map_err(|e| e.to_string())?;
+        let restored: Vec<ProviderMessage> = stored_msgs
+            .into_iter()
+            .filter_map(|m| match m.role.as_str() {
+                "user" => Some(ProviderMessage::User { content: m.content }),
+                "assistant" => Some(ProviderMessage::Assistant {
+                    content: Some(m.content),
+                    tool_calls: Vec::new(),
+                }),
+                _ => None,
+            })
+            .collect();
+
+        let model = provider
+            .as_ref()
+            .map(|p| p.model().to_string())
+            .or(record.model);
+        let provider_label = provider
+            .as_ref()
+            .map(|p| p.kind().display_name().to_string())
+            .or(record.provider);
+
+        let _ = self.storage.append_semantic_event(
+            session_id,
+            &SemanticEvent::SessionStarted {
+                session_id: session_id.to_string(),
+                cwd: cwd_path.display().to_string(),
+                resumed: true,
+            },
+        );
+
+        let (events_tx, _) = broadcast::channel(256);
+        let session = RuntimeSession {
+            session_id: session_id.to_string(),
+            cwd: cwd_path.clone(),
+            storage: self.storage.clone(),
+            scheduler: ExecutionScheduler::new(SchedulerConfig::default()),
+            tools: Arc::new(ToolRegistry::default_cp1()),
+            provider: Arc::new(Mutex::new(provider)),
+            inner: Arc::new(Mutex::new(SessionStateInner {
+                status: RuntimeSessionStatus::Idle,
+                phase: ExecutionPhase::Completed,
+                model,
+                provider_label,
+                turn_count: 0,
+                active_turn_id: None,
+                active_turn_cancel: None,
+                last_turn_duration_ms: None,
+                last_error: None,
+                last_usage: None,
+                trust_policy: WorkspaceTrustPolicy::new(cwd_path.clone(), trust_mode),
+                messages: restored,
+                pending_approvals: HashMap::new(),
+            })),
+            events_tx,
+        };
+
+        let _ = session.events_tx.send(RuntimeEvent::SessionCreated {
+            session_id: session_id.to_string(),
+            cwd: cwd_path.display().to_string(),
+            resumed: true,
+        });
+
+        self.sessions
+            .lock()
+            .expect("sessions mutex")
+            .insert(session_id.to_string(), session.clone());
         Ok(session)
     }
 }

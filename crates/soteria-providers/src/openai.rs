@@ -1,5 +1,7 @@
 //! OpenAI / OpenAI-compatible SSE streaming adapter (`reqwest` + normalized chunks).
 
+use crate::error_classify::{classify_http_failure, classify_network_error, compute_retry_delay};
+use crate::sanitize::{ThinkTagFilter, normalize_tool_arguments};
 use crate::types::{
     ProviderAdapter, ProviderChatRequest, ProviderError, ProviderKind, ProviderMessage,
     ResolvedProviderConfig, StreamChunk, TokenUsage, ToolCallItem,
@@ -16,6 +18,7 @@ pub struct OpenAiCompatibleAdapter {
     api_key: Option<String>,
     model: String,
     kind: ProviderKind,
+    max_retries: u32,
 }
 
 impl OpenAiCompatibleAdapter {
@@ -35,7 +38,13 @@ impl OpenAiCompatibleAdapter {
             api_key,
             model: model.into(),
             kind,
+            max_retries: 2,
         })
+    }
+
+    pub fn with_max_retries(mut self, max_retries: u32) -> Self {
+        self.max_retries = max_retries;
+        self
     }
 
     pub fn from_config(cfg: &ResolvedProviderConfig) -> Result<Self, ProviderError> {
@@ -136,22 +145,6 @@ struct PartialToolCall {
     arguments_buf: String,
 }
 
-fn extract_error_message(body: &str, status: u16) -> String {
-    if let Ok(v) = serde_json::from_str::<Value>(body)
-        && let Some(msg) = v
-            .get("error")
-            .and_then(|e| e.get("message"))
-            .and_then(|m| m.as_str())
-    {
-        return msg.to_string();
-    }
-    if body.trim().is_empty() {
-        format!("HTTP {status}")
-    } else {
-        body.chars().take(240).collect()
-    }
-}
-
 #[async_trait]
 impl ProviderAdapter for OpenAiCompatibleAdapter {
     fn kind(&self) -> ProviderKind {
@@ -171,39 +164,63 @@ impl ProviderAdapter for OpenAiCompatibleAdapter {
         let url = format!("{}/chat/completions", self.base_url);
         let payload = self.build_payload(&req);
 
-        let mut builder = self.client.post(&url).json(&payload);
-        if let Some(key) = &self.api_key {
-            builder = builder.bearer_auth(key);
-        }
+        let mut response_opt = None;
+        for attempt in 0..=self.max_retries {
+            if cancel.is_cancelled() {
+                return Err(ProviderError::Cancelled);
+            }
 
-        let mut response = tokio::select! {
-            _ = cancel.cancelled() => return Err(ProviderError::Cancelled),
-            res = builder.send() => res.map_err(|e| ProviderError::Transport(e.to_string()))?,
-        };
+            let mut builder = self.client.post(&url).json(&payload);
+            if let Some(key) = &self.api_key {
+                builder = builder.bearer_auth(key);
+            }
 
-        let status = response.status();
-        if !status.is_success() {
+            let sent = tokio::select! {
+                _ = cancel.cancelled() => return Err(ProviderError::Cancelled),
+                res = builder.send() => res,
+            };
+
+            let resp = match sent {
+                Ok(r) => r,
+                Err(e) => {
+                    let cls = classify_network_error(&e, &url);
+                    if cls.retryable && attempt < self.max_retries {
+                        let delay = compute_retry_delay(attempt, None, 30_000);
+                        tokio::select! {
+                            _ = cancel.cancelled() => return Err(ProviderError::Cancelled),
+                            _ = tokio::time::sleep(delay) => {}
+                        }
+                        continue;
+                    }
+                    return Err(ProviderError::from_classified(cls));
+                }
+            };
+
+            let status = resp.status();
+            if status.is_success() {
+                response_opt = Some(resp);
+                break;
+            }
+
             let code = status.as_u16();
-            let text = response.text().await.unwrap_or_default();
-            let message = extract_error_message(&text, code);
-            return Err(match code {
-                429 => ProviderError::RateLimit {
-                    status: code,
-                    message,
-                },
-                401 | 403 => ProviderError::Authentication {
-                    status: code,
-                    message,
-                },
-                _ => ProviderError::Http {
-                    status: code,
-                    message,
-                },
-            });
+            let headers = resp.headers().clone();
+            let text = resp.text().await.unwrap_or_default();
+            let cls = classify_http_failure(code, &text, &url, Some(&headers));
+            if cls.retryable && attempt < self.max_retries {
+                let delay = compute_retry_delay(attempt, cls.retry_after, 30_000);
+                tokio::select! {
+                    _ = cancel.cancelled() => return Err(ProviderError::Cancelled),
+                    _ = tokio::time::sleep(delay) => {}
+                }
+                continue;
+            }
+            return Err(ProviderError::from_classified(cls));
         }
 
+        let mut response = response_opt.expect("success response");
         let mut line_buf = String::new();
         let mut tool_acc: BTreeMap<usize, PartialToolCall> = BTreeMap::new();
+        let mut think_filter = ThinkTagFilter::new();
         let mut saw_done = false;
         let mut finish_reason = String::from("stop");
 
@@ -277,8 +294,19 @@ impl ProviderAdapter for OpenAiCompatibleAdapter {
                                         .and_then(|v| v.as_str())
                                         .filter(|s| !s.is_empty())
                                     {
-                                        let _ =
-                                            tx.send(StreamChunk::TextDelta(c.to_string())).await;
+                                        let separated = think_filter.feed(c);
+                                        if !separated.thinking.is_empty() {
+                                            let _ = tx
+                                                .send(StreamChunk::ThinkingDelta(
+                                                    separated.thinking,
+                                                ))
+                                                .await;
+                                        }
+                                        if !separated.visible.is_empty() {
+                                            let _ = tx
+                                                .send(StreamChunk::TextDelta(separated.visible))
+                                                .await;
+                                        }
                                     }
                                     if let Some(tcs) =
                                         delta.get("tool_calls").and_then(|v| v.as_array())
@@ -319,13 +347,16 @@ impl ProviderAdapter for OpenAiCompatibleAdapter {
             }
         }
 
+        let tail = think_filter.flush();
+        if !tail.thinking.is_empty() {
+            let _ = tx.send(StreamChunk::ThinkingDelta(tail.thinking)).await;
+        }
+        if !tail.visible.is_empty() {
+            let _ = tx.send(StreamChunk::TextDelta(tail.visible)).await;
+        }
+
         for (_, tc) in tool_acc {
-            let parsed_args = if tc.arguments_buf.trim().is_empty() {
-                json!({})
-            } else {
-                serde_json::from_str(&tc.arguments_buf)
-                    .unwrap_or_else(|_| json!({ "_raw": tc.arguments_buf }))
-            };
+            let parsed_args = normalize_tool_arguments(&tc.name, &tc.arguments_buf);
             let _ = tx
                 .send(StreamChunk::ToolCall(ToolCallItem {
                     id: if tc.id.is_empty() {

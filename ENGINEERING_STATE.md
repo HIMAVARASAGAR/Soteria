@@ -1,23 +1,26 @@
 # Soteria Rust Engineering State
 
 ## Current Checkpoint
-**CP1 — Complete vertical slice (VERIFIED)** → Advancing to **CP2 — Core Runtime & Provider Migration**
+**CP2 — Core Runtime & Provider Migration (VERIFIED)** → Advancing to **CP3 — Context Governor, Memory & Repository Intelligence**
 
 ## Completed Work
-- **CP0** (`13706f5`): Verified read-only reference worktree commits across all 4 TypeScript worktrees, created independent `soteria_rust` repo & 8-crate Cargo workspace (`soteria-core`, `soteria-security`, `soteria-storage`, `soteria-providers`, `soteria-workbench`, `soteria-runtime`, `soteria-tui`, `soteria-cli`).
-- **CP1**: Implemented and verified complete end-to-end vertical slice across all 8 crates:
-  - `soteria-core`: `brand` (`SPINNER_VERBS` 187 verbs, `TURN_COMPLETION_VERBS`), `theme` (8 validated WCAG palettes including `Lavender` & `Paper`), `redaction`, `workbench` types, `events` (`SemanticEvent`, deterministic `replay_semantic_events`, `RuntimeEvent`).
-  - `soteria-security`: `ssrf` (strict RFC1918/loopback/CGNAT/ULA/link-local blocking), `scope` (`evaluate_network_egress_policy`, `assess_external_url_submission`), `approval` (canonicalized symlink-aware `build_structured_approval_request`), `trust` (`TrustMode::UntrustedReadOnly/ReadOnly/Trusted`, `ensure_contained_path`).
-  - `soteria-storage`: `StorageDb` (`rusqlite` bundled WAL + foreign keys, sessions, messages, semantic events, atomic `preferences.json` persistence, `resolve_config_dir`).
-  - `soteria-providers`: `ResolvedProviderConfig::from_env` (zero implicit gateway injection), `OpenAiCompatibleAdapter` streaming SSE via `reqwest` + `rustls` with incremental tool calls, reasoning, usage, and HTTP 429/401/5xx error mapping.
-  - `soteria-runtime`: `ExecutionScheduler` (logical vs physical slot tracking on abort), `ToolRegistry` (`Read`, `Glob`, `Edit`, `Bash` accepting `file_path`/`path` cleanly), `AgentSessionRuntime` & `RuntimeSession` (end-to-end SSE turn loop -> policy/approval oneshot -> tool execution -> SQLite semantic persistence).
-  - `soteria-tui` & `soteria-cli`: Native Ratatui + Crossterm full-canvas painter (`TerminalGuard`), `TrustDialog`, `Welcome` (`120×35` & `80×24`), `Conversation` (expandable tool blocks, inline Markdown bold/code, fenced code blocks, live spinner), `ApprovalModal`, `Paper` & `Lavender` live theme switching + persistence, `Esc` clean cancellation, and `-p/--print` headless mode.
+- **CP0** (`13706f5`): Independent 8-crate Cargo workspace & reference discovery ledger.
+- **CP1** (`39bae25`): Vertical slice across all 8 crates + Terminal.app visual qualification (`Lavender` & `Paper`).
+- **CP2**: Full core runtime & multi-provider stack:
+  - `soteria-providers`:
+    - `anthropic.rs`: Native Anthropic `/v1/messages` SSE streaming (`x-api-key`, `anthropic-version`, `text_delta`, `thinking_delta`, `input_json_delta`, adjacent `tool_result` merging, cache token metrics).
+    - `gemini.rs`: Native Gemini `streamGenerateContent?alt=sse` adapter (uppercase OpenAPI JSON Schema translation, `thought: true` channel separation, `functionCall` + `usageMetadata`).
+    - `openai.rs`: OpenAI/compatible, Ollama, GitHub Models, and Mistral support + `discover_models` (`GET /models` across providers).
+    - `sanitize.rs`: Streaming chunk-safe `<think>`/`<thinking>`/`<reasoning>`/`<thought>` tag separation (`ThinkTagFilter`) + defensive `normalize_tool_arguments` without wrapping malformed `{...` literals.
+    - `error_classify.rs`: Exact port of `openaiErrorClassification.ts` & `withRetry.ts` (`FailureCategory`, `classify_http_failure`, `classify_network_error`, `Retry-After` parsing, capped exponential backoff with jitter).
+  - `soteria-runtime` & `soteria-cli`:
+    - `loop_guard.rs`: Exact port of `toolFailureLoopGuard.ts` (tracks `persistent_signature_counts`, `signature_counts`, `category_counts`, `path_counts`, ignores synthetic denials/interrupts, resets on tool/mutation success).
+    - `session.rs`: `resume_session` + `list_sessions` over SQLite `StorageDb` + `--resume` CLI flag + 24-step autonomous loop with `ToolFailureLoopGuard`.
 
 ## Verification Results
-- **CP1 Cargo suite**: `cargo fmt --all --check` PASS, `cargo clippy --workspace --all-targets -- -D warnings` PASS, `cargo test --workspace` PASS (20/20 unit + E2E integration tests including `e2e_read_only_allows_read_and_denies_edit_without_mutating_file`, `e2e_trusted_edit_requests_structured_approval_and_persists_file_change`, and `e2e_rate_limit_emits_single_clear_error_and_cancels_cleanly`), `cargo build --bin soteria` PASS.
-- **CP1 Native macOS `Terminal.app` screenshots**: Visually inspected `01_trust_dialog_lavender.png`, `02_welcome_lavender_120x35.png`, `03_welcome_lavender_80x24.png`, `04_tool_explore_lavender.png`, `05_markdown_paper_120x35.png`, `06_approval_modal_paper.png`, `07_esc_interrupt.png` — zero `Paper` background gaps, clean modal padding/classification, expanded tool details, and clean `Esc` interrupt without internal error spam.
+- **CP2 Cargo suite**: `cargo fmt --all --check` PASS, `cargo check --workspace --all-targets` PASS, `cargo clippy --workspace --all-targets -- -D warnings` PASS, `cargo test --workspace` PASS (30/30 tests across unit + `e2e_cp1` + `e2e_cp2` covering Anthropic/Gemini/OpenAI SSE, chunked `<think>` filtering, transient 503 `Retry-After` recovery, repeated-failure loop break, and SQLite session resume).
 
-## Next Implementation Steps (CP2)
-1. Deep-read `Soteria-integration` provider adapters (`Anthropic`, `Gemini`, `Ollama`, GitHub Copilot/Models, `src/services/api/*`), retry/backoff, `src/query.ts` / `QueryEngine.ts` reactive guards & `toolFailureLoopGuard.ts`.
-2. Implement multi-provider streaming adapters, retry/backoff + rate-limit header handling in `soteria-providers` / `soteria-runtime`, loop guard, and full session resume/list persistence.
-3. Add provider contract/differential tests and commit CP2.
+## Next Implementation Steps (CP3)
+1. Deep-read `Soteria-integration` `src/utils/analyzeContext.ts`, `src/utils/requestSizeBreakdown.ts`, `src/services/tokenEstimation.ts`, `src/services/compact/*`, `src/runtime/RepositoryIntel.ts`, and `src/utils/virtualMemory.ts`.
+2. Implement `ContextGovernor`, strict separation of `estimated_total_tokens` vs `provider_measured_input_tokens`, compaction triggers & reservation, SQLite FTS5 `VirtualConversationMemory`, `RepositoryIndex` symbol/manifest indexer, and selective tool exposure.
+3. Add deterministic parity & latency tests and commit CP3.
