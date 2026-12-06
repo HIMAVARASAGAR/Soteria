@@ -1,5 +1,6 @@
 //! Authoritative AgentSessionRuntime coordinating scheduler, trust policy, provider streaming, tools, approvals, and SQLite semantic persistence.
 
+use crate::compact::{compact_conversation_history, estimate_message_tokens};
 use crate::loop_guard::{LoopGuardDecision, StepToolOutcome, ToolFailureLoopGuard};
 use crate::scheduler::{ExecutionScheduler, SchedulerConfig, SchedulerDiagnostics};
 use crate::tools::ToolRegistry;
@@ -16,7 +17,12 @@ use soteria_providers::{
 };
 use soteria_security::approval::build_structured_approval_request;
 use soteria_security::trust::{ToolAuthorization, TrustMode, WorkspaceTrustPolicy};
-use soteria_storage::{SessionRecord, StorageDb};
+use soteria_storage::{SessionRecord, StorageDb, VirtualConversationMemory};
+use soteria_workbench::{
+    AUTOCOMPACT_FAILURE_COOLDOWN_MS, AutoCompactCircuitBreaker, ContextAccountingReport,
+    ContextDemandInputs, RepoMapResult, RepositoryIndex, build_context_accounting_report,
+    estimate_text_tokens,
+};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -44,6 +50,7 @@ struct SessionStateInner {
     trust_policy: WorkspaceTrustPolicy,
     messages: Vec<ProviderMessage>,
     pending_approvals: HashMap<String, PendingApprovalEntry>,
+    compact_breaker: AutoCompactCircuitBreaker,
 }
 
 #[derive(Clone)]
@@ -51,6 +58,8 @@ pub struct RuntimeSession {
     pub session_id: String,
     pub cwd: PathBuf,
     storage: StorageDb,
+    memory: Arc<VirtualConversationMemory>,
+    repo_index: Arc<Mutex<RepositoryIndex>>,
     scheduler: ExecutionScheduler,
     tools: Arc<ToolRegistry>,
     provider: Arc<Mutex<Option<Arc<dyn ProviderAdapter>>>>,
@@ -143,6 +152,109 @@ impl RuntimeSession {
         let mut g = self.inner.lock().expect("session mutex");
         g.messages.clear();
         g.last_error = None;
+    }
+
+    pub fn context_usage(&self) -> ContextAccountingReport {
+        let g = self.inner.lock().expect("session mutex");
+        let model = g.model.as_deref().unwrap_or("gpt-4o");
+        let system_prompt_tokens = estimate_text_tokens(&format!(
+            "You are Soteria, an engineering and cybersecurity workbench operating in {}.",
+            self.cwd.display()
+        ));
+        let tool_schema_tokens: u64 = self
+            .tools
+            .specs()
+            .iter()
+            .map(|s| {
+                estimate_text_tokens(&s.name)
+                    + estimate_text_tokens(&s.description)
+                    + estimate_text_tokens(&s.parameters.to_string())
+            })
+            .sum();
+
+        let mut conv_tokens = 0u64;
+        let mut call_tokens = 0u64;
+        let mut result_tokens = 0u64;
+        for m in &g.messages {
+            match m {
+                ProviderMessage::System { content } | ProviderMessage::User { content } => {
+                    conv_tokens += estimate_text_tokens(content) + 4;
+                }
+                ProviderMessage::Assistant {
+                    content,
+                    tool_calls,
+                } => {
+                    conv_tokens += content.as_deref().map(estimate_text_tokens).unwrap_or(0) + 4;
+                    for tc in tool_calls {
+                        call_tokens += estimate_text_tokens(&tc.name)
+                            + estimate_text_tokens(&tc.arguments.to_string());
+                    }
+                }
+                ProviderMessage::Tool { name, content, .. } => {
+                    result_tokens += estimate_text_tokens(name) + estimate_text_tokens(content) + 4;
+                }
+            }
+        }
+        let measured = g
+            .last_usage
+            .as_ref()
+            .map(|u| (u.input_tokens, u.output_tokens));
+        build_context_accounting_report(
+            model,
+            &ContextDemandInputs {
+                system_prompt_tokens,
+                tool_schema_tokens,
+                conversation_history_tokens: conv_tokens,
+                tool_call_tokens: call_tokens,
+                tool_result_tokens: result_tokens,
+                ..Default::default()
+            },
+            measured,
+        )
+    }
+
+    pub fn repo_map(
+        &self,
+        query: &str,
+        token_budget: u64,
+        focus_paths: &[String],
+    ) -> RepoMapResult {
+        let mut idx = self.repo_index.lock().expect("repo_index mutex");
+        idx.build_repo_map(query, token_budget, focus_paths)
+    }
+
+    pub fn recall_memory(&self, query: &str, max_chars: usize) -> String {
+        match self.memory.search(query, Some(&self.session_id), 12, false) {
+            Ok(hits) => VirtualConversationMemory::format_retrieved_context(&hits, max_chars),
+            Err(_) => String::new(),
+        }
+    }
+
+    pub fn compact_now(&self, keep_recent: usize) -> bool {
+        let now_ms = Utc::now().timestamp_millis().max(0) as u64;
+        let mut g = self.inner.lock().expect("session mutex");
+        if !g.compact_breaker.should_allow(now_ms) {
+            return false;
+        }
+        match compact_conversation_history(
+            &self.session_id,
+            &mut g.messages,
+            keep_recent,
+            Some(&self.memory),
+        ) {
+            Some(outcome) => {
+                g.compact_breaker.record_success();
+                drop(g);
+                let _ = estimate_message_tokens;
+                tracing::debug!("compacted {} messages", outcome.compacted_messages);
+                true
+            }
+            None => {
+                g.compact_breaker
+                    .record_failure(now_ms, AUTOCOMPACT_FAILURE_COOLDOWN_MS);
+                false
+            }
+        }
     }
 
     pub fn cancel_active_turn(&self) -> bool {
@@ -322,6 +434,10 @@ impl RuntimeSession {
         for _step in 0..24 {
             if cancel.is_cancelled() {
                 return Err("Request cancelled".into());
+            }
+
+            if self.context_usage().should_auto_compact {
+                let _ = self.compact_now(6);
             }
 
             let messages_snapshot = {
@@ -696,11 +812,17 @@ impl AgentSessionRuntime {
             )
             .map_err(|e| e.to_string())?;
 
+        let memory = Arc::new(VirtualConversationMemory::open_in_dir(
+            self.storage.config_dir().join("memory"),
+        ));
+        let repo_index = Arc::new(Mutex::new(RepositoryIndex::new(&cwd_path, None)));
         let (events_tx, _) = broadcast::channel(256);
         let session = RuntimeSession {
             session_id: session_id.clone(),
             cwd: cwd_path.clone(),
             storage: self.storage.clone(),
+            memory,
+            repo_index,
             scheduler: ExecutionScheduler::new(SchedulerConfig::default()),
             tools: Arc::new(ToolRegistry::default_cp1()),
             provider: Arc::new(Mutex::new(provider)),
@@ -718,6 +840,7 @@ impl AgentSessionRuntime {
                 trust_policy: WorkspaceTrustPolicy::new(cwd_path.clone(), trust_mode),
                 messages: Vec::new(),
                 pending_approvals: HashMap::new(),
+                compact_breaker: AutoCompactCircuitBreaker::default(),
             })),
             events_tx,
         };
@@ -807,11 +930,17 @@ impl AgentSessionRuntime {
             },
         );
 
+        let memory = Arc::new(VirtualConversationMemory::open_in_dir(
+            self.storage.config_dir().join("memory"),
+        ));
+        let repo_index = Arc::new(Mutex::new(RepositoryIndex::new(&cwd_path, None)));
         let (events_tx, _) = broadcast::channel(256);
         let session = RuntimeSession {
             session_id: session_id.to_string(),
             cwd: cwd_path.clone(),
             storage: self.storage.clone(),
+            memory,
+            repo_index,
             scheduler: ExecutionScheduler::new(SchedulerConfig::default()),
             tools: Arc::new(ToolRegistry::default_cp1()),
             provider: Arc::new(Mutex::new(provider)),
@@ -829,6 +958,7 @@ impl AgentSessionRuntime {
                 trust_policy: WorkspaceTrustPolicy::new(cwd_path.clone(), trust_mode),
                 messages: restored,
                 pending_approvals: HashMap::new(),
+                compact_breaker: AutoCompactCircuitBreaker::default(),
             })),
             events_tx,
         };

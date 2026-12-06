@@ -7,9 +7,12 @@ license.workspace = true
 [dependencies]
 chrono = { workspace = true }
 dirs = { workspace = true }
+hex = { workspace = true }
+regex = { workspace = true }
 rusqlite = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+sha2 = { workspace = true }
 soteria-core = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }

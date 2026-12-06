@@ -1,0 +1,312 @@
+//! Model-aware Context Governor, strict category vs provider-measured separation,
+//! request size breakdown, and auto-compact circuit breaker
+//! (`src/utils/contextBudget.ts`, `src/utils/analyzeContext.ts`, `src/utils/requestSizeBreakdown.ts`, `src/services/compact/autoCompact.ts`).
+
+use serde::{Deserialize, Serialize};
+use soteria_core::redaction::redact_secrets;
+
+pub const COMPACTION_MAX_SUMMARY_TOKENS: u64 = 20_000;
+pub const AUTOCOMPACT_FAILURE_COOLDOWN_MS: u64 = 300_000;
+pub const MAX_CONSECUTIVE_AUTOCOMPACT_FAILURES: u32 = 3;
+
+pub fn estimate_text_tokens(text: &str) -> u64 {
+    if text.is_empty() {
+        return 0;
+    }
+    ((text.len() as f64) / 4.0).round() as u64
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ContextBudget {
+    pub context_window: u64,
+    pub output_reservation: u64,
+    pub input_budget: u64,
+    pub compaction_threshold: u64,
+    pub warning_threshold: u64,
+    pub blocking_threshold: u64,
+}
+
+pub fn plan_context_budget(context_window: u64, requested_output: u64) -> ContextBudget {
+    let cw = context_window.max(1);
+    let output_reservation = requested_output
+        .min(COMPACTION_MAX_SUMMARY_TOKENS)
+        .min(cw / 4);
+    let input_budget = cw.saturating_sub(output_reservation);
+    let compaction_threshold = 1.max(input_budget.saturating_sub(13_000.min(input_budget / 10)));
+    let warning_threshold =
+        1.max(compaction_threshold.saturating_sub(20_000.min(compaction_threshold / 10)));
+    let blocking_threshold = 1.max(input_budget.saturating_sub(3_000.min(input_budget / 20)));
+    ContextBudget {
+        context_window: cw,
+        output_reservation,
+        input_budget,
+        compaction_threshold,
+        warning_threshold,
+        blocking_threshold,
+    }
+}
+
+pub fn default_context_window_for_model(model: &str) -> u64 {
+    let lower = model.to_ascii_lowercase();
+    if lower.contains("claude") {
+        200_000
+    } else if lower.contains("gemini-2")
+        || lower.contains("gemini-1.5")
+        || lower.contains("gemini-3")
+    {
+        1_000_000
+    } else if lower.contains("gpt-5")
+        || lower.contains("gpt-4o")
+        || lower.contains("gpt-4.1")
+        || lower.contains("mistral")
+    {
+        128_000
+    } else {
+        32_768
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ContextCategory {
+    pub name: String,
+    pub tokens: u64,
+    pub is_deferred: bool,
+}
+
+/// Canonical context usage snapshot guaranteeing:
+/// 1. `estimated_total_tokens` == exact sum of all non-deferred `categories`.
+/// 2. `provider_measured_input_tokens` stays strictly separated from heuristic estimates.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ContextAccountingReport {
+    pub model: String,
+    pub budget: ContextBudget,
+    pub categories: Vec<ContextCategory>,
+    pub estimated_total_tokens: u64,
+    pub provider_measured_input_tokens: Option<u64>,
+    pub provider_measured_output_tokens: Option<u64>,
+    pub should_warn: bool,
+    pub should_auto_compact: bool,
+    pub at_blocking_limit: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ContextDemandInputs {
+    pub system_prompt_tokens: u64,
+    pub tool_schema_tokens: u64,
+    pub mcp_tool_schema_tokens: u64,
+    pub conversation_history_tokens: u64,
+    pub tool_call_tokens: u64,
+    pub tool_result_tokens: u64,
+    pub attachment_tokens: u64,
+    pub memory_tokens: u64,
+    pub agent_tokens: u64,
+    pub skill_tokens: u64,
+    pub deferred_mcp_tokens: u64,
+    pub deferred_system_tool_tokens: u64,
+}
+
+pub fn build_context_accounting_report(
+    model: &str,
+    demand: &ContextDemandInputs,
+    provider_measured: Option<(u64, u64)>,
+) -> ContextAccountingReport {
+    let cw = default_context_window_for_model(model);
+    let budget = plan_context_budget(cw, 4096);
+
+    let categories = vec![
+        ContextCategory {
+            name: "System prompt".into(),
+            tokens: demand.system_prompt_tokens,
+            is_deferred: false,
+        },
+        ContextCategory {
+            name: "System tools".into(),
+            tokens: demand.tool_schema_tokens,
+            is_deferred: false,
+        },
+        ContextCategory {
+            name: "MCP tools".into(),
+            tokens: demand.mcp_tool_schema_tokens,
+            is_deferred: false,
+        },
+        ContextCategory {
+            name: "Conversation history".into(),
+            tokens: demand.conversation_history_tokens,
+            is_deferred: false,
+        },
+        ContextCategory {
+            name: "Tool calls".into(),
+            tokens: demand.tool_call_tokens,
+            is_deferred: false,
+        },
+        ContextCategory {
+            name: "Tool results".into(),
+            tokens: demand.tool_result_tokens,
+            is_deferred: false,
+        },
+        ContextCategory {
+            name: "Attachments".into(),
+            tokens: demand.attachment_tokens,
+            is_deferred: false,
+        },
+        ContextCategory {
+            name: "Memory".into(),
+            tokens: demand.memory_tokens,
+            is_deferred: false,
+        },
+        ContextCategory {
+            name: "Agents".into(),
+            tokens: demand.agent_tokens,
+            is_deferred: false,
+        },
+        ContextCategory {
+            name: "Active skills".into(),
+            tokens: demand.skill_tokens,
+            is_deferred: false,
+        },
+        ContextCategory {
+            name: "MCP tools (deferred)".into(),
+            tokens: demand.deferred_mcp_tokens,
+            is_deferred: true,
+        },
+        ContextCategory {
+            name: "System tools (deferred)".into(),
+            tokens: demand.deferred_system_tool_tokens,
+            is_deferred: true,
+        },
+    ];
+
+    let estimated_total_tokens: u64 = categories
+        .iter()
+        .filter(|c| !c.is_deferred)
+        .map(|c| c.tokens)
+        .sum();
+
+    let (provider_measured_input_tokens, provider_measured_output_tokens) = match provider_measured
+    {
+        Some((inp, out)) => (Some(inp), Some(out)),
+        None => (None, None),
+    };
+
+    let governing_tokens = provider_measured_input_tokens.unwrap_or(estimated_total_tokens);
+    ContextAccountingReport {
+        model: model.to_string(),
+        should_warn: governing_tokens >= budget.warning_threshold,
+        should_auto_compact: governing_tokens >= budget.compaction_threshold,
+        at_blocking_limit: governing_tokens >= budget.blocking_threshold,
+        budget,
+        categories,
+        estimated_total_tokens,
+        provider_measured_input_tokens,
+        provider_measured_output_tokens,
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RequestSizeContributor {
+    pub label: String,
+    pub tokens: u64,
+    pub bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RequestSizeReport {
+    pub estimated_tokens: u64,
+    pub estimated_bytes: u64,
+    pub contributors: Vec<RequestSizeContributor>,
+}
+
+pub fn build_request_size_report(report: &ContextAccountingReport) -> RequestSizeReport {
+    let mut contributors: Vec<RequestSizeContributor> = report
+        .categories
+        .iter()
+        .filter(|c| !c.is_deferred && c.tokens > 0)
+        .map(|c| RequestSizeContributor {
+            label: sanitize_label(&c.name),
+            tokens: c.tokens,
+            bytes: c.tokens.saturating_mul(4),
+        })
+        .collect();
+    contributors.sort_by(|a, b| b.tokens.cmp(&a.tokens).then_with(|| a.label.cmp(&b.label)));
+    RequestSizeReport {
+        estimated_tokens: report.estimated_total_tokens,
+        estimated_bytes: report.estimated_total_tokens.saturating_mul(4),
+        contributors,
+    }
+}
+
+fn sanitize_label(raw: &str) -> String {
+    let clean = redact_secrets(raw);
+    clean.chars().take(80).collect()
+}
+
+/// Circuit breaker preventing autocompact retry storms (`autoCompact.ts`).
+#[derive(Debug, Clone, Default)]
+pub struct AutoCompactCircuitBreaker {
+    pub consecutive_failures: u32,
+    pub next_retry_at_ms: Option<u64>,
+}
+
+impl AutoCompactCircuitBreaker {
+    pub fn should_allow(&self, now_ms: u64) -> bool {
+        if self.consecutive_failures < MAX_CONSECUTIVE_AUTOCOMPACT_FAILURES {
+            return true;
+        }
+        self.next_retry_at_ms.is_some_and(|t| now_ms >= t)
+    }
+
+    pub fn record_success(&mut self) {
+        self.consecutive_failures = 0;
+        self.next_retry_at_ms = None;
+    }
+
+    pub fn record_failure(&mut self, now_ms: u64, cooldown_ms: u64) {
+        self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+        if self.consecutive_failures >= MAX_CONSECUTIVE_AUTOCOMPACT_FAILURES {
+            self.next_retry_at_ms = Some(now_ms.saturating_add(cooldown_ms));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn estimated_total_equals_sum_of_non_deferred_categories_and_stays_distinct_from_provider() {
+        let demand = ContextDemandInputs {
+            system_prompt_tokens: 1200,
+            tool_schema_tokens: 800,
+            conversation_history_tokens: 4500,
+            tool_result_tokens: 1500,
+            deferred_mcp_tokens: 9000,
+            ..Default::default()
+        };
+        let report =
+            build_context_accounting_report("claude-sonnet-4-6", &demand, Some((8412, 310)));
+        let non_deferred_sum: u64 = report
+            .categories
+            .iter()
+            .filter(|c| !c.is_deferred)
+            .map(|c| c.tokens)
+            .sum();
+        assert_eq!(report.estimated_total_tokens, non_deferred_sum);
+        assert_eq!(report.estimated_total_tokens, 8000);
+        assert_eq!(report.provider_measured_input_tokens, Some(8412));
+    }
+
+    #[test]
+    fn autocompact_circuit_breaker_opens_after_three_failures() {
+        let mut cb = AutoCompactCircuitBreaker::default();
+        assert!(cb.should_allow(1000));
+        cb.record_failure(1000, AUTOCOMPACT_FAILURE_COOLDOWN_MS);
+        cb.record_failure(2000, AUTOCOMPACT_FAILURE_COOLDOWN_MS);
+        assert!(cb.should_allow(3000));
+        cb.record_failure(4000, AUTOCOMPACT_FAILURE_COOLDOWN_MS);
+        assert!(!cb.should_allow(5000));
+        assert!(cb.should_allow(4000 + AUTOCOMPACT_FAILURE_COOLDOWN_MS));
+    }
+}

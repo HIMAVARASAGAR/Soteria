@@ -1,26 +1,20 @@
 # Soteria Rust Engineering State
 
 ## Current Checkpoint
-**CP2 — Core Runtime & Provider Migration (VERIFIED)** → Advancing to **CP3 — Context Governor, Memory & Repository Intelligence**
+**CP3 — Context Governor, Memory & Repository Intelligence (VERIFIED)** → Advancing to **CP4 — Policy, Security & Execution Boundaries**
 
 ## Completed Work
-- **CP0** (`13706f5`): Independent 8-crate Cargo workspace & reference discovery ledger.
-- **CP1** (`39bae25`): Vertical slice across all 8 crates + Terminal.app visual qualification (`Lavender` & `Paper`).
-- **CP2**: Full core runtime & multi-provider stack:
-  - `soteria-providers`:
-    - `anthropic.rs`: Native Anthropic `/v1/messages` SSE streaming (`x-api-key`, `anthropic-version`, `text_delta`, `thinking_delta`, `input_json_delta`, adjacent `tool_result` merging, cache token metrics).
-    - `gemini.rs`: Native Gemini `streamGenerateContent?alt=sse` adapter (uppercase OpenAPI JSON Schema translation, `thought: true` channel separation, `functionCall` + `usageMetadata`).
-    - `openai.rs`: OpenAI/compatible, Ollama, GitHub Models, and Mistral support + `discover_models` (`GET /models` across providers).
-    - `sanitize.rs`: Streaming chunk-safe `<think>`/`<thinking>`/`<reasoning>`/`<thought>` tag separation (`ThinkTagFilter`) + defensive `normalize_tool_arguments` without wrapping malformed `{...` literals.
-    - `error_classify.rs`: Exact port of `openaiErrorClassification.ts` & `withRetry.ts` (`FailureCategory`, `classify_http_failure`, `classify_network_error`, `Retry-After` parsing, capped exponential backoff with jitter).
-  - `soteria-runtime` & `soteria-cli`:
-    - `loop_guard.rs`: Exact port of `toolFailureLoopGuard.ts` (tracks `persistent_signature_counts`, `signature_counts`, `category_counts`, `path_counts`, ignores synthetic denials/interrupts, resets on tool/mutation success).
-    - `session.rs`: `resume_session` + `list_sessions` over SQLite `StorageDb` + `--resume` CLI flag + 24-step autonomous loop with `ToolFailureLoopGuard`.
+- **CP0** (`13706f5`), **CP1** (`39bae25`), **CP2** (`719130f`) verified and committed.
+- **CP3**:
+  - `soteria-workbench::context`: `ContextBudget` (`plan_context_budget`), `build_context_accounting_report` guaranteeing `estimated_total_tokens` == exact sum of non-deferred categories and strict isolation from `provider_measured_input_tokens`, `build_request_size_report`, and `AutoCompactCircuitBreaker` (`MAX_CONSECUTIVE_AUTOCOMPACT_FAILURES = 3`, `AUTOCOMPACT_FAILURE_COOLDOWN_MS = 300_000`).
+  - `soteria-workbench::repo_intel`: Incremental `RepositoryIndex` (symlink-contained walking, TS/Rust/Python symbol extraction, mtime/size incremental cache, token-budgeted `build_repo_map`), plus `discover_relevant_capabilities` selective schema budgeting.
+  - `soteria-storage::memory`: SQLite FTS5 (`porter unicode61`) `VirtualConversationMemory` with SHA-256 content-addressed `.blob` artifact offloading + bounded eviction, corruption recovery (`integrity_check(1)` + auto-rebuild on corrupt DB), and `<untrusted-retrieved-memory>` escaping.
+  - `soteria-runtime::compact` & `session.rs`: Deterministic `compact_conversation_history` + automatic compaction trigger integrated into `RuntimeSession::run_turn_loop`.
 
 ## Verification Results
-- **CP2 Cargo suite**: `cargo fmt --all --check` PASS, `cargo check --workspace --all-targets` PASS, `cargo clippy --workspace --all-targets -- -D warnings` PASS, `cargo test --workspace` PASS (30/30 tests across unit + `e2e_cp1` + `e2e_cp2` covering Anthropic/Gemini/OpenAI SSE, chunked `<think>` filtering, transient 503 `Retry-After` recovery, repeated-failure loop break, and SQLite session resume).
+- **CP3 Cargo suite**: `cargo fmt --all --check` PASS, `cargo check --workspace --all-targets` PASS, `cargo clippy --workspace --all-targets -- -D warnings` PASS, `cargo test --workspace` PASS (34/34 tests including FTS5 indexing/offloading/corruption recovery, context accounting category invariance, autocompact circuit breaker, and repo map budgeting).
 
-## Next Implementation Steps (CP3)
-1. Deep-read `Soteria-integration` `src/utils/analyzeContext.ts`, `src/utils/requestSizeBreakdown.ts`, `src/services/tokenEstimation.ts`, `src/services/compact/*`, `src/runtime/RepositoryIntel.ts`, and `src/utils/virtualMemory.ts`.
-2. Implement `ContextGovernor`, strict separation of `estimated_total_tokens` vs `provider_measured_input_tokens`, compaction triggers & reservation, SQLite FTS5 `VirtualConversationMemory`, `RepositoryIndex` symbol/manifest indexer, and selective tool exposure.
-3. Add deterministic parity & latency tests and commit CP3.
+## Next Implementation Steps (CP4)
+1. Deep-read `Soteria-integration` `src/security/ssrfPolicy.ts` (DNS/connect validation lines 190–225), `src/security/untrustedChannel.ts`, `src/execution/{tiers.ts, containerRunner.ts}`, `src/utils/sandbox/*`, and `src/server/{cyberIdeServer.ts, cyberIdeHtml.ts}`.
+2. Implement async DNS SSRF enforcement, persistent rule store (`allow`/`ask`/`deny` + authorized workspace directories), untrusted content isolation, OS sandbox adapters (macOS Seatbelt / Linux `bwrap` / Docker-Podman runner), and adversarial security test suite.
+3. Verify and commit CP4.

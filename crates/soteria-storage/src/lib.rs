@@ -1,4 +1,10 @@
-//! Persistent SQLite store for sessions, messages, semantic events, and config/theme preferences.
+//! Persistent SQLite store for sessions, messages, semantic events, FTS5 memory, and config/theme preferences.
+
+pub mod memory;
+
+pub use memory::{
+    MemoryCategory, MemoryIngestItem, MemoryStats, RetrievedMemoryHit, VirtualConversationMemory,
+};
 
 use chrono::Utc;
 use rusqlite::{Connection, OptionalExtension, params};
