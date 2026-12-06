@@ -17,105 +17,16 @@ use similar::{ChangeTag, TextDiff};
 use soteria_core::theme::SoteriaPaletteId;
 use soteria_core::workbench::FindingSeverity;
 
-#[derive(Debug, Clone, Copy)]
-pub struct PaletteCommandEntry {
-    pub slash: &'static str,
-    pub label: &'static str,
-    pub category: &'static str,
-}
-
-pub const COMMAND_PALETTE_ITEMS: &[PaletteCommandEntry] = &[
-    PaletteCommandEntry {
-        slash: "/themes",
-        label: "Open Theme Studio (8 palettes, live preview)",
-        category: "Appearance",
-    },
-    PaletteCommandEntry {
-        slash: "/context",
-        label: "Inspect Context Budget & Token Accounting",
-        category: "Telemetry",
-    },
-    PaletteCommandEntry {
-        slash: "/audit",
-        label: "Run Deterministic Zero-LLM Security Scan",
-        category: "Security",
-    },
-    PaletteCommandEntry {
-        slash: "/capabilities",
-        label: "Probe Host Capabilities & Execution Tiers",
-        category: "Security",
-    },
-    PaletteCommandEntry {
-        slash: "/diff",
-        label: "Review Session File Modifications",
-        category: "Workspace",
-    },
-    PaletteCommandEntry {
-        slash: "/resume",
-        label: "Switch or Resume Persisted SQLite Session",
-        category: "Sessions",
-    },
-    PaletteCommandEntry {
-        slash: "/config",
-        label: "View Config & Workspace Authority (/ filter)",
-        category: "Settings",
-    },
-    PaletteCommandEntry {
-        slash: "/compact",
-        label: "Compact Older History & Archive to FTS5",
-        category: "Telemetry",
-    },
-    PaletteCommandEntry {
-        slash: "/read-only",
-        label: "Toggle Strict Read-Only Inspection Mode",
-        category: "Security",
-    },
-    PaletteCommandEntry {
-        slash: "/details",
-        label: "Toggle Expanded Tool Output Details (Ctrl+O)",
-        category: "View",
-    },
-    PaletteCommandEntry {
-        slash: "/help",
-        label: "Show Keyboard Shortcuts & Commands",
-        category: "Help",
-    },
-    PaletteCommandEntry {
-        slash: "/clear",
-        label: "Clear Visual Transcript",
-        category: "View",
-    },
-    PaletteCommandEntry {
-        slash: "/exit",
-        label: "Restore Terminal & Exit Soteria",
-        category: "Session",
-    },
-];
-
-pub fn filter_palette_commands(query: &str) -> Vec<&'static PaletteCommandEntry> {
-    let q = query.trim().to_ascii_lowercase();
-    COMMAND_PALETTE_ITEMS
-        .iter()
-        .filter(|item| {
-            q.is_empty()
-                || item.slash.contains(&q)
-                || item.label.to_ascii_lowercase().contains(&q)
-                || item.category.to_ascii_lowercase().contains(&q)
-        })
-        .collect()
-}
+use soteria_runtime::commands::{COMMANDS, completions, filter_palette_commands};
 
 pub fn render_autocomplete_strip(
     frame: &mut Frame<'_>,
     composer_area: Rect,
-    input: &str,
+    state: &AppStateSnapshot,
+    hits: &mut HitRegions,
     theme: &RatatuiTheme,
 ) {
-    let trimmed = input.trim_start();
-    if !trimmed.starts_with('/') || trimmed.contains(' ') {
-        return;
-    }
-    let matches = filter_palette_commands(trimmed);
+    let matches = completions(&state.input);
     if matches.is_empty() {
         return;
     }
@@ -139,23 +50,29 @@ pub fn render_autocomplete_strip(
     let inner = block.inner(popup);
     frame.render_widget(block, popup);
 
-    let lines: Vec<Line<'static>> = matches
-        .into_iter()
-        .take(5)
-        .map(|m| {
-            Line::from(vec![
-                Span::styled(
-                    format!("{:<15}", m.slash),
-                    Style::default()
-                        .bg(theme.surface)
-                        .fg(theme.accent)
-                        .add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(
-                    truncate_chars(m.label, inner.width.saturating_sub(16) as usize),
-                    Style::default().bg(theme.surface).fg(theme.muted),
-                ),
-            ])
+    let start = state.completion_index.saturating_sub(rows as usize - 1);
+    let lines: Vec<_> = matches
+        .iter()
+        .skip(start)
+        .take(rows.into())
+        .enumerate()
+        .map(|(row, cmd)| {
+            let selected = row + start == state.completion_index;
+            hits.command_rows.push((
+                Rect::new(inner.x, inner.y + row as u16, inner.width, 1),
+                cmd.slash,
+            ));
+            Line::from(format!(
+                "{} {:<15} {}",
+                if selected { "›" } else { " " },
+                cmd.slash,
+                cmd.label
+            ))
+            .style(if selected {
+                Style::default().bg(theme.selection).fg(theme.fg)
+            } else {
+                theme.surface_style()
+            })
         })
         .collect();
     frame.render_widget(
@@ -171,12 +88,11 @@ pub fn render_active_overlay(
     theme: &RatatuiTheme,
     hits: &mut HitRegions,
 ) {
-    let _ = hits;
     match &state.modal {
         ModalState::CommandPalette {
             query,
             selected_idx,
-        } => render_command_palette(frame, area, query, *selected_idx, theme),
+        } => render_command_palette(frame, area, query, *selected_idx, theme, hits),
         ModalState::ThemeStudio {
             saved_id,
             selected_idx,
@@ -204,7 +120,7 @@ pub fn render_active_overlay(
             changes,
             selected_idx,
         } => render_diff_review(frame, area, changes, *selected_idx, theme),
-        ModalState::HelpDrawer => render_help_drawer(frame, area, theme),
+        ModalState::HelpDrawer { scroll } => render_help_drawer(frame, area, theme, *scroll),
         ModalState::None | ModalState::TrustDialog { .. } | ModalState::Approval { .. } => {}
     }
 }
@@ -246,6 +162,7 @@ fn render_command_palette(
     query: &str,
     selected_idx: usize,
     theme: &RatatuiTheme,
+    hits: &mut HitRegions,
 ) {
     let inner = overlay_frame(frame, area, "Command Palette (Ctrl+P)", 76, 20, theme);
     let rows = Layout::default()
@@ -281,10 +198,18 @@ fn render_command_palette(
     );
 
     let items = filter_palette_commands(query);
+    let height = usize::from(rows[1].height);
+    let start = (selected_idx + 1).saturating_sub(height);
     let lines: Vec<Line<'static>> = items
         .iter()
         .enumerate()
+        .skip(start)
+        .take(height)
         .map(|(i, item)| {
+            hits.command_rows.push((
+                Rect::new(rows[1].x, rows[1].y + (i - start) as u16, rows[1].width, 1),
+                item.slash,
+            ));
             let sel = i == selected_idx;
             let bg = if sel { theme.selection } else { theme.surface };
             Line::from(vec![
@@ -731,7 +656,9 @@ fn render_session_picker(
             Style::default().bg(theme.surface).fg(theme.muted),
         )));
     } else {
-        for (i, s) in sessions.iter().take(12).enumerate() {
+        let height = usize::from(inner.height.saturating_sub(2));
+        let start = (selected_idx + 1).saturating_sub(height);
+        for (i, s) in sessions.iter().enumerate().skip(start).take(height) {
             let sel = i == selected_idx;
             let bg = if sel { theme.selection } else { theme.surface };
             lines.push(Line::from(vec![
@@ -744,7 +671,7 @@ fn render_session_picker(
                     Style::default().bg(bg).fg(theme.accent),
                 ),
                 Span::styled(
-                    format!("{:<12} ", s.trust_mode),
+                    format!("{} ", s.updated_at.get(..16).unwrap_or(&s.updated_at)),
                     Style::default().bg(bg).fg(theme.warning),
                 ),
                 Span::styled(
@@ -906,46 +833,35 @@ fn render_diff_review(
     );
 }
 
-fn render_help_drawer(frame: &mut Frame<'_>, area: Rect, theme: &RatatuiTheme) {
-    let inner = overlay_frame(frame, area, "Soteria Help & Keybindings", 78, 20, theme);
-    let rows = [
-        ("Ctrl+P", "Command Palette"),
-        ("Ctrl+O / /details", "Expand/collapse tool output details"),
-        ("Esc", "Interrupt active stream / close modal"),
-        ("/themes", "Open Theme Studio (8 palettes, live preview)"),
-        ("/context", "Inspect live Context Governor token breakdown"),
-        ("/audit", "Run zero-LLM security workbench scan"),
-        (
-            "/capabilities",
-            "Inspect host tools & container/sandbox tiers",
-        ),
-        ("/diff", "Review session file changes"),
-        ("/config", "Open settings drawer (/ non-trapping filter)"),
-        ("/resume", "Browse persisted SQLite sessions"),
-        ("!<cmd>", "Execute shell command directly (Trusted only)"),
-    ];
-    let mut lines: Vec<Line<'static>> = rows
-        .iter()
-        .map(|(k, desc)| {
-            Line::from(vec![
-                Span::styled(
-                    format!("  {:<20}", k),
-                    Style::default()
-                        .bg(theme.surface)
-                        .fg(theme.accent)
-                        .add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(*desc, Style::default().bg(theme.surface).fg(theme.fg)),
-            ])
-        })
-        .collect();
-    lines.push(Line::from(""));
-    lines.push(Line::from(Span::styled(
-        "Esc close",
-        Style::default().bg(theme.surface).fg(theme.muted),
-    )));
+fn render_help_drawer(frame: &mut Frame<'_>, area: Rect, theme: &RatatuiTheme, scroll: usize) {
+    let inner = overlay_frame(
+        frame,
+        area,
+        "Soteria Help · ↑↓ scroll · Esc close",
+        78,
+        20,
+        theme,
+    );
+    let lines = [
+        Line::from("Ctrl+P   Search commands"),
+        Line::from("Ctrl+O   Toggle tool output details"),
+        Line::from("Esc      Close overlay or interrupt a turn"),
+        Line::from(""),
+    ]
+    .into_iter()
+    .chain(COMMANDS.iter().map(|cmd| {
+        Line::from(format!(
+            "{:<24} {}",
+            format!("{} {}", cmd.slash, cmd.arguments),
+            cmd.label
+        ))
+    }))
+    .collect::<Vec<_>>();
+    let offset = scroll.min(lines.len().saturating_sub(inner.height.into()));
     frame.render_widget(
-        Paragraph::new(Text::from(lines)).style(theme.surface_style()),
+        Paragraph::new(lines)
+            .style(theme.surface_style())
+            .scroll((offset as u16, 0)),
         inner,
     );
 }

@@ -1,5 +1,6 @@
 //! Authoritative AgentSessionRuntime, ExecutionScheduler, loop guard, compaction, tools, and orchestration.
 
+pub mod commands;
 pub mod compact;
 pub mod loop_guard;
 pub mod mcp;

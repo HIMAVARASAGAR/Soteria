@@ -12,6 +12,7 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 similar = { workspace = true }
 soteria-core = { workspace = true }
+soteria-providers = { workspace = true }
 soteria-runtime = { workspace = true }
 soteria-security = { workspace = true }
 soteria-storage = { workspace = true }

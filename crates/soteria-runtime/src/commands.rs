@@ -1,0 +1,211 @@
+//! Built-in interactive command metadata and parsing shared by terminal clients.
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CommandId {
+    Context,
+    Compact,
+    Theme,
+    Diff,
+    Capabilities,
+    Audit,
+    Config,
+    Help,
+    Commands,
+    Resume,
+    ReadOnly,
+    Details,
+    Clear,
+    Exit,
+}
+
+#[derive(Debug)]
+pub struct CommandSpec {
+    pub id: CommandId,
+    pub slash: &'static str,
+    pub aliases: &'static [&'static str],
+    pub arguments: &'static str,
+    pub label: &'static str,
+    pub category: &'static str,
+}
+
+pub const COMMANDS: &[CommandSpec] = &[
+    CommandSpec {
+        id: CommandId::Context,
+        slash: "/context",
+        aliases: &[],
+        arguments: "",
+        label: "Inspect the context budget and token usage",
+        category: "Telemetry",
+    },
+    CommandSpec {
+        id: CommandId::Compact,
+        slash: "/compact",
+        aliases: &[],
+        arguments: "",
+        label: "Compact older messages into conversation memory",
+        category: "Telemetry",
+    },
+    CommandSpec {
+        id: CommandId::Theme,
+        slash: "/theme",
+        aliases: &["/themes"],
+        arguments: "[palette]",
+        label: "Change the terminal theme",
+        category: "Appearance",
+    },
+    CommandSpec {
+        id: CommandId::Diff,
+        slash: "/diff",
+        aliases: &[],
+        arguments: "",
+        label: "Review session file changes",
+        category: "Workspace",
+    },
+    CommandSpec {
+        id: CommandId::Capabilities,
+        slash: "/capabilities",
+        aliases: &[],
+        arguments: "",
+        label: "Inspect host capabilities",
+        category: "Security",
+    },
+    CommandSpec {
+        id: CommandId::Audit,
+        slash: "/audit",
+        aliases: &["/scan"],
+        arguments: "",
+        label: "Scan workspace files and inspect findings",
+        category: "Security",
+    },
+    CommandSpec {
+        id: CommandId::Config,
+        slash: "/config",
+        aliases: &["/settings"],
+        arguments: "",
+        label: "Inspect configuration",
+        category: "Settings",
+    },
+    CommandSpec {
+        id: CommandId::Help,
+        slash: "/help",
+        aliases: &[],
+        arguments: "",
+        label: "Show keybindings and available commands",
+        category: "Help",
+    },
+    CommandSpec {
+        id: CommandId::Commands,
+        slash: "/commands",
+        aliases: &[],
+        arguments: "[filter]",
+        label: "Search available commands",
+        category: "View",
+    },
+    CommandSpec {
+        id: CommandId::Resume,
+        slash: "/resume",
+        aliases: &["/continue"],
+        arguments: "[session]",
+        label: "Resume a saved workspace conversation",
+        category: "Sessions",
+    },
+    CommandSpec {
+        id: CommandId::ReadOnly,
+        slash: "/read-only",
+        aliases: &[],
+        arguments: "",
+        label: "Restrict the current session to read-only access",
+        category: "Security",
+    },
+    CommandSpec {
+        id: CommandId::Details,
+        slash: "/details",
+        aliases: &[],
+        arguments: "",
+        label: "Expand or collapse tool output",
+        category: "View",
+    },
+    CommandSpec {
+        id: CommandId::Clear,
+        slash: "/clear",
+        aliases: &["/reset", "/new"],
+        arguments: "",
+        label: "Start a fresh conversation",
+        category: "Sessions",
+    },
+    CommandSpec {
+        id: CommandId::Exit,
+        slash: "/exit",
+        aliases: &["/quit"],
+        arguments: "",
+        label: "Exit Soteria",
+        category: "Sessions",
+    },
+];
+
+pub fn parse_command(input: &str) -> Result<(&'static CommandSpec, &str), String> {
+    let (name, args) = input
+        .trim()
+        .split_once(char::is_whitespace)
+        .unwrap_or((input.trim(), ""));
+    let spec = COMMANDS
+        .iter()
+        .find(|cmd| cmd.slash == name || cmd.aliases.contains(&name))
+        .ok_or_else(|| "Unknown command. Use /commands to search.".to_string())?;
+    if spec.arguments.is_empty() && !args.trim().is_empty() {
+        return Err(format!("{} takes no arguments", spec.slash));
+    }
+    Ok((spec, args.trim()))
+}
+
+pub fn completions(input: &str) -> Vec<&'static CommandSpec> {
+    let Some(prefix) = input.strip_prefix('/') else {
+        return vec![];
+    };
+    if prefix.contains(char::is_whitespace) {
+        return vec![];
+    }
+    let mut found: Vec<_> = COMMANDS
+        .iter()
+        .filter(|cmd| {
+            cmd.slash.starts_with(input) || cmd.aliases.iter().any(|a| a.starts_with(input))
+        })
+        .collect();
+    found.sort_by_key(|cmd| !(cmd.slash == input || cmd.aliases.contains(&input)));
+    found
+}
+
+pub fn filter_palette_commands(query: &str) -> Vec<&'static CommandSpec> {
+    let q = query.trim().trim_start_matches('/').to_ascii_lowercase();
+    COMMANDS
+        .iter()
+        .filter(|cmd| {
+            cmd.id != CommandId::Commands
+                && (cmd.slash.contains(&q)
+                    || cmd.aliases.iter().any(|alias| alias.contains(&q))
+                    || cmd.label.to_ascii_lowercase().contains(&q)
+                    || cmd.category.to_ascii_lowercase().contains(&q))
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_name_is_unique_and_round_trips() {
+        let mut names = std::collections::HashSet::new();
+        for cmd in COMMANDS {
+            for name in std::iter::once(cmd.slash).chain(cmd.aliases.iter().copied()) {
+                assert!(names.insert(name));
+                assert_eq!(parse_command(name).unwrap().0.id, cmd.id);
+                assert_eq!(completions(name)[0].id, cmd.id);
+            }
+        }
+        assert!(parse_command("/quit accidental").is_err());
+        assert!(parse_command("/unregistered").is_err());
+        assert_eq!(parse_command("/commands  a filter ").unwrap().1, "a filter");
+        assert!(completions("/theme paper").is_empty());
+    }
+}

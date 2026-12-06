@@ -2711,6 +2711,7 @@ dependencies = [
  "serde_json",
  "similar",
  "soteria-core",
+ "soteria-providers",
  "soteria-runtime",
  "soteria-security",
  "soteria-storage",

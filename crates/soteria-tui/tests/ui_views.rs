@@ -26,6 +26,8 @@ fn base_state(palette: SoteriaPaletteId) -> AppStateSnapshot {
         expand_details: false,
         active_turn_spinner: None,
         input: String::new(),
+        conversation_change: None,
+        completion_index: 0,
         input_cursor_cols: 0,
         scroll_from_bottom: 0,
         focus: FocusTarget::Composer,
@@ -89,7 +91,7 @@ fn renders_all_cp7_overlays_without_panic_and_validates_text_content() {
     };
     term.draw(|f| render_app(f, &s, &mut hits)).unwrap();
     assert!(buffer_text(&term).contains("Command Palette"));
-    assert!(buffer_text(&term).contains("/themes"));
+    assert!(buffer_text(&term).contains("/theme"));
 
     // 2. Theme Studio listing all 8 palettes
     s.modal = ModalState::ThemeStudio {

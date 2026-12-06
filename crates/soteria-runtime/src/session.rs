@@ -93,6 +93,14 @@ impl RuntimeSession {
         }
     }
 
+    pub fn provider_label(&self) -> Option<String> {
+        self.inner
+            .lock()
+            .expect("session mutex")
+            .provider_label
+            .clone()
+    }
+
     pub fn trust_mode(&self) -> TrustMode {
         self.inner
             .lock()
@@ -858,6 +866,38 @@ impl AgentSessionRuntime {
         Ok(session)
     }
 
+    /// Switch the interactive conversation without transferring approvals or authority from a saved session.
+    pub fn switch_conversation(
+        &self,
+        current: &RuntimeSession,
+        id: Option<&str>,
+    ) -> Result<RuntimeSession, String> {
+        if current.diagnostics().active_turn_id.is_some() {
+            return Err(
+                "Finish or interrupt the active turn before switching conversations.".into(),
+            );
+        }
+        let provider = current.provider.lock().expect("provider mutex").clone();
+        let next = if let Some(id) = id {
+            let record = self
+                .storage
+                .session(id)
+                .map_err(|err| err.to_string())?
+                .ok_or("Conversation not found")?;
+            if current.cwd != std::path::Path::new(&record.cwd) || id == current.session_id {
+                return Err("Select a different conversation from this workspace.".into());
+            }
+            self.resume_session_with_trust(id, provider, current.trust_mode())?
+        } else {
+            self.create_session(&current.cwd, current.trust_mode(), provider)?
+        };
+        self.sessions
+            .lock()
+            .expect("sessions mutex")
+            .remove(&current.session_id);
+        Ok(next)
+    }
+
     pub fn list_sessions(&self, limit: usize) -> Result<Vec<SessionRecord>, String> {
         self.storage
             .list_recent_sessions(limit)
@@ -870,6 +910,15 @@ impl AgentSessionRuntime {
         session_id: &str,
         provider: Option<Arc<dyn ProviderAdapter>>,
     ) -> Result<RuntimeSession, String> {
+        self.resume_session_with_trust(session_id, provider, TrustMode::UntrustedReadOnly)
+    }
+
+    pub fn resume_session_with_trust(
+        &self,
+        session_id: &str,
+        provider: Option<Arc<dyn ProviderAdapter>>,
+        trust_mode: TrustMode,
+    ) -> Result<RuntimeSession, String> {
         if let Some(existing) = self
             .sessions
             .lock()
@@ -877,24 +926,16 @@ impl AgentSessionRuntime {
             .get(session_id)
             .cloned()
         {
+            existing.set_trust_mode(trust_mode);
             return Ok(existing);
         }
 
-        let recent = self
+        let record = self
             .storage
-            .list_recent_sessions(200)
-            .map_err(|e| e.to_string())?;
-        let record = recent
-            .into_iter()
-            .find(|r| r.id == session_id)
+            .session(session_id)
+            .map_err(|e| e.to_string())?
             .ok_or_else(|| format!("Session `{session_id}` not found"))?;
-
         let cwd_path = PathBuf::from(&record.cwd);
-        let trust_mode = match record.trust_mode.as_str() {
-            "Trusted" => TrustMode::Trusted,
-            "ReadOnly" => TrustMode::ReadOnly,
-            _ => TrustMode::UntrustedReadOnly,
-        };
 
         let stored_msgs = self
             .storage
@@ -912,14 +953,10 @@ impl AgentSessionRuntime {
             })
             .collect();
 
-        let model = provider
-            .as_ref()
-            .map(|p| p.model().to_string())
-            .or(record.model);
+        let model = provider.as_ref().map(|p| p.model().to_string());
         let provider_label = provider
             .as_ref()
-            .map(|p| p.kind().display_name().to_string())
-            .or(record.provider);
+            .map(|p| p.kind().display_name().to_string());
 
         let _ = self.storage.append_semantic_event(
             session_id,

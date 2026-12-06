@@ -1,7 +1,7 @@
 # Soteria Rust Engineering State
 
 ## Current Checkpoint
-**CP9 — Final Release Qualification & Migration Complete (VERIFIED)**
+**Phase II in progress.** CP9 qualified the original build. Functional acceptance remains open. See [the parity matrix](FUNCTIONAL_PARITY.md) and [current task](CURRENT_TASK.md).
 
 ## Completed Work
 - **CP0** (`13706f5`): Independent 8-crate Cargo workspace & migration ledger.

@@ -99,6 +99,12 @@ async fn main() -> Result<()> {
         .or(prefs.theme)
         .unwrap_or(SoteriaPaletteId::Lavender);
 
+    let cwd = if let Some(id) = &cli.resume {
+        let record = storage.session(id)?.context("Conversation not found")?;
+        std::fs::canonicalize(record.cwd).context("resolve saved workspace")?
+    } else {
+        cwd
+    };
     let cwd_key = cwd.display().to_string();
     let workspace_previously_trusted =
         prefs.trusted_workspaces.get(&cwd_key).copied() == Some(true);
@@ -120,7 +126,7 @@ async fn main() -> Result<()> {
     let runtime = AgentSessionRuntime::new(storage);
     let session = if let Some(ref sid) = cli.resume {
         runtime
-            .resume_session(sid, provider)
+            .resume_session_with_trust(sid, provider, initial_trust)
             .map_err(|e| anyhow::anyhow!(e))?
     } else {
         runtime
@@ -164,6 +170,7 @@ async fn main() -> Result<()> {
     }
 
     run_interactive_tui(
+        &runtime,
         session,
         RunTuiOptions {
             initial_palette: palette,

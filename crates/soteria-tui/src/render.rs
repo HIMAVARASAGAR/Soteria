@@ -44,7 +44,7 @@ pub fn render_app(frame: &mut Frame<'_>, state: &AppStateSnapshot, hits: &mut Hi
     render_footer(frame, root[3], state, theme);
 
     if matches!(state.modal, ModalState::None) {
-        render_autocomplete_strip(frame, root[2], &state.input, theme);
+        render_autocomplete_strip(frame, root[2], state, hits, theme);
     }
 
     match &state.modal {
@@ -79,7 +79,7 @@ fn render_header(
         ModalState::SessionPicker { .. } => "Sessions",
         ModalState::ConfigDrawer { .. } => "Config",
         ModalState::DiffReview { .. } => "Diff Review",
-        ModalState::HelpDrawer => "Help",
+        ModalState::HelpDrawer { .. } => "Help",
         ModalState::None => {
             if state.active_turn_spinner.is_some() {
                 "Conversation"

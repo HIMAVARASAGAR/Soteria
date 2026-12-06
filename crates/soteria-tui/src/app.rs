@@ -13,6 +13,7 @@ use soteria_core::events::{ExecutionPhase, RuntimeEvent, StreamDeltaKind};
 use soteria_core::theme::SoteriaPaletteId;
 use soteria_core::workbench::{ApprovalChoice, StructuredApprovalRequest};
 use soteria_runtime::RuntimeSession;
+use soteria_runtime::commands::{COMMANDS, CommandId, completions, parse_command};
 use soteria_security::trust::TrustMode;
 use std::collections::HashSet;
 use std::time::Duration;
@@ -66,7 +67,9 @@ pub enum ModalState {
         changes: Vec<soteria_core::workbench::FileChangeRecord>,
         selected_idx: usize,
     },
-    HelpDrawer,
+    HelpDrawer {
+        scroll: usize,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -97,6 +100,7 @@ pub enum TranscriptItem {
 #[derive(Default)]
 pub struct HitRegions {
     pub composer: Option<Rect>,
+    pub command_rows: Vec<(Rect, &'static str)>,
     pub modal_buttons: Vec<(Rect, usize)>,
     pub tool_rows: Vec<(Rect, String)>,
 }
@@ -105,6 +109,7 @@ impl HitRegions {
     pub fn clear(&mut self) {
         self.composer = None;
         self.modal_buttons.clear();
+        self.command_rows.clear();
         self.tool_rows.clear();
     }
 }
@@ -122,12 +127,38 @@ pub struct AppStateSnapshot {
     pub expand_details: bool,
     pub active_turn_spinner: Option<(String, String)>,
     pub input: String,
+    pub conversation_change: Option<ConversationChange>,
+    pub completion_index: usize,
     pub input_cursor_cols: usize,
     pub scroll_from_bottom: u16,
     pub focus: FocusTarget,
     pub modal: ModalState,
     pub last_tokens: Option<(u64, u64)>,
     pub modal_tx: Option<tokio::sync::mpsc::UnboundedSender<ModalState>>,
+}
+
+pub enum ConversationChange {
+    Fresh,
+    Resume(String),
+}
+
+fn conversation_transcript(session: &RuntimeSession) -> Vec<TranscriptItem> {
+    use soteria_providers::ProviderMessage;
+    session
+        .messages()
+        .into_iter()
+        .filter_map(|message| match message {
+            ProviderMessage::User { content } => Some(TranscriptItem::User { text: content }),
+            ProviderMessage::Assistant {
+                content: Some(text),
+                ..
+            } => Some(TranscriptItem::Assistant {
+                text,
+                thinking: None,
+            }),
+            _ => None,
+        })
+        .collect()
 }
 
 pub struct RunTuiOptions {
@@ -137,7 +168,8 @@ pub struct RunTuiOptions {
 }
 
 pub async fn run_interactive_tui(
-    session: RuntimeSession,
+    runtime: &soteria_runtime::AgentSessionRuntime,
+    mut session: RuntimeSession,
     opts: RunTuiOptions,
 ) -> std::io::Result<()> {
     let mut guard = TerminalGuard::enter(opts.mouse_enabled)?;
@@ -152,7 +184,7 @@ pub async fn run_interactive_tui(
     let branch = detect_git_branch(&session.cwd);
     let (modal_tx, mut modal_rx) = tokio::sync::mpsc::unbounded_channel::<ModalState>();
     let diag = session.diagnostics();
-    let provider_label = diag.model.as_ref().map(|_| "configured".to_string());
+    let provider_label = session.provider_label();
 
     let mut state = AppStateSnapshot {
         theme: RatatuiTheme::from_palette(opts.initial_palette, no_color),
@@ -162,11 +194,13 @@ pub async fn run_interactive_tui(
         branch,
         provider_label,
         model_label: diag.model,
-        transcript: Vec::new(),
+        transcript: conversation_transcript(&session),
         expanded_tools: HashSet::new(),
         expand_details: false,
         active_turn_spinner: None,
         input: String::new(),
+        conversation_change: None,
+        completion_index: 0,
         input_cursor_cols: 0,
         scroll_from_bottom: 0,
         focus: FocusTarget::Composer,
@@ -221,6 +255,38 @@ pub async fn run_interactive_tui(
                     Some(Ok(_)) => {}
                     Some(Err(_)) | None => break,
                 }
+            }
+        }
+        if let Some(change) = state.conversation_change.take() {
+            let id = match &change {
+                ConversationChange::Fresh => None,
+                ConversationChange::Resume(id) => Some(id.as_str()),
+            };
+            match runtime.switch_conversation(&session, id) {
+                Ok(next) => {
+                    session = next;
+                    rx = session.subscribe();
+                    let (tx, next_modal_rx) = tokio::sync::mpsc::unbounded_channel();
+                    modal_rx = next_modal_rx;
+                    state.modal_tx = Some(tx);
+                    state.transcript = conversation_transcript(&session);
+                    state.model_label = session.diagnostics().model;
+                    state.provider_label = session.provider_label();
+                    state.last_tokens = session
+                        .last_usage()
+                        .map(|u| (u.input_tokens, u.output_tokens));
+                    state.expanded_tools.clear();
+                    state.input.clear();
+                    state.input_cursor_cols = 0;
+                    state.completion_index = 0;
+                    state.scroll_from_bottom = 0;
+                    state.active_turn_spinner = None;
+                    state.modal = ModalState::None;
+                }
+                Err(text) => state.transcript.push(TranscriptItem::SystemNotice {
+                    text,
+                    is_error: true,
+                }),
             }
         }
     }
@@ -428,7 +494,7 @@ fn handle_key_event(
             query,
             selected_idx,
         } => {
-            let items = crate::overlays::filter_palette_commands(query);
+            let items = soteria_runtime::commands::filter_palette_commands(query);
             match key.code {
                 KeyCode::Esc => state.modal = ModalState::None,
                 KeyCode::Up if !items.is_empty() => {
@@ -548,21 +614,15 @@ fn handle_key_event(
             sessions,
             selected_idx,
         } => {
-            let len = sessions.len().clamp(1, 12);
+            let len = sessions.len().max(1);
             match key.code {
                 KeyCode::Esc => state.modal = ModalState::None,
                 KeyCode::Up => *selected_idx = (*selected_idx + len - 1) % len,
                 KeyCode::Down => *selected_idx = (*selected_idx + 1) % len,
                 KeyCode::Enter => {
                     if let Some(rec) = sessions.get(*selected_idx) {
-                        state.transcript.push(TranscriptItem::SystemNotice {
-                            text: format!(
-                                "Selected session {} (run `soteria --resume {}` to attach full turn state).",
-                                &rec.id[..8.min(rec.id.len())],
-                                rec.id
-                            ),
-                            is_error: false,
-                        });
+                        state.conversation_change =
+                            Some(ConversationChange::Resume(rec.id.clone()));
                     }
                     state.modal = ModalState::None;
                 }
@@ -572,10 +632,18 @@ fn handle_key_event(
         }
         ModalState::ContextInspector { .. }
         | ModalState::CapabilitiesView { .. }
-        | ModalState::DiffReview { .. }
-        | ModalState::HelpDrawer => {
+        | ModalState::DiffReview { .. } => {
             if matches!(key.code, KeyCode::Esc | KeyCode::Enter) {
                 state.modal = ModalState::None;
+            }
+            return false;
+        }
+        ModalState::HelpDrawer { scroll } => {
+            match key.code {
+                KeyCode::Down => *scroll = (*scroll + 1).min(COMMANDS.len()),
+                KeyCode::Up => *scroll = scroll.saturating_sub(1),
+                KeyCode::Esc | KeyCode::Enter => state.modal = ModalState::None,
+                _ => {}
             }
             return false;
         }
@@ -599,6 +667,40 @@ fn handle_key_event(
         return false;
     }
 
+    let matches = completions(&state.input);
+    if !matches.is_empty() {
+        let len = matches.len();
+        match key.code {
+            KeyCode::Down | KeyCode::Up => {
+                let delta = if key.code == KeyCode::Down {
+                    1
+                } else {
+                    len - 1
+                };
+                state.completion_index = (state.completion_index + delta) % len;
+                return false;
+            }
+            KeyCode::Tab | KeyCode::Enter => {
+                let cmd = matches[state.completion_index.min(len - 1)];
+                state.completion_index = 0;
+                if key.code == KeyCode::Enter {
+                    state.input.clear();
+                    state.input_cursor_cols = 0;
+                    return handle_composer_submit(state, session, cmd.slash.into());
+                }
+                state.input = format!("{} ", cmd.slash);
+                state.input_cursor_cols = state.input.width();
+                return false;
+            }
+            KeyCode::Esc => {
+                state.input.clear();
+                state.input_cursor_cols = 0;
+                state.completion_index = 0;
+                return false;
+            }
+            _ => {}
+        }
+    }
     match key.code {
         KeyCode::Esc => {
             let _ = session.cancel_active_turn();
@@ -610,6 +712,7 @@ fn handle_key_event(
             state.scroll_from_bottom = state.scroll_from_bottom.saturating_sub(6);
         }
         KeyCode::Backspace => {
+            state.completion_index = 0;
             state.input.pop();
             state.input_cursor_cols = state.input.width();
         }
@@ -623,6 +726,7 @@ fn handle_key_event(
         }
         KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
             state.focus = FocusTarget::Composer;
+            state.completion_index = 0;
             state.input.push(c);
             state.input_cursor_cols = state.input.width();
         }
@@ -648,6 +752,18 @@ fn handle_mouse_event(
             state.scroll_from_bottom = state.scroll_from_bottom.saturating_sub(3);
         }
         MouseEventKind::Down(MouseButton::Left) => {
+            if let Some((_, command)) = hits
+                .command_rows
+                .iter()
+                .find(|(rect, _)| rect.contains((x, y).into()))
+            {
+                state.modal = ModalState::None;
+                state.input.clear();
+                state.input_cursor_cols = 0;
+                state.completion_index = 0;
+                *should_quit = handle_composer_submit(state, session, (*command).into());
+                return;
+            }
             for (rect, idx) in &hits.modal_buttons {
                 if rect.contains((x, y).into()) {
                     match state.modal.clone() {
@@ -730,143 +846,155 @@ fn handle_composer_submit(
     session: &RuntimeSession,
     text: String,
 ) -> bool {
-    if text == "/exit" || text == "/quit" {
-        return true;
-    }
-    if text == "/clear" {
-        state.transcript.clear();
-        state.scroll_from_bottom = 0;
-        return false;
-    }
-    if text == "/details" {
-        state.expand_details = !state.expand_details;
-        return false;
-    }
-    if text == "/read-only" {
-        let next = if state.trust_mode == TrustMode::ReadOnly {
-            TrustMode::Trusted
-        } else {
-            TrustMode::ReadOnly
-        };
-        session.set_trust_mode(next);
-        state.trust_mode = next;
-        state.transcript.push(TranscriptItem::SystemNotice {
-            text: format!("Workspace authority switched to {next:?}"),
-            is_error: false,
-        });
-        return false;
-    }
-    if text == "/themes" || text == "/theme" {
-        let all = SoteriaPaletteId::ALL.to_vec();
-        let idx = all.iter().position(|&p| p == state.theme.id).unwrap_or(0);
-        state.modal = ModalState::ThemeStudio {
-            saved_id: state.theme.id,
-            selected_idx: idx,
-            palettes: all,
-        };
-        return false;
-    }
-    if let Some(arg) = text.strip_prefix("/theme ") {
-        let chosen = arg.trim();
-        if let Some(id) = SoteriaPaletteId::from_name_or_alias(chosen) {
-            state.theme = RatatuiTheme::from_palette(id, state.theme.no_color);
-            if let Ok(mut prefs) = session.storage().load_preferences() {
-                prefs.theme = Some(id);
-                let _ = session.storage().save_preferences(&prefs);
+    if text.starts_with('/') {
+        let (spec, args) = match parse_command(&text) {
+            Ok(parsed) => parsed,
+            Err(error) => {
+                state.transcript.push(TranscriptItem::SystemNotice {
+                    text: error,
+                    is_error: true,
+                });
+                return false;
             }
-            state.transcript.push(TranscriptItem::SystemNotice {
-                text: format!("Theme applied: {}", state.theme.name),
-                is_error: false,
-            });
-        } else {
-            state.transcript.push(TranscriptItem::SystemNotice {
+        };
+        match spec.id {
+            CommandId::Exit => {
+                return true;
+            }
+            CommandId::Clear => {
+                state.conversation_change = Some(ConversationChange::Fresh);
+            }
+            CommandId::Details => {
+                state.expand_details = !state.expand_details;
+            }
+            CommandId::ReadOnly => {
+                let next = TrustMode::ReadOnly;
+                session.set_trust_mode(next);
+                state.trust_mode = next;
+                state.transcript.push(TranscriptItem::SystemNotice {
+                    text: format!("Workspace authority switched to {next:?}"),
+                    is_error: false,
+                });
+            }
+            CommandId::Theme if args.is_empty() => {
+                let all = SoteriaPaletteId::ALL.to_vec();
+                let idx = all.iter().position(|&p| p == state.theme.id).unwrap_or(0);
+                state.modal = ModalState::ThemeStudio {
+                    saved_id: state.theme.id,
+                    selected_idx: idx,
+                    palettes: all,
+                };
+            }
+            CommandId::Theme => {
+                let chosen = args;
+                if let Some(id) = SoteriaPaletteId::from_name_or_alias(chosen) {
+                    state.theme = RatatuiTheme::from_palette(id, state.theme.no_color);
+                    if let Ok(mut prefs) = session.storage().load_preferences() {
+                        prefs.theme = Some(id);
+                        let _ = session.storage().save_preferences(&prefs);
+                    }
+                    state.transcript.push(TranscriptItem::SystemNotice {
+                        text: format!("Theme applied: {}", state.theme.name),
+                        is_error: false,
+                    });
+                } else {
+                    state.transcript.push(TranscriptItem::SystemNotice {
                 text: format!("Unknown theme `{chosen}`. Try: lavender, paper, obsidian, midnight, ember, jade, dusk, retro."),
                 is_error: true,
             });
-        }
-        return false;
-    }
-    if text == "/commands" {
-        state.modal = ModalState::CommandPalette {
-            query: String::new(),
-            selected_idx: 0,
-        };
-        return false;
-    }
-    if text == "/context" {
-        state.modal = ModalState::ContextInspector {
-            report: session.context_usage(),
-        };
-        return false;
-    }
-    if text == "/capabilities" {
-        state.modal = ModalState::CapabilitiesView {
-            report: soteria_workbench::probe_host_capabilities(),
-        };
-        return false;
-    }
-    if text == "/audit" || text == "/scan" {
-        state.transcript.push(TranscriptItem::SystemNotice {
-            text: "Running deterministic zero-LLM workbench security scan…".into(),
-            is_error: false,
-        });
-        let cwd = session.cwd.clone();
-        if let Some(mtx) = state.modal_tx.clone() {
-            tokio::spawn(async move {
-                if let Ok(scan) = soteria_workbench::run_deterministic_security_scan(
-                    &cwd,
-                    soteria_workbench::UnifiedScanMode::All,
-                    true,
-                )
-                .await
-                {
-                    let _ = mtx.send(ModalState::FindingsDrawer {
-                        scan,
-                        selected_idx: 0,
+                }
+            }
+            CommandId::Commands => {
+                state.modal = ModalState::CommandPalette {
+                    query: args.into(),
+                    selected_idx: 0,
+                };
+            }
+            CommandId::Context => {
+                state.modal = ModalState::ContextInspector {
+                    report: session.context_usage(),
+                };
+            }
+            CommandId::Capabilities => {
+                state.modal = ModalState::CapabilitiesView {
+                    report: soteria_workbench::probe_host_capabilities(),
+                };
+            }
+            CommandId::Audit => {
+                state.transcript.push(TranscriptItem::SystemNotice {
+                    text: "Running deterministic zero-LLM workbench security scan…".into(),
+                    is_error: false,
+                });
+                let cwd = session.cwd.clone();
+                if let Some(mtx) = state.modal_tx.clone() {
+                    tokio::spawn(async move {
+                        if let Ok(scan) = soteria_workbench::run_deterministic_security_scan(
+                            &cwd,
+                            soteria_workbench::UnifiedScanMode::All,
+                            true,
+                        )
+                        .await
+                        {
+                            let _ = mtx.send(ModalState::FindingsDrawer {
+                                scan,
+                                selected_idx: 0,
+                            });
+                        }
                     });
                 }
-            });
-        }
-        return false;
-    }
-    if text == "/resume" {
-        let sessions = session
-            .storage()
-            .list_recent_sessions(25)
-            .unwrap_or_default();
-        state.modal = ModalState::SessionPicker {
-            sessions,
-            selected_idx: 0,
-        };
-        return false;
-    }
-    if text == "/config" {
-        state.modal = ModalState::ConfigDrawer {
-            filter: String::new(),
-            searching: false,
-            selected_idx: 0,
-        };
-        return false;
-    }
-    if text == "/diff" {
-        let changes = session.workbench_state().file_changes;
-        state.modal = ModalState::DiffReview {
-            changes,
-            selected_idx: 0,
-        };
-        return false;
-    }
-    if text == "/compact" {
-        let ok = session.compact_now(6);
-        state.transcript.push(TranscriptItem::SystemNotice {
-            text: if ok {
-                "Compacted older history into SQLite FTS5 virtual memory."
-            } else {
-                "Conversation too short to compact yet."
             }
-            .into(),
-            is_error: false,
-        });
+            CommandId::Resume => {
+                match session
+                    .storage()
+                    .workspace_sessions(&session.cwd, &session.session_id)
+                {
+                    Ok(sessions) if args.is_empty() => {
+                        state.modal = ModalState::SessionPicker {
+                            sessions,
+                            selected_idx: 0,
+                        }
+                    }
+                    Ok(sessions) if sessions.iter().any(|s| s.id == args) => {
+                        state.conversation_change = Some(ConversationChange::Resume(args.into()))
+                    }
+                    Ok(_) => state.transcript.push(TranscriptItem::SystemNotice {
+                        text: "No matching conversation in this workspace.".into(),
+                        is_error: true,
+                    }),
+                    Err(e) => state.transcript.push(TranscriptItem::SystemNotice {
+                        text: e.to_string(),
+                        is_error: true,
+                    }),
+                }
+            }
+            CommandId::Config => {
+                state.modal = ModalState::ConfigDrawer {
+                    filter: String::new(),
+                    searching: false,
+                    selected_idx: 0,
+                };
+            }
+            CommandId::Diff => {
+                let changes = session.workbench_state().file_changes;
+                state.modal = ModalState::DiffReview {
+                    changes,
+                    selected_idx: 0,
+                };
+            }
+            CommandId::Compact => {
+                let ok = session.compact_now(6);
+                state.transcript.push(TranscriptItem::SystemNotice {
+                    text: if ok {
+                        "Compacted older history into SQLite FTS5 virtual memory."
+                    } else {
+                        "Conversation too short to compact yet."
+                    }
+                    .into(),
+                    is_error: false,
+                });
+            }
+            CommandId::Help => state.modal = ModalState::HelpDrawer { scroll: 0 },
+        }
         return false;
     }
     if let Some(shell_cmd) = text.strip_prefix('!') {
@@ -914,10 +1042,6 @@ fn handle_composer_submit(
                 });
             }
         }
-        return false;
-    }
-    if text == "/help" {
-        state.modal = ModalState::HelpDrawer;
         return false;
     }
 

@@ -1,5 +1,5 @@
 # Phase II handoff
 
-Baseline 86f8957 on main. Integrated TypeScript reference b9f8120f. Cargo check --locked --workspace --all-targets passed offline before edits. P0 registration inventory is in FUNCTIONAL_PARITY.md. Runtime enumeration of feature gates and per-handler qualification remain open.
+The command registry, navigation, new conversation and workspace resume changes were exercised with the native binary under a 120×35 pseudo-terminal using an isolated temporary config. Verified slash results beyond row five, palette dispatch, Tab completion, persisted theme, unknown-command rejection, fresh session ID and restored transcript. Computer Use denied Terminal.app access. Full cargo test --workspace --no-fail-fast reached seven pre-existing loopback mock cases whose listeners the sandbox denied. All other test binaries passed.
 
-P1 in progress. Replace independent palette, help and string dispatch lists with one typed registry, then exercise slash selection, error dispatch and real session operations in a disposable workspace. P2 needs isolated credential handling before testing authenticated model selection. No live accounts or provider requests authorized.
+Next, harden child-process credential isolation and workspace trust, then connect provider profiles, model selection and reasoning to request construction. The baseline and pending registrations are in FUNCTIONAL_PARITY.md. No live account authorization or paid requests were made.

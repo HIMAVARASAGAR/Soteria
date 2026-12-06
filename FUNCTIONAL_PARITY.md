@@ -83,7 +83,7 @@ Reference snapshot: Soteria-integration at b9f8120f. CP9 baseline: 86f8957. The 
 | extraUsageNonInteractive | extra-usage/index | extra-usage | — | Built-in | Pending |
 | rateLimitOptions | rate-limit-options/index | rate-limit-options | — | Built-in | Pending |
 | usage | usage/index | usage | — | Built-in | Pending |
-| usageReport | insights | project_areas | — | Built-in | Pending |
+| usageReport | insights | insights | — | Built-in | Pending |
 | vim | vim/index | vim | — | Built-in | Pending |
 | wiki | wiki/index | wiki | [init\|status] | Built-in | Pending |
 | webCmd | remote-setup/index | web-setup | — | Conditional (see registry) | Pending |
@@ -105,33 +105,38 @@ Reference snapshot: Soteria-integration at b9f8120f. CP9 baseline: 86f8957. The 
 | sandboxToggle | sandbox-toggle/index | sandbox | exclude "command pattern" | Built-in | Pending |
 | logout | logout/index | logout | — | Conditional (see registry) | Pending |
 | login | login/index | login | — | Conditional (see registry) | Pending |
-| backfillSessions | backfill-sessions/index | (dynamic or conditional) | — | Internal non-demo | Check source availability/build flag |
-| breakCache | break-cache/index | (dynamic or conditional) | — | Internal non-demo | Check source availability/build flag |
-| bughunter | bughunter/index | (dynamic or conditional) | — | Internal non-demo | Check source availability/build flag |
+| passes | passes/index | passes | — | Built-in | Pending |
+| peersCmd | peers/index | peers | — | UDS_INBOX | Pending |
+| tasks | tasks/index | tasks / bashes | — | Built-in | Pending |
+| workflowsCmd | workflows/index | workflows | — | WORKFLOW_SCRIPTS | Pending |
+| torch | torch | (conditional) | — | TORCH | Check source availability/build flag |
+| backfillSessions | backfill-sessions/index | (dynamic or conditional) | — | Internal non-demo | Source stub, filtered by isCommand |
+| breakCache | break-cache/index | (dynamic or conditional) | — | Internal non-demo | Source stub, filtered by isCommand |
+| bughunter | bughunter/index | (dynamic or conditional) | — | Internal non-demo | Source stub, filtered by isCommand |
 | commit | commit | commit | — | Internal non-demo | Pending |
 | commitPushPr | commit-push-pr | commit-push-pr | — | Internal non-demo | Pending |
-| ctx_viz | ctx_viz/index | (dynamic or conditional) | — | Internal non-demo | Check source availability/build flag |
-| goodClaude | good-claude/index | (dynamic or conditional) | — | Internal non-demo | Check source availability/build flag |
-| issue | issue/index | (dynamic or conditional) | — | Internal non-demo | Check source availability/build flag |
+| ctx_viz | ctx_viz/index | (dynamic or conditional) | — | Internal non-demo | Source stub, filtered by isCommand |
+| goodClaude | good-claude/index | (dynamic or conditional) | — | Internal non-demo | Source stub, filtered by isCommand |
+| issue | issue/index | (dynamic or conditional) | — | Internal non-demo | Source stub, filtered by isCommand |
 | initVerifiers | init-verifiers | init-verifiers | — | Internal non-demo | Pending |
-| mockLimits | mock-limits/index | (dynamic or conditional) | — | Internal non-demo | Check source availability/build flag |
+| mockLimits | mock-limits/index | (dynamic or conditional) | — | Internal non-demo | Source stub, filtered by isCommand |
 | bridgeKick | bridge-kick | bridge-kick | — | Internal non-demo | Pending |
 | version | version | version | — | Internal non-demo | Pending |
 | ultraplan | ultraplan | ultraplan | <prompt> | Internal non-demo | Pending |
 | subscribePr | subscribe-pr | (dynamic or conditional) | — | Internal non-demo | Check source availability/build flag |
 | resetLimits | reset-limits/index | (dynamic or conditional) | — | Internal non-demo | Check source availability/build flag |
 | resetLimitsNonInteractive | reset-limits/index | (dynamic or conditional) | — | Internal non-demo | Check source availability/build flag |
-| onboarding | onboarding/index | (dynamic or conditional) | — | Internal non-demo | Check source availability/build flag |
-| share | share/index | (dynamic or conditional) | — | Internal non-demo | Check source availability/build flag |
-| summary | summary/index | (dynamic or conditional) | — | Internal non-demo | Check source availability/build flag |
-| teleport | teleport/index | (dynamic or conditional) | — | Internal non-demo | Check source availability/build flag |
-| antTrace | ant-trace/index | (dynamic or conditional) | — | Internal non-demo | Check source availability/build flag |
-| perfIssue | perf-issue/index | (dynamic or conditional) | — | Internal non-demo | Check source availability/build flag |
-| env | env/index | (dynamic or conditional) | — | Internal non-demo | Check source availability/build flag |
-| oauthRefresh | oauth-refresh/index | (dynamic or conditional) | — | Internal non-demo | Check source availability/build flag |
-| debugToolCall | debug-tool-call/index | (dynamic or conditional) | — | Internal non-demo | Check source availability/build flag |
-| agentsPlatform | agents-platform/index | (dynamic or conditional) | — | Internal non-demo | Pending |
-| autofixPr | autofix-pr/index | (dynamic or conditional) | — | Internal non-demo | Check source availability/build flag |
+| onboarding | onboarding/index | (dynamic or conditional) | — | Internal non-demo | Source stub, filtered by isCommand |
+| share | share/index | (dynamic or conditional) | — | Internal non-demo | Source stub, filtered by isCommand |
+| summary | summary/index | (dynamic or conditional) | — | Internal non-demo | Source stub, filtered by isCommand |
+| teleport | teleport/index | (dynamic or conditional) | — | Internal non-demo | Source stub, filtered by isCommand |
+| antTrace | ant-trace/index | (dynamic or conditional) | — | Internal non-demo | Source stub, filtered by isCommand |
+| perfIssue | perf-issue/index | (dynamic or conditional) | — | Internal non-demo | Source stub, filtered by isCommand |
+| env | env/index | (dynamic or conditional) | — | Internal non-demo | Source stub, filtered by isCommand |
+| oauthRefresh | oauth-refresh/index | (dynamic or conditional) | — | Internal non-demo | Source stub, filtered by isCommand |
+| debugToolCall | debug-tool-call/index | (dynamic or conditional) | — | Internal non-demo | Source stub, filtered by isCommand |
+| agentsPlatform | agents-platform/index | (dynamic or conditional) | — | Internal non-demo | Source stub, filtered by isCommand |
+| autofixPr | autofix-pr/index | (dynamic or conditional) | — | Internal non-demo | Source stub, filtered by isCommand |
 
 Runtime additions from loadAllCommands/getCommands: bundled skills, built-in plugin skills, directory skills, workflows, plugin commands, plugin skills and subsequently discovered dynamic skills. Availability is re-evaluated after authentication changes. isEnabled, isHidden, command kind, bridge allowlists and remote mode affect presentation or dispatch. No dynamic command registration exists in the Rust TUI.
 
@@ -188,3 +193,12 @@ Source: src/integrations/generated/integrationArtifacts.generated.ts, PROVIDER_P
 | Programmatic use | entrypoints/sdk, cli/print.ts | Print mode and workbench commands exist. Verify structured outputs, cancellation, noninteractive approvals and exit codes. |
 | Workbench and CyberIDE | workbench, server/cyberIdeServer.ts | Verify investigation state and exports. Assess separate companion process independently. |
 | Trust and isolation | utils/config.ts, security, runtime | CLI resume trusts historical session metadata. Shell and other subprocesses inherit environment. Address before qualifying account-backed workflows. |
+
+## Verified changes since CP9
+
+| Source workflow | Current Rust behavior | Remaining scope |
+|---|---|---|
+| commands, help, slash completion | One typed registry, filtered scrolling lists, keyboard selection, command row mouse hit regions, argument validation and local errors | Dynamic command sources and most original handlers |
+| clear, reset, new | Fresh session ID and runtime context, previous conversation preserved in SQLite | Hook and background task handling |
+| resume, continue | Same-workspace selection, UUID lookup and attachment, visible user and assistant history. Direct lookup also removes the 200-recent-session cutoff from CLI restore. | Named sessions, related worktrees, tool history and per-session model restoration |
+| theme, themes | Picker and command argument share dispatch, theme persists | Full original settings and custom theme editing |

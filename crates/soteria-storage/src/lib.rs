@@ -42,6 +42,19 @@ pub struct SessionRecord {
     pub updated_at: String,
 }
 
+fn session_record(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionRecord> {
+    Ok(SessionRecord {
+        id: row.get(0)?,
+        cwd: row.get(1)?,
+        model: row.get(2)?,
+        provider: row.get(3)?,
+        trust_mode: row.get(4)?,
+        status: row.get(5)?,
+        created_at: row.get(6)?,
+        updated_at: row.get(7)?,
+    })
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct StoredMessage {
@@ -198,6 +211,23 @@ impl StorageDb {
         Ok(())
     }
 
+    pub fn session(&self, id: &str) -> Result<Option<SessionRecord>, StorageError> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        Ok(conn.query_row("SELECT id, cwd, model, provider, trust_mode, status, created_at, updated_at FROM sessions WHERE id = ?1", [id], session_record).optional()?)
+    }
+
+    pub fn workspace_sessions(
+        &self,
+        cwd: &Path,
+        excluding: &str,
+    ) -> Result<Vec<SessionRecord>, StorageError> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        let mut stmt = conn.prepare("SELECT id, cwd, model, provider, trust_mode, status, created_at, updated_at FROM sessions WHERE cwd = ?1 AND id <> ?2 ORDER BY updated_at DESC, id")?;
+        Ok(stmt
+            .query_map(params![cwd.to_string_lossy(), excluding], session_record)?
+            .collect::<Result<_, _>>()?)
+    }
+
     pub fn list_recent_sessions(&self, limit: usize) -> Result<Vec<SessionRecord>, StorageError> {
         let conn = self.conn.lock().expect("db mutex poisoned");
         let mut stmt = conn.prepare(
@@ -205,18 +235,7 @@ impl StorageDb {
              FROM sessions ORDER BY updated_at DESC LIMIT ?1",
         )?;
         let rows = stmt
-            .query_map(params![limit as i64], |r| {
-                Ok(SessionRecord {
-                    id: r.get(0)?,
-                    cwd: r.get(1)?,
-                    model: r.get(2)?,
-                    provider: r.get(3)?,
-                    trust_mode: r.get(4)?,
-                    status: r.get(5)?,
-                    created_at: r.get(6)?,
-                    updated_at: r.get(7)?,
-                })
-            })?
+            .query_map(params![limit as i64], session_record)?
             .collect::<Result<Vec<_>, _>>()?;
         Ok(rows)
     }
