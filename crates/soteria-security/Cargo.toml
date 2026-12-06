@@ -1,0 +1,13 @@
+[package]
+name = "soteria-security"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+globset = { workspace = true }
+regex = { workspace = true }
+serde = { workspace = true }
+soteria-core = { workspace = true }
+thiserror = { workspace = true }
+url = { workspace = true }
