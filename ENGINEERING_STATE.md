@@ -1,27 +1,23 @@
 # Soteria Rust Engineering State
 
 ## Current Checkpoint
-**CP0 — Reference discovery and isolation (VERIFIED & COMMITTED)** → Advancing to **CP1 — Complete vertical slice**
+**CP1 — Complete vertical slice (VERIFIED)** → Advancing to **CP2 — Core Runtime & Provider Migration**
 
 ## Completed Work
-- Verified read-only reference worktree commits across all 4 worktrees (`Soteria-integration` at `b9f8120f` contains full union of `codex/security-hardening` `b0996412`, `architecture/performance-v2` `c5184e3c`, Checkpoints 0–6 `faf34c58`, and pre-Rust UI Checkpoints 1–3).
-- Left all 4 existing TypeScript worktrees untouched.
-- Verified Rust toolchain (`rustc 1.96.0`, `cargo 1.96.0`, `clippy 0.1.96`, `rustfmt 1.9.0-stable`) and crates.io dependencies (`ratatui 0.30.2`, `crossterm 0.29.0`, `tokio 1.54.1`, `clap 4.6.10`, `reqwest 0.13.5`, `rusqlite 0.43.0`, `rustls 0.23.48`).
-- Scaffolded 8-crate layered Cargo workspace (`soteria-core`, `soteria-security`, `soteria-storage`, `soteria-providers`, `soteria-workbench`, `soteria-runtime`, `soteria-tui`, `soteria-cli`) and `MIGRATION_LEDGER.md`.
-- Passed `cargo fmt --all --check`, `cargo check --workspace --all-targets`, `cargo clippy --workspace --all-targets -- -D warnings`, and `cargo test --workspace`.
-
-## Architectural Decisions
-1. **Strict layered crate DAG**: `soteria-tui` cannot invoke providers or bypass policy; `soteria-workbench` has zero LLM/provider dependency so deterministic workflows are statically model-free; `soteria-providers` has zero permission-bypass hooks.
-2. **SQLite + FTS5 via `rusqlite` (`bundled`)**: Ensures cross-platform SQLite 3 with FTS5 without requiring host SQLite headers.
-3. **Pure Ratatui (`0.30.2`) + Crossterm (`0.29.0`)**: Replaces both Ink and OpenTUI natively with full cell canvas control (`Block`/`Paragraph`/custom buffer widgets), fixing canvas/light-theme contrast and terminal restoration natively.
+- **CP0** (`13706f5`): Verified read-only reference worktree commits across all 4 TypeScript worktrees, created independent `soteria_rust` repo & 8-crate Cargo workspace (`soteria-core`, `soteria-security`, `soteria-storage`, `soteria-providers`, `soteria-workbench`, `soteria-runtime`, `soteria-tui`, `soteria-cli`).
+- **CP1**: Implemented and verified complete end-to-end vertical slice across all 8 crates:
+  - `soteria-core`: `brand` (`SPINNER_VERBS` 187 verbs, `TURN_COMPLETION_VERBS`), `theme` (8 validated WCAG palettes including `Lavender` & `Paper`), `redaction`, `workbench` types, `events` (`SemanticEvent`, deterministic `replay_semantic_events`, `RuntimeEvent`).
+  - `soteria-security`: `ssrf` (strict RFC1918/loopback/CGNAT/ULA/link-local blocking), `scope` (`evaluate_network_egress_policy`, `assess_external_url_submission`), `approval` (canonicalized symlink-aware `build_structured_approval_request`), `trust` (`TrustMode::UntrustedReadOnly/ReadOnly/Trusted`, `ensure_contained_path`).
+  - `soteria-storage`: `StorageDb` (`rusqlite` bundled WAL + foreign keys, sessions, messages, semantic events, atomic `preferences.json` persistence, `resolve_config_dir`).
+  - `soteria-providers`: `ResolvedProviderConfig::from_env` (zero implicit gateway injection), `OpenAiCompatibleAdapter` streaming SSE via `reqwest` + `rustls` with incremental tool calls, reasoning, usage, and HTTP 429/401/5xx error mapping.
+  - `soteria-runtime`: `ExecutionScheduler` (logical vs physical slot tracking on abort), `ToolRegistry` (`Read`, `Glob`, `Edit`, `Bash` accepting `file_path`/`path` cleanly), `AgentSessionRuntime` & `RuntimeSession` (end-to-end SSE turn loop -> policy/approval oneshot -> tool execution -> SQLite semantic persistence).
+  - `soteria-tui` & `soteria-cli`: Native Ratatui + Crossterm full-canvas painter (`TerminalGuard`), `TrustDialog`, `Welcome` (`120×35` & `80×24`), `Conversation` (expandable tool blocks, inline Markdown bold/code, fenced code blocks, live spinner), `ApprovalModal`, `Paper` & `Lavender` live theme switching + persistence, `Esc` clean cancellation, and `-p/--print` headless mode.
 
 ## Verification Results
-- CP0: `cargo fmt --all --check` PASS, `cargo check --workspace --all-targets` PASS, `cargo clippy --workspace --all-targets -- -D warnings` PASS, `cargo test --workspace` PASS (8 crates, all starter unit tests pass).
+- **CP1 Cargo suite**: `cargo fmt --all --check` PASS, `cargo clippy --workspace --all-targets -- -D warnings` PASS, `cargo test --workspace` PASS (20/20 unit + E2E integration tests including `e2e_read_only_allows_read_and_denies_edit_without_mutating_file`, `e2e_trusted_edit_requests_structured_approval_and_persists_file_change`, and `e2e_rate_limit_emits_single_clear_error_and_cancels_cleanly`), `cargo build --bin soteria` PASS.
+- **CP1 Native macOS `Terminal.app` screenshots**: Visually inspected `01_trust_dialog_lavender.png`, `02_welcome_lavender_120x35.png`, `03_welcome_lavender_80x24.png`, `04_tool_explore_lavender.png`, `05_markdown_paper_120x35.png`, `06_approval_modal_paper.png`, `07_esc_interrupt.png` — zero `Paper` background gaps, clean modal padding/classification, expanded tool details, and clean `Esc` interrupt without internal error spam.
 
-## Known Defects / Notes
-- `rustls` latest crates.io hit `0.24.0-dev.3` pre-release; using `reqwest`'s bundled stable `rustls` feature + will pin stable `rustls 0.23` when migrating custom TLS inspector in CP5.
-
-## Next Implementation Steps
-1. Scaffold initial workspace crates and verify CP0 (`cargo fmt`, `cargo check`, `cargo clippy`, `cargo test`), then commit CP0.
-2. Deep-read core reference sources for CP1 vertical slice (`AgentSessionRuntime`, `ExecutionScheduler`, `SemanticEventStore`, `scopePolicy`, `approvalClassifier`, `OpenAI`/SSE stream normalization, `FileReadTool`/read-only execution, `soteriaThemeSchema`, `Welcome` + `Conversation` SVGs `01`/`02`).
-3. Implement and end-to-end verify CP1 vertical slice (including native `Terminal.app` capture of `Lavender` and `Paper` themes against mock provider).
+## Next Implementation Steps (CP2)
+1. Deep-read `Soteria-integration` provider adapters (`Anthropic`, `Gemini`, `Ollama`, GitHub Copilot/Models, `src/services/api/*`), retry/backoff, `src/query.ts` / `QueryEngine.ts` reactive guards & `toolFailureLoopGuard.ts`.
+2. Implement multi-provider streaming adapters, retry/backoff + rate-limit header handling in `soteria-providers` / `soteria-runtime`, loop guard, and full session resume/list persistence.
+3. Add provider contract/differential tests and commit CP2.

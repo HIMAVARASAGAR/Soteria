@@ -1,13 +1,10 @@
 //! Normalized LLM provider adapters, SSE stream parsing, and explicit configuration validation.
 
-pub fn crate_ready() -> bool {
-    true
-}
+pub mod openai;
+pub mod types;
 
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn providers_crate_loads() {
-        assert!(super::crate_ready());
-    }
-}
+pub use openai::OpenAiCompatibleAdapter;
+pub use types::{
+    ProviderAdapter, ProviderChatRequest, ProviderError, ProviderKind, ProviderMessage,
+    ProviderToolSpec, ResolvedProviderConfig, StreamChunk, TokenUsage, ToolCallItem,
+};

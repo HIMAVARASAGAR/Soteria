@@ -1,13 +1,8 @@
-//! Authoritative AgentSessionRuntime, ExecutionScheduler, tools, compaction, tasks, and subagent orchestration.
+//! Authoritative AgentSessionRuntime, ExecutionScheduler, tools, and orchestration.
 
-pub fn crate_ready() -> bool {
-    true
-}
+pub mod scheduler;
+pub mod session;
+pub mod tools;
 
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn runtime_crate_loads() {
-        assert!(super::crate_ready());
-    }
-}
+pub use scheduler::{ExecutionScheduler, SchedulerConfig, SchedulerDiagnostics, SchedulerError};
+pub use session::{AgentSessionRuntime, RuntimeSession};

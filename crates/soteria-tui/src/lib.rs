@@ -1,13 +1,9 @@
 //! Pure Ratatui + Crossterm presentation layer bound to Soteria themes and runtime snapshots.
 
-pub fn crate_ready() -> bool {
-    true
-}
+pub mod app;
+pub mod render;
+pub mod terminal;
+pub mod theme;
 
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn tui_crate_loads() {
-        assert!(super::crate_ready());
-    }
-}
+pub use app::{RunTuiOptions, run_interactive_tui};
+pub use theme::RatatuiTheme;

@@ -1,0 +1,707 @@
+//! Authoritative AgentSessionRuntime coordinating scheduler, trust policy, provider streaming, tools, approvals, and SQLite semantic persistence.
+
+use crate::scheduler::{ExecutionScheduler, SchedulerConfig, SchedulerDiagnostics};
+use crate::tools::ToolRegistry;
+use chrono::Utc;
+use soteria_core::events::{
+    ExecutionPhase, RuntimeEvent, RuntimeSessionDiagnostics, RuntimeSessionStatus, SemanticEvent,
+    StreamDeltaKind,
+};
+use soteria_core::workbench::{
+    ApprovalChoice, ExecutionTier, FileChangeRecord, FileOperation, WorkbenchState,
+};
+use soteria_providers::{
+    ProviderAdapter, ProviderChatRequest, ProviderError, ProviderMessage, StreamChunk, TokenUsage,
+};
+use soteria_security::approval::build_structured_approval_request;
+use soteria_security::trust::{ToolAuthorization, TrustMode, WorkspaceTrustPolicy};
+use soteria_storage::{SessionRecord, StorageDb};
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use tokio::sync::{broadcast, mpsc, oneshot};
+use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
+
+struct PendingApprovalEntry {
+    tool_name: String,
+    tool_use_id: String,
+    tx: oneshot::Sender<ApprovalChoice>,
+}
+
+struct SessionStateInner {
+    status: RuntimeSessionStatus,
+    phase: ExecutionPhase,
+    model: Option<String>,
+    provider_label: Option<String>,
+    turn_count: u64,
+    active_turn_id: Option<String>,
+    active_turn_cancel: Option<CancellationToken>,
+    last_turn_duration_ms: Option<u64>,
+    last_error: Option<String>,
+    last_usage: Option<TokenUsage>,
+    trust_policy: WorkspaceTrustPolicy,
+    messages: Vec<ProviderMessage>,
+    pending_approvals: HashMap<String, PendingApprovalEntry>,
+}
+
+#[derive(Clone)]
+pub struct RuntimeSession {
+    pub session_id: String,
+    pub cwd: PathBuf,
+    storage: StorageDb,
+    scheduler: ExecutionScheduler,
+    tools: Arc<ToolRegistry>,
+    provider: Arc<Mutex<Option<Arc<dyn ProviderAdapter>>>>,
+    inner: Arc<Mutex<SessionStateInner>>,
+    events_tx: broadcast::Sender<RuntimeEvent>,
+}
+
+impl RuntimeSession {
+    pub fn subscribe(&self) -> broadcast::Receiver<RuntimeEvent> {
+        self.events_tx.subscribe()
+    }
+
+    pub fn storage(&self) -> &StorageDb {
+        &self.storage
+    }
+
+    pub fn diagnostics(&self) -> RuntimeSessionDiagnostics {
+        let g = self.inner.lock().expect("session mutex");
+        RuntimeSessionDiagnostics {
+            session_id: self.session_id.clone(),
+            status: g.status,
+            phase: g.phase,
+            cwd: self.cwd.display().to_string(),
+            model: g.model.clone(),
+            turn_count: g.turn_count,
+            message_count: g.messages.len(),
+            pending_permissions: g.pending_approvals.len(),
+            active_turn_id: g.active_turn_id.clone(),
+            last_turn_duration_ms: g.last_turn_duration_ms,
+            last_error: g.last_error.clone(),
+        }
+    }
+
+    pub fn trust_mode(&self) -> TrustMode {
+        self.inner
+            .lock()
+            .expect("session mutex")
+            .trust_policy
+            .trust_mode
+    }
+
+    pub fn set_trust_mode(&self, mode: TrustMode) {
+        let mut g = self.inner.lock().expect("session mutex");
+        g.trust_policy.trust_mode = mode;
+        let now = Utc::now().to_rfc3339();
+        let _ = self.storage.upsert_session(&SessionRecord {
+            id: self.session_id.clone(),
+            cwd: self.cwd.display().to_string(),
+            model: g.model.clone(),
+            provider: g.provider_label.clone(),
+            trust_mode: format!("{mode:?}"),
+            status: "idle".into(),
+            created_at: now.clone(),
+            updated_at: now,
+        });
+    }
+
+    pub fn set_provider(&self, adapter: Option<Arc<dyn ProviderAdapter>>) {
+        let mut p = self.provider.lock().expect("provider mutex");
+        let mut g = self.inner.lock().expect("session mutex");
+        if let Some(ref a) = adapter {
+            g.model = Some(a.model().to_string());
+            g.provider_label = Some(a.kind().display_name().to_string());
+        } else {
+            g.model = None;
+            g.provider_label = None;
+        }
+        *p = adapter;
+    }
+
+    pub fn scheduler_diagnostics(&self) -> SchedulerDiagnostics {
+        self.scheduler.diagnostics()
+    }
+
+    pub fn workbench_state(&self) -> WorkbenchState {
+        self.storage
+            .replay_session_workbench(&self.session_id)
+            .unwrap_or_else(|_| WorkbenchState::new(&self.session_id))
+    }
+
+    pub fn last_usage(&self) -> Option<TokenUsage> {
+        self.inner.lock().expect("session mutex").last_usage.clone()
+    }
+
+    pub fn cancel_active_turn(&self) -> bool {
+        let g = self.inner.lock().expect("session mutex");
+        if let Some(ref tok) = g.active_turn_cancel {
+            tok.cancel();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn resolve_permission(&self, request_id: &str, choice: ApprovalChoice) -> bool {
+        let entry = {
+            let mut g = self.inner.lock().expect("session mutex");
+            let e = g.pending_approvals.remove(request_id);
+            if matches!(
+                choice,
+                ApprovalChoice::AllowSession | ApprovalChoice::AllowPersistent
+            ) && let Some(ref entry) = e
+            {
+                g.trust_policy.allow_for_session(entry.tool_name.clone());
+            }
+            if g.pending_approvals.is_empty()
+                && g.status == RuntimeSessionStatus::AwaitingPermission
+            {
+                g.status = if g.active_turn_id.is_some() {
+                    RuntimeSessionStatus::Running
+                } else {
+                    RuntimeSessionStatus::Idle
+                };
+            }
+            e
+        };
+        if let Some(entry) = entry {
+            let approved = !matches!(choice, ApprovalChoice::Deny);
+            let sem = if approved {
+                SemanticEvent::ApprovalGranted {
+                    request_id: request_id.to_string(),
+                    choice,
+                }
+            } else {
+                SemanticEvent::ApprovalDenied {
+                    request_id: request_id.to_string(),
+                    reason: Some("Denied by user".into()),
+                }
+            };
+            self.emit_semantic(sem);
+            let _ = self.events_tx.send(RuntimeEvent::PermissionResolved {
+                session_id: self.session_id.clone(),
+                request_id: request_id.to_string(),
+                approved,
+            });
+            let _ = entry.tx.send(choice);
+            let _ = entry.tool_use_id;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Executes one full interactive turn (provider stream -> tool calls with policy/approval -> follow-up stream).
+    pub async fn submit_user_turn(&self, user_text: &str) -> Result<String, String> {
+        let provider = {
+            let p = self.provider.lock().expect("provider mutex");
+            p.clone()
+        }
+        .ok_or_else(|| ProviderError::Unconfigured.to_string())?;
+
+        let turn_id = Uuid::new_v4().to_string();
+        let cancel = CancellationToken::new();
+        let started = std::time::Instant::now();
+
+        {
+            let mut g = self.inner.lock().expect("session mutex");
+            if g.active_turn_id.is_some() {
+                return Err("A turn is already running in this session".into());
+            }
+            g.turn_count += 1;
+            g.active_turn_id = Some(turn_id.clone());
+            g.active_turn_cancel = Some(cancel.clone());
+            g.status = RuntimeSessionStatus::Running;
+            g.phase = ExecutionPhase::Preparation;
+            g.last_error = None;
+            g.messages.push(ProviderMessage::User {
+                content: user_text.to_string(),
+            });
+        }
+        let _ = self.storage.append_message(
+            &self.session_id,
+            &Uuid::new_v4().to_string(),
+            "user",
+            user_text,
+            None,
+        );
+        let _ = self.events_tx.send(RuntimeEvent::TurnStarted {
+            session_id: self.session_id.clone(),
+            turn_id: turn_id.clone(),
+        });
+        self.set_phase(
+            ExecutionPhase::ProviderWait,
+            Some(provider.model().to_string()),
+        );
+
+        let turn_result = self.run_turn_loop(provider, &turn_id, cancel.clone()).await;
+
+        let duration_ms = started.elapsed().as_millis() as u64;
+        let cancelled = cancel.is_cancelled();
+
+        let final_status;
+        let final_phase;
+        {
+            let mut g = self.inner.lock().expect("session mutex");
+            g.active_turn_id = None;
+            g.active_turn_cancel = None;
+            g.last_turn_duration_ms = Some(duration_ms);
+            match &turn_result {
+                Ok(_) => {
+                    g.status = RuntimeSessionStatus::Idle;
+                    g.phase = if cancelled {
+                        ExecutionPhase::Cancelled
+                    } else {
+                        ExecutionPhase::Completed
+                    };
+                }
+                Err(err) => {
+                    g.last_error = Some(err.clone());
+                    g.status = if cancelled {
+                        RuntimeSessionStatus::Idle
+                    } else {
+                        RuntimeSessionStatus::Error
+                    };
+                    g.phase = if cancelled {
+                        ExecutionPhase::Cancelled
+                    } else {
+                        ExecutionPhase::Completed
+                    };
+                    if !cancelled {
+                        let _ = self.events_tx.send(RuntimeEvent::Error {
+                            session_id: self.session_id.clone(),
+                            message: err.clone(),
+                        });
+                    }
+                }
+            }
+            final_status = g.status;
+            final_phase = g.phase;
+        }
+        let _ = self.events_tx.send(RuntimeEvent::SessionStatus {
+            session_id: self.session_id.clone(),
+            status: final_status,
+        });
+        let _ = self.events_tx.send(RuntimeEvent::PhaseChanged {
+            session_id: self.session_id.clone(),
+            phase: final_phase,
+            detail: None,
+        });
+        let _ = self.events_tx.send(RuntimeEvent::TurnCompleted {
+            session_id: self.session_id.clone(),
+            turn_id,
+            duration_ms,
+            cancelled,
+        });
+
+        turn_result
+    }
+
+    async fn run_turn_loop(
+        &self,
+        provider: Arc<dyn ProviderAdapter>,
+        turn_id: &str,
+        cancel: CancellationToken,
+    ) -> Result<String, String> {
+        let mut final_text = String::new();
+
+        for _step in 0..8 {
+            if cancel.is_cancelled() {
+                return Err("Request cancelled".into());
+            }
+
+            let messages_snapshot = {
+                let g = self.inner.lock().expect("session mutex");
+                let mut sys = vec![ProviderMessage::System {
+                    content: format!(
+                        "You are Soteria, an engineering and cybersecurity workbench operating in {}. Be concise, accurate, and cite only observed files/tool outputs.",
+                        self.cwd.display()
+                    ),
+                }];
+                sys.extend(g.messages.clone());
+                sys
+            };
+
+            let req = ProviderChatRequest {
+                model: provider.model().to_string(),
+                messages: messages_snapshot,
+                tools: self.tools.specs(),
+                max_tokens: Some(4096),
+            };
+
+            let (chunk_tx, mut chunk_rx) = mpsc::channel::<StreamChunk>(128);
+            let provider_name = provider.kind().display_name().to_string();
+            let step_provider = provider.clone();
+            let sched_fut = self.scheduler.execute(
+                &provider_name,
+                turn_id,
+                cancel.clone(),
+                move |exec_id, slot_cancel| {
+                    let provider = step_provider;
+                    async move {
+                        let _ = exec_id;
+                        provider.stream_chat(req, chunk_tx, slot_cancel).await
+                    }
+                },
+            );
+
+            let mut step_text = String::new();
+            let mut tool_calls = Vec::new();
+            let mut saw_first_delta = false;
+
+            let (res, (collected_text, collected_tools)) = tokio::join!(sched_fut, async {
+                while let Some(chunk) = chunk_rx.recv().await {
+                    match chunk {
+                        StreamChunk::ThinkingDelta(d) => {
+                            if !saw_first_delta {
+                                saw_first_delta = true;
+                                self.set_phase(ExecutionPhase::Reasoning, None);
+                            }
+                            let _ = self.events_tx.send(RuntimeEvent::StreamDelta {
+                                session_id: self.session_id.clone(),
+                                turn_id: turn_id.to_string(),
+                                delta_type: StreamDeltaKind::Thinking,
+                                delta: d,
+                            });
+                        }
+                        StreamChunk::TextDelta(d) => {
+                            if !saw_first_delta {
+                                saw_first_delta = true;
+                                self.set_phase(ExecutionPhase::Generation, None);
+                            }
+                            step_text.push_str(&d);
+                            let _ = self.events_tx.send(RuntimeEvent::StreamDelta {
+                                session_id: self.session_id.clone(),
+                                turn_id: turn_id.to_string(),
+                                delta_type: StreamDeltaKind::Text,
+                                delta: d,
+                            });
+                        }
+                        StreamChunk::ToolCall(tc) => {
+                            tool_calls.push(tc);
+                        }
+                        StreamChunk::Usage(u) => {
+                            let mut g = self.inner.lock().expect("session mutex");
+                            g.last_usage = Some(u);
+                        }
+                        StreamChunk::Done { .. } => {}
+                    }
+                }
+                (step_text, tool_calls)
+            });
+
+            match res {
+                Ok(Ok(())) => {}
+                Ok(Err(pe)) => return Err(pe.to_string()),
+                Err(se) => return Err(se.to_string()),
+            }
+
+            {
+                let mut g = self.inner.lock().expect("session mutex");
+                g.messages.push(ProviderMessage::Assistant {
+                    content: if collected_text.is_empty() {
+                        None
+                    } else {
+                        Some(collected_text.clone())
+                    },
+                    tool_calls: collected_tools.clone(),
+                });
+            }
+            if !collected_text.is_empty() {
+                final_text = collected_text.clone();
+                let usage_json = self
+                    .last_usage()
+                    .and_then(|u| serde_json::to_string(&u).ok());
+                let _ = self.storage.append_message(
+                    &self.session_id,
+                    &Uuid::new_v4().to_string(),
+                    "assistant",
+                    &collected_text,
+                    usage_json.as_deref(),
+                );
+            }
+
+            if collected_tools.is_empty() {
+                return Ok(final_text);
+            }
+
+            // Execute requested tool calls strictly through TrustPolicy + SemanticEventStore.
+            self.set_phase(ExecutionPhase::Tool, None);
+            for tc in collected_tools {
+                if cancel.is_cancelled() {
+                    return Err("Request cancelled".into());
+                }
+
+                self.emit_semantic(SemanticEvent::ToolStarted {
+                    tool_use_id: tc.id.clone(),
+                    tool_name: tc.name.clone(),
+                    execution_tier: ExecutionTier::Host,
+                    summary: None,
+                });
+                let _ = self.events_tx.send(RuntimeEvent::ToolRequested {
+                    session_id: self.session_id.clone(),
+                    tool_name: tc.name.clone(),
+                    tool_use_id: tc.id.clone(),
+                });
+
+                let (tool_output, is_error, summary) = if let Some(tool) = self.tools.get(&tc.name)
+                {
+                    let target = tool.target_path(&tc.arguments);
+                    let auth = {
+                        let g = self.inner.lock().expect("session mutex");
+                        g.trust_policy.evaluate_tool(
+                            tool.name(),
+                            tool.is_read_only(),
+                            target.as_deref(),
+                        )
+                    };
+
+                    let allowed = match auth {
+                        ToolAuthorization::Allow => Ok(()),
+                        ToolAuthorization::Deny(reason) => Err(reason.to_string()),
+                        ToolAuthorization::NeedsApproval => {
+                            self.set_phase(ExecutionPhase::Approval, Some(tc.name.clone()));
+                            let req_id = Uuid::new_v4().to_string();
+                            let approval = build_structured_approval_request(
+                                req_id.clone(),
+                                &self.session_id,
+                                tool.name(),
+                                &tc.id,
+                                &tc.arguments,
+                                Some(&self.cwd.display().to_string()),
+                                ExecutionTier::Host,
+                                Some("session-policy"),
+                            );
+                            let (tx, rx) = oneshot::channel();
+                            {
+                                let mut g = self.inner.lock().expect("session mutex");
+                                g.status = RuntimeSessionStatus::AwaitingPermission;
+                                g.pending_approvals.insert(
+                                    req_id.clone(),
+                                    PendingApprovalEntry {
+                                        tool_name: tool.name().to_string(),
+                                        tool_use_id: tc.id.clone(),
+                                        tx,
+                                    },
+                                );
+                            }
+                            self.emit_semantic(SemanticEvent::ApprovalRequested {
+                                approval: approval.clone(),
+                            });
+                            let _ = self.events_tx.send(RuntimeEvent::PermissionRequested {
+                                session_id: self.session_id.clone(),
+                                request_id: req_id.clone(),
+                                approval: Box::new(approval),
+                            });
+
+                            let choice = tokio::select! {
+                                _ = cancel.cancelled() => {
+                                    self.resolve_permission(&req_id, ApprovalChoice::Deny);
+                                    return Err("Cancelled while awaiting permission".into());
+                                }
+                                c = rx => c.unwrap_or(ApprovalChoice::Deny),
+                            };
+                            self.set_phase(ExecutionPhase::Tool, None);
+                            if matches!(choice, ApprovalChoice::Deny) {
+                                Err(format!("Permission denied for tool {}", tc.name))
+                            } else {
+                                Ok(())
+                            }
+                        }
+                    };
+
+                    match allowed {
+                        Err(msg) => {
+                            self.emit_semantic(SemanticEvent::ToolFailed {
+                                tool_use_id: tc.id.clone(),
+                                error: msg.clone(),
+                            });
+                            (msg, true, "Denied by policy".into())
+                        }
+                        Ok(()) => {
+                            let res = tool.execute(&self.cwd, &tc.arguments, cancel.clone()).await;
+                            if res.is_error {
+                                self.emit_semantic(SemanticEvent::ToolFailed {
+                                    tool_use_id: tc.id.clone(),
+                                    error: res.summary.clone(),
+                                });
+                            } else {
+                                self.emit_semantic(SemanticEvent::ToolCompleted {
+                                    tool_use_id: tc.id.clone(),
+                                    tool_name: Some(tool.name().to_string()),
+                                    summary: Some(res.summary.clone()),
+                                });
+                                if tool.name() == "Edit"
+                                    && let Some(p) = target
+                                {
+                                    self.emit_semantic(SemanticEvent::FileChanged {
+                                        change: FileChangeRecord {
+                                            path: p.display().to_string(),
+                                            operation: FileOperation::Edit,
+                                            insertions: Some(1),
+                                            deletions: Some(1),
+                                            tool_use_id: Some(tc.id.clone()),
+                                            timestamp: Utc::now().to_rfc3339(),
+                                        },
+                                    });
+                                }
+                            }
+                            (res.output, res.is_error, res.summary)
+                        }
+                    }
+                } else {
+                    let msg = format!("Unknown tool `{}`", tc.name);
+                    self.emit_semantic(SemanticEvent::ToolFailed {
+                        tool_use_id: tc.id.clone(),
+                        error: msg.clone(),
+                    });
+                    (msg, true, "Unknown tool".into())
+                };
+
+                let detail_output = if tool_output.trim().is_empty() {
+                    None
+                } else {
+                    let sanitized = soteria_core::redaction::sanitize_terminal_text(&tool_output);
+                    let snippet: String = sanitized.chars().take(1200).collect();
+                    Some(snippet)
+                };
+
+                let _ = self.events_tx.send(RuntimeEvent::ToolCompleted {
+                    session_id: self.session_id.clone(),
+                    tool_use_id: tc.id.clone(),
+                    is_error,
+                    summary: Some(summary),
+                    output: detail_output,
+                });
+
+                {
+                    let mut g = self.inner.lock().expect("session mutex");
+                    g.messages.push(ProviderMessage::Tool {
+                        tool_call_id: tc.id,
+                        name: tc.name,
+                        content: tool_output,
+                        is_error,
+                    });
+                }
+            }
+        }
+
+        Ok(final_text)
+    }
+
+    fn set_phase(&self, phase: ExecutionPhase, detail: Option<String>) {
+        let mut g = self.inner.lock().expect("session mutex");
+        g.phase = phase;
+        let _ = self.events_tx.send(RuntimeEvent::PhaseChanged {
+            session_id: self.session_id.clone(),
+            phase,
+            detail,
+        });
+    }
+
+    fn emit_semantic(&self, event: SemanticEvent) {
+        if let Ok(env) = self.storage.append_semantic_event(&self.session_id, &event) {
+            let _ = self.events_tx.send(RuntimeEvent::SemanticEventEmitted {
+                session_id: self.session_id.clone(),
+                envelope: Box::new(env),
+            });
+        }
+    }
+}
+
+pub struct AgentSessionRuntime {
+    storage: StorageDb,
+    sessions: Mutex<HashMap<String, RuntimeSession>>,
+}
+
+impl AgentSessionRuntime {
+    pub fn new(storage: StorageDb) -> Self {
+        Self {
+            storage,
+            sessions: Mutex::new(HashMap::new()),
+        }
+    }
+
+    pub fn storage(&self) -> &StorageDb {
+        &self.storage
+    }
+
+    pub fn create_session(
+        &self,
+        cwd: impl Into<PathBuf>,
+        trust_mode: TrustMode,
+        provider: Option<Arc<dyn ProviderAdapter>>,
+    ) -> Result<RuntimeSession, String> {
+        let cwd_path = cwd.into();
+        let session_id = Uuid::new_v4().to_string();
+        let now = Utc::now().to_rfc3339();
+        let model = provider.as_ref().map(|p| p.model().to_string());
+        let provider_label = provider
+            .as_ref()
+            .map(|p| p.kind().display_name().to_string());
+
+        self.storage
+            .upsert_session(&SessionRecord {
+                id: session_id.clone(),
+                cwd: cwd_path.display().to_string(),
+                model: model.clone(),
+                provider: provider_label.clone(),
+                trust_mode: format!("{trust_mode:?}"),
+                status: "idle".into(),
+                created_at: now.clone(),
+                updated_at: now,
+            })
+            .map_err(|e| e.to_string())?;
+
+        self.storage
+            .append_semantic_event(
+                &session_id,
+                &SemanticEvent::SessionStarted {
+                    session_id: session_id.clone(),
+                    cwd: cwd_path.display().to_string(),
+                    resumed: false,
+                },
+            )
+            .map_err(|e| e.to_string())?;
+
+        let (events_tx, _) = broadcast::channel(256);
+        let session = RuntimeSession {
+            session_id: session_id.clone(),
+            cwd: cwd_path.clone(),
+            storage: self.storage.clone(),
+            scheduler: ExecutionScheduler::new(SchedulerConfig::default()),
+            tools: Arc::new(ToolRegistry::default_cp1()),
+            provider: Arc::new(Mutex::new(provider)),
+            inner: Arc::new(Mutex::new(SessionStateInner {
+                status: RuntimeSessionStatus::Idle,
+                phase: ExecutionPhase::Completed,
+                model,
+                provider_label,
+                turn_count: 0,
+                active_turn_id: None,
+                active_turn_cancel: None,
+                last_turn_duration_ms: None,
+                last_error: None,
+                last_usage: None,
+                trust_policy: WorkspaceTrustPolicy::new(cwd_path.clone(), trust_mode),
+                messages: Vec::new(),
+                pending_approvals: HashMap::new(),
+            })),
+            events_tx,
+        };
+
+        let _ = session.events_tx.send(RuntimeEvent::SessionCreated {
+            session_id: session_id.clone(),
+            cwd: cwd_path.display().to_string(),
+            resumed: false,
+        });
+
+        self.sessions
+            .lock()
+            .expect("sessions mutex")
+            .insert(session_id, session.clone());
+        Ok(session)
+    }
+}

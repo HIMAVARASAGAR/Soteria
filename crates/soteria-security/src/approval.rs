@@ -1,0 +1,207 @@
+//! Structured approval request classifier (`src/workbench/approvalClassifier.ts`).
+
+use crate::trust::ensure_contained_path;
+use chrono::Utc;
+use regex::Regex;
+use serde_json::Value;
+use soteria_core::workbench::{
+    ApprovalAuthority, ApprovalChoice, ApprovalEffects, ExecutionTier, StructuredApprovalRequest,
+};
+use std::collections::BTreeSet;
+use std::path::Path;
+use std::sync::LazyLock;
+
+static DESTRUCTIVE_SHELL_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\b(?:rm\s+-rf|rm\s+-r|git\s+reset\s+--hard|git\s+push\s+--force|git\s+clean\s+-fd|drop\s+table|truncate\s+table|mkfs|dd\s+if=|chmod\s+-R|chown\s+-R)\b").unwrap()
+});
+static NETWORK_SHELL_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\b(?:curl|wget|fetch|nc|ncat|nmap|ssh|scp|rsync|git\s+(?:clone|fetch|pull|push)|npm\s+install|pip\s+install)\b").unwrap()
+});
+static PRIVILEGE_SHELL_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)\b(?:sudo|doas|su\s+-|pkexec|runas)\b").unwrap());
+static URL_HOST_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"https?://([a-zA-Z0-9.-]+(?::\d+)?)").unwrap());
+
+fn extract_hosts(text: &str) -> Vec<String> {
+    let mut set = BTreeSet::new();
+    for cap in URL_HOST_RE.captures_iter(text) {
+        if let Some(m) = cap.get(1) {
+            set.insert(m.as_str().to_ascii_lowercase());
+            if set.len() >= 16 {
+                break;
+            }
+        }
+    }
+    set.into_iter().collect()
+}
+
+fn str_field<'a>(obj: &'a Value, key: &str) -> Option<&'a str> {
+    obj.get(key)
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_structured_approval_request(
+    id: impl Into<String>,
+    session_id: impl Into<String>,
+    tool_name: &str,
+    tool_use_id: impl Into<String>,
+    input: &Value,
+    cwd: Option<&str>,
+    execution_tier: ExecutionTier,
+    policy_source: Option<&str>,
+) -> StructuredApprovalRequest {
+    let mut paths_read = Vec::new();
+    let mut paths_written = Vec::new();
+    let mut network_hosts = Vec::new();
+    let mut destructive = false;
+    let mut reversible = true;
+    let mut authority_required = ApprovalAuthority::WorkspaceWrite;
+
+    let file_path = str_field(input, "file_path")
+        .or_else(|| str_field(input, "path"))
+        .or_else(|| str_field(input, "notebook_path"))
+        .or_else(|| str_field(input, "target"));
+    let url = str_field(input, "url");
+    let command = str_field(input, "command");
+
+    let lower = tool_name.to_ascii_lowercase();
+    if lower.contains("webfetch")
+        || lower.contains("websearch")
+        || lower.contains("inspect_url")
+        || lower.contains("url")
+    {
+        authority_required = ApprovalAuthority::Network;
+        if let Some(u) = url {
+            network_hosts.extend(extract_hosts(u));
+        }
+        if lower.contains("submit") || lower.contains("urlscan") || lower.contains("virustotal") {
+            authority_required = ApprovalAuthority::ExternalSubmission;
+            reversible = false;
+        }
+    } else if lower.contains("bash") || lower.contains("powershell") || lower.contains("shell") {
+        let cmd = command.unwrap_or("");
+        if PRIVILEGE_SHELL_RE.is_match(cmd) {
+            authority_required = ApprovalAuthority::Privilege;
+            reversible = false;
+        } else if NETWORK_SHELL_RE.is_match(cmd) {
+            authority_required = ApprovalAuthority::Network;
+            network_hosts.extend(extract_hosts(cmd));
+        } else {
+            authority_required = ApprovalAuthority::WorkspaceWrite;
+        }
+        if DESTRUCTIVE_SHELL_RE.is_match(cmd) {
+            destructive = true;
+            reversible = false;
+        }
+    } else if lower.contains("edit") || lower.contains("write") || lower.contains("notebook") {
+        authority_required = ApprovalAuthority::WorkspaceWrite;
+        if let Some(fp) = file_path {
+            paths_written.push(fp.to_string());
+            if let Some(root) = cwd
+                && ensure_contained_path(Path::new(root), Path::new(fp)).is_err()
+            {
+                authority_required = ApprovalAuthority::OutsideWorkspace;
+            }
+        }
+    } else if (lower.contains("read")
+        || lower.contains("grep")
+        || lower.contains("glob")
+        || lower.contains("scan")
+        || lower.contains("audit")
+        || lower.contains("sbom")
+        || lower.contains("taint"))
+        && let Some(fp) = file_path
+    {
+        paths_read.push(fp.to_string());
+        if let Some(root) = cwd
+            && ensure_contained_path(Path::new(root), Path::new(fp)).is_err()
+        {
+            authority_required = ApprovalAuthority::OutsideWorkspace;
+        }
+    }
+
+    let reason = if let Some(cmd) = command {
+        let short: String = cmd.chars().take(140).collect();
+        format!("Execute {tool_name}: {short}")
+    } else if let Some(u) = url {
+        format!("Access {u}")
+    } else if let Some(fp) = file_path {
+        format!("{tool_name} on {fp}")
+    } else {
+        format!("Invoke {tool_name}")
+    };
+
+    let choices = match authority_required {
+        ApprovalAuthority::Network | ApprovalAuthority::ExternalSubmission => vec![
+            ApprovalChoice::AllowOnce,
+            ApprovalChoice::EditScope,
+            ApprovalChoice::AllowSession,
+            ApprovalChoice::Deny,
+        ],
+        _ => vec![
+            ApprovalChoice::AllowOnce,
+            ApprovalChoice::AllowSession,
+            ApprovalChoice::AllowPersistent,
+            ApprovalChoice::Deny,
+        ],
+    };
+
+    StructuredApprovalRequest {
+        id: id.into(),
+        session_id: session_id.into(),
+        tool_name: tool_name.to_string(),
+        tool_use_id: tool_use_id.into(),
+        reason,
+        authority_required,
+        execution_tier,
+        effects: ApprovalEffects {
+            paths_read,
+            paths_written,
+            network_hosts,
+            destructive,
+            reversible,
+        },
+        policy_source: policy_source.unwrap_or("session-policy").into(),
+        choices,
+        created_at_ms: Utc::now().timestamp_millis(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn classifies_destructive_privilege_and_network_commands() {
+        let req = build_structured_approval_request(
+            "r1",
+            "s1",
+            "Bash",
+            "tu1",
+            &json!({"command": "sudo rm -rf /tmp/x"}),
+            Some("/repo"),
+            ExecutionTier::Host,
+            None,
+        );
+        assert_eq!(req.authority_required, ApprovalAuthority::Privilege);
+        assert!(req.effects.destructive);
+        assert!(!req.effects.reversible);
+
+        let net = build_structured_approval_request(
+            "r2",
+            "s1",
+            "Bash",
+            "tu2",
+            &json!({"command": "curl https://api.example.com/v1"}),
+            Some("/repo"),
+            ExecutionTier::Host,
+            None,
+        );
+        assert_eq!(net.authority_required, ApprovalAuthority::Network);
+        assert_eq!(net.effects.network_hosts, vec!["api.example.com"]);
+    }
+}

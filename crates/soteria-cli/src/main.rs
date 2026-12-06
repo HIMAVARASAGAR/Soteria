@@ -1,4 +1,17 @@
+//! Soteria CLI binary entrypoint wiring authoritative runtime, storage, provider, and Ratatui TUI.
+
+use anyhow::{Context, Result};
 use clap::Parser;
+use soteria_core::events::{RuntimeEvent, StreamDeltaKind};
+use soteria_core::theme::SoteriaPaletteId;
+use soteria_providers::{OpenAiCompatibleAdapter, ProviderAdapter, ResolvedProviderConfig};
+use soteria_runtime::AgentSessionRuntime;
+use soteria_security::trust::TrustMode;
+use soteria_storage::{StorageDb, resolve_config_dir};
+use soteria_tui::{RunTuiOptions, run_interactive_tui};
+use std::io::Write;
+use std::path::PathBuf;
+use std::sync::Arc;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -10,36 +23,133 @@ struct Cli {
     /// Non-interactive print mode query
     #[arg(short = 'p', long = "print")]
     print: Option<String>,
+
+    /// Explicit config directory (overrides SOTERIA_CONFIG_DIR / CLAUDE_CONFIG_DIR)
+    #[arg(long = "config-dir")]
+    config_dir: Option<PathBuf>,
+
+    /// Workspace directory (defaults to current working directory)
+    #[arg(long = "cwd")]
+    cwd: Option<PathBuf>,
+
+    /// Theme name or legacy alias (lavender, paper, obsidian, midnight, ember, jade, dusk, retro)
+    #[arg(long = "theme")]
+    theme: Option<String>,
+
+    /// Start in strict read-only inspection authority (no Trust dialog prompt)
+    #[arg(long = "trust-read-only")]
+    trust_read_only: bool,
+
+    /// Automatically accept workspace trust for this session (only with explicit flag)
+    #[arg(long = "trust-accept")]
+    trust_accept: bool,
+
+    /// Disable terminal mouse capture
+    #[arg(long = "no-mouse")]
+    no_mouse: bool,
 }
 
 #[tokio::main]
-async fn main() -> anyhow::Result<()> {
+async fn main() -> Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn")),
+        )
+        .with_writer(std::io::stderr)
+        .init();
+
     let cli = Cli::parse();
-    if let Some(prompt) = cli.print {
-        println!(
-            "{} v{} (scaffold): received -p query ({} chars)",
-            soteria_core::APP_NAME,
-            env!("CARGO_PKG_VERSION"),
-            prompt.len()
-        );
+
+    let cwd = match cli.cwd {
+        Some(p) => p,
+        None => std::env::current_dir().context("resolve current directory")?,
+    };
+    let cwd = std::fs::canonicalize(&cwd).unwrap_or(cwd);
+
+    let config_dir = cli.config_dir.unwrap_or_else(resolve_config_dir);
+    let storage = StorageDb::open_in_dir(&config_dir)
+        .with_context(|| format!("open storage DB in {}", config_dir.display()))?;
+    let prefs = storage.load_preferences().unwrap_or_default();
+
+    let palette = cli
+        .theme
+        .as_deref()
+        .and_then(SoteriaPaletteId::from_name_or_alias)
+        .or(prefs.theme)
+        .unwrap_or(SoteriaPaletteId::Lavender);
+
+    let cwd_key = cwd.display().to_string();
+    let workspace_previously_trusted =
+        prefs.trusted_workspaces.get(&cwd_key).copied() == Some(true);
+
+    let (initial_trust, show_trust_dialog) = if cli.trust_read_only {
+        (TrustMode::ReadOnly, false)
+    } else if cli.trust_accept || workspace_previously_trusted {
+        (TrustMode::Trusted, false)
     } else {
-        println!(
-            "{} v{} — {}",
-            soteria_core::APP_NAME,
-            env!("CARGO_PKG_VERSION"),
-            soteria_core::APP_TAGLINE
-        );
+        (TrustMode::UntrustedReadOnly, true)
+    };
+
+    let provider_cfg = ResolvedProviderConfig::from_env();
+    let provider: Option<Arc<dyn ProviderAdapter>> = match provider_cfg {
+        Some(cfg) => Some(Arc::new(
+            OpenAiCompatibleAdapter::from_config(&cfg)
+                .context("initialize HTTP provider client")?,
+        )),
+        None => None,
+    };
+
+    let runtime = AgentSessionRuntime::new(storage);
+    let session = runtime
+        .create_session(&cwd, initial_trust, provider)
+        .map_err(|e| anyhow::anyhow!(e))?;
+
+    if let Some(prompt) = cli.print {
+        if session.diagnostics().model.is_none() {
+            anyhow::bail!(
+                "No LLM provider configured. Set OPENAI_API_KEY (or OPENAI_BASE_URL + OPENAI_MODEL for local endpoints); Soteria never injects an implicit upstream gateway."
+            );
+        }
+
+        let mut rx = session.subscribe();
+        let printer = tokio::spawn(async move {
+            let mut stdout = std::io::stdout();
+            while let Ok(ev) = rx.recv().await {
+                match ev {
+                    RuntimeEvent::StreamDelta {
+                        delta_type: StreamDeltaKind::Text,
+                        delta,
+                        ..
+                    } => {
+                        let _ = stdout.write_all(delta.as_bytes());
+                        let _ = stdout.flush();
+                    }
+                    RuntimeEvent::TurnCompleted { .. } => break,
+                    _ => {}
+                }
+            }
+            let _ = writeln!(stdout);
+        });
+
+        let result = session.submit_user_turn(&prompt).await;
+        let _ = printer.await;
+        if let Err(err) = result {
+            anyhow::bail!("{err}");
+        }
+        return Ok(());
     }
+
+    run_interactive_tui(
+        session,
+        RunTuiOptions {
+            initial_palette: palette,
+            show_trust_dialog,
+            mouse_enabled: !cli.no_mouse,
+        },
+    )
+    .await
+    .context("interactive TUI failed")?;
+
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn cli_parses_version_and_print() {
-        let parsed = Cli::try_parse_from(["soteria", "-p", "hello"]).expect("parse");
-        assert_eq!(parsed.print.as_deref(), Some("hello"));
-    }
 }

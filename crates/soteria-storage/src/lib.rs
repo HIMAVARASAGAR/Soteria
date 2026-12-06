@@ -1,13 +1,408 @@
-//! SQLite + FTS5 persistence, semantic event log replay, session store, and config storage.
+//! Persistent SQLite store for sessions, messages, semantic events, and config/theme preferences.
 
-pub fn crate_ready() -> bool {
-    true
+use chrono::Utc;
+use rusqlite::{Connection, OptionalExtension, params};
+use serde::{Deserialize, Serialize};
+use soteria_core::events::{
+    SEMANTIC_EVENT_SCHEMA_VERSION, SemanticEvent, SemanticEventEnvelope, replay_semantic_events,
+};
+use soteria_core::theme::{SoteriaPaletteId, SoteriaThemeDefinition};
+use soteria_core::workbench::WorkbenchState;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+pub enum StorageError {
+    #[error("SQLite error: {0}")]
+    Sqlite(#[from] rusqlite::Error),
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("Serialization error: {0}")]
+    Serde(#[from] serde_json::Error),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionRecord {
+    pub id: String,
+    pub cwd: String,
+    pub model: Option<String>,
+    pub provider: Option<String>,
+    pub trust_mode: String,
+    pub status: String,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct StoredMessage {
+    pub id: String,
+    pub session_id: String,
+    pub seq: u64,
+    pub role: String,
+    pub content: String,
+    pub token_usage_json: Option<String>,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct GlobalPreferences {
+    pub theme: Option<SoteriaPaletteId>,
+    pub custom_theme: Option<SoteriaThemeDefinition>,
+    pub onboarding_completed: bool,
+    pub trusted_workspaces: BTreeMap<String, bool>,
+}
+
+/// Resolves config directory with strict override isolation (`SOTERIA_CONFIG_DIR` or `CLAUDE_CONFIG_DIR`).
+pub fn resolve_config_dir() -> PathBuf {
+    if let Ok(v) = std::env::var("SOTERIA_CONFIG_DIR")
+        && !v.trim().is_empty()
+    {
+        return PathBuf::from(v);
+    }
+    if let Ok(v) = std::env::var("CLAUDE_CONFIG_DIR")
+        && !v.trim().is_empty()
+    {
+        return PathBuf::from(v);
+    }
+    dirs::home_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join(".soteria")
+}
+
+#[derive(Clone)]
+pub struct StorageDb {
+    conn: Arc<Mutex<Connection>>,
+    config_dir: PathBuf,
+}
+
+impl StorageDb {
+    pub fn open_in_dir(config_dir: impl AsRef<Path>) -> Result<Self, StorageError> {
+        let dir = config_dir.as_ref().to_path_buf();
+        std::fs::create_dir_all(&dir)?;
+        let db_path = dir.join("soteria.db");
+        let conn = Connection::open(&db_path)?;
+        conn.pragma_update(None, "journal_mode", "WAL")?;
+        conn.pragma_update(None, "foreign_keys", "ON")?;
+        conn.busy_timeout(std::time::Duration::from_millis(5000))?;
+        Self::init_schema(&conn)?;
+        Ok(Self {
+            conn: Arc::new(Mutex::new(conn)),
+            config_dir: dir,
+        })
+    }
+
+    pub fn open_in_memory() -> Result<Self, StorageError> {
+        let conn = Connection::open_in_memory()?;
+        conn.pragma_update(None, "foreign_keys", "ON")?;
+        Self::init_schema(&conn)?;
+        Ok(Self {
+            conn: Arc::new(Mutex::new(conn)),
+            config_dir: std::env::temp_dir(),
+        })
+    }
+
+    fn init_schema(conn: &Connection) -> Result<(), StorageError> {
+        conn.execute_batch(
+            "
+            CREATE TABLE IF NOT EXISTS sessions (
+                id TEXT PRIMARY KEY,
+                cwd TEXT NOT NULL,
+                model TEXT,
+                provider TEXT,
+                trust_mode TEXT NOT NULL,
+                status TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS messages (
+                id TEXT PRIMARY KEY,
+                session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+                seq INTEGER NOT NULL,
+                role TEXT NOT NULL,
+                content TEXT NOT NULL,
+                token_usage_json TEXT,
+                created_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_messages_session_seq ON messages(session_id, seq);
+
+            CREATE TABLE IF NOT EXISTS semantic_events (
+                session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+                seq INTEGER NOT NULL,
+                schema_version INTEGER NOT NULL,
+                timestamp TEXT NOT NULL,
+                event_type TEXT NOT NULL,
+                payload_json TEXT NOT NULL,
+                PRIMARY KEY (session_id, seq)
+            );
+            ",
+        )?;
+        Ok(())
+    }
+
+    pub fn config_dir(&self) -> &Path {
+        &self.config_dir
+    }
+
+    pub fn load_preferences(&self) -> Result<GlobalPreferences, StorageError> {
+        let path = self.config_dir.join("preferences.json");
+        if !path.exists() {
+            return Ok(GlobalPreferences::default());
+        }
+        let raw = std::fs::read_to_string(path)?;
+        Ok(serde_json::from_str(&raw).unwrap_or_default())
+    }
+
+    pub fn save_preferences(&self, prefs: &GlobalPreferences) -> Result<(), StorageError> {
+        std::fs::create_dir_all(&self.config_dir)?;
+        let path = self.config_dir.join("preferences.json");
+        let tmp = self.config_dir.join("preferences.json.tmp");
+        std::fs::write(&tmp, serde_json::to_string_pretty(prefs)?)?;
+        std::fs::rename(tmp, path)?;
+        Ok(())
+    }
+
+    pub fn upsert_session(&self, rec: &SessionRecord) -> Result<(), StorageError> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        conn.execute(
+            "INSERT INTO sessions (id, cwd, model, provider, trust_mode, status, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT(id) DO UPDATE SET
+               model = excluded.model,
+               provider = excluded.provider,
+               trust_mode = excluded.trust_mode,
+               status = excluded.status,
+               updated_at = excluded.updated_at",
+            params![
+                rec.id,
+                rec.cwd,
+                rec.model,
+                rec.provider,
+                rec.trust_mode,
+                rec.status,
+                rec.created_at,
+                rec.updated_at
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_recent_sessions(&self, limit: usize) -> Result<Vec<SessionRecord>, StorageError> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT id, cwd, model, provider, trust_mode, status, created_at, updated_at
+             FROM sessions ORDER BY updated_at DESC LIMIT ?1",
+        )?;
+        let rows = stmt
+            .query_map(params![limit as i64], |r| {
+                Ok(SessionRecord {
+                    id: r.get(0)?,
+                    cwd: r.get(1)?,
+                    model: r.get(2)?,
+                    provider: r.get(3)?,
+                    trust_mode: r.get(4)?,
+                    status: r.get(5)?,
+                    created_at: r.get(6)?,
+                    updated_at: r.get(7)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn append_message(
+        &self,
+        session_id: &str,
+        id: &str,
+        role: &str,
+        content: &str,
+        token_usage_json: Option<&str>,
+    ) -> Result<u64, StorageError> {
+        let mut conn = self.conn.lock().expect("db mutex poisoned");
+        let tx = conn.transaction()?;
+        let next_seq: i64 = tx.query_row(
+            "SELECT COALESCE(MAX(seq), 0) + 1 FROM messages WHERE session_id = ?1",
+            params![session_id],
+            |r| r.get(0),
+        )?;
+        let now = Utc::now().to_rfc3339();
+        tx.execute(
+            "INSERT INTO messages (id, session_id, seq, role, content, token_usage_json, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![id, session_id, next_seq, role, content, token_usage_json, now],
+        )?;
+        tx.execute(
+            "UPDATE sessions SET updated_at = ?2 WHERE id = ?1",
+            params![session_id, now],
+        )?;
+        tx.commit()?;
+        Ok(next_seq as u64)
+    }
+
+    pub fn load_messages(&self, session_id: &str) -> Result<Vec<StoredMessage>, StorageError> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT id, session_id, seq, role, content, token_usage_json, created_at
+             FROM messages WHERE session_id = ?1 ORDER BY seq ASC",
+        )?;
+        let rows = stmt
+            .query_map(params![session_id], |r| {
+                let seq: i64 = r.get(2)?;
+                Ok(StoredMessage {
+                    id: r.get(0)?,
+                    session_id: r.get(1)?,
+                    seq: seq as u64,
+                    role: r.get(3)?,
+                    content: r.get(4)?,
+                    token_usage_json: r.get(5)?,
+                    created_at: r.get(6)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn append_semantic_event(
+        &self,
+        session_id: &str,
+        event: &SemanticEvent,
+    ) -> Result<SemanticEventEnvelope, StorageError> {
+        let mut conn = self.conn.lock().expect("db mutex poisoned");
+        let tx = conn.transaction()?;
+        let max_seq: Option<i64> = tx
+            .query_row(
+                "SELECT MAX(seq) FROM semantic_events WHERE session_id = ?1",
+                params![session_id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten();
+        let next_seq = (max_seq.unwrap_or(0) + 1) as u64;
+        let now = Utc::now().to_rfc3339();
+        let envelope = SemanticEventEnvelope {
+            seq: next_seq,
+            schema_version: SEMANTIC_EVENT_SCHEMA_VERSION,
+            timestamp: now.clone(),
+            session_id: session_id.to_string(),
+            event: event.clone(),
+        };
+        let payload_json = serde_json::to_string(&envelope)?;
+        let val = serde_json::to_value(event)?;
+        let event_type = val
+            .get("type")
+            .and_then(|v| v.as_str())
+            .unwrap_or("unknown")
+            .to_string();
+
+        tx.execute(
+            "INSERT INTO semantic_events (session_id, seq, schema_version, timestamp, event_type, payload_json)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                session_id,
+                next_seq as i64,
+                i64::from(SEMANTIC_EVENT_SCHEMA_VERSION),
+                now,
+                event_type,
+                payload_json
+            ],
+        )?;
+        tx.commit()?;
+        Ok(envelope)
+    }
+
+    pub fn load_semantic_events(
+        &self,
+        session_id: &str,
+    ) -> Result<Vec<SemanticEventEnvelope>, StorageError> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT payload_json FROM semantic_events WHERE session_id = ?1 ORDER BY seq ASC",
+        )?;
+        let rows = stmt
+            .query_map(params![session_id], |r| r.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut out = Vec::with_capacity(rows.len());
+        for raw in rows {
+            if let Ok(env) = serde_json::from_str::<SemanticEventEnvelope>(&raw) {
+                out.push(env);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn replay_session_workbench(
+        &self,
+        session_id: &str,
+    ) -> Result<WorkbenchState, StorageError> {
+        let events = self.load_semantic_events(session_id)?;
+        Ok(replay_semantic_events(session_id, &events))
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use soteria_core::workbench::{ExecutionTier, ToolCallState};
+
     #[test]
-    fn storage_crate_loads() {
-        assert!(super::crate_ready());
+    fn persists_and_replays_sessions_messages_and_semantic_events() {
+        let db = StorageDb::open_in_memory().expect("in-memory db");
+        let now = Utc::now().to_rfc3339();
+        db.upsert_session(&SessionRecord {
+            id: "sess-1".into(),
+            cwd: "/tmp/repo".into(),
+            model: Some("gpt-4o".into()),
+            provider: Some("openai".into()),
+            trust_mode: "trusted".into(),
+            status: "idle".into(),
+            created_at: now.clone(),
+            updated_at: now,
+        })
+        .unwrap();
+
+        db.append_message("sess-1", "m1", "user", "check src/app.ts", None)
+            .unwrap();
+        db.append_semantic_event(
+            "sess-1",
+            &SemanticEvent::SessionStarted {
+                session_id: "sess-1".into(),
+                cwd: "/tmp/repo".into(),
+                resumed: false,
+            },
+        )
+        .unwrap();
+        db.append_semantic_event(
+            "sess-1",
+            &SemanticEvent::ToolStarted {
+                tool_use_id: "tu-1".into(),
+                tool_name: "Read".into(),
+                execution_tier: ExecutionTier::Host,
+                summary: Some("src/app.ts".into()),
+            },
+        )
+        .unwrap();
+        db.append_semantic_event(
+            "sess-1",
+            &SemanticEvent::ToolCompleted {
+                tool_use_id: "tu-1".into(),
+                tool_name: Some("Read".into()),
+                summary: Some("Read 10 lines".into()),
+            },
+        )
+        .unwrap();
+
+        let msgs = db.load_messages("sess-1").unwrap();
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0].content, "check src/app.ts");
+
+        let replayed = db.replay_session_workbench("sess-1").unwrap();
+        assert_eq!(replayed.cwd.as_deref(), Some("/tmp/repo"));
+        let tc = replayed.tool_calls.get("tu-1").unwrap();
+        assert_eq!(tc.state, ToolCallState::Succeeded);
     }
 }

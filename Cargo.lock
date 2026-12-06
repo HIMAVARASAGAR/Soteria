@@ -2631,6 +2631,7 @@ dependencies = [
  "soteria-core",
  "thiserror 2.0.21",
  "tokio",
+ "tokio-util",
  "tracing",
 ]
 
@@ -2663,9 +2664,11 @@ dependencies = [
 name = "soteria-security"
 version = "0.19.0"
 dependencies = [
+ "chrono",
  "globset",
  "regex",
  "serde",
+ "serde_json",
  "soteria-core",
  "thiserror 2.0.21",
  "url",
@@ -2691,6 +2694,7 @@ name = "soteria-tui"
 version = "0.19.0"
 dependencies = [
  "crossterm",
+ "futures",
  "ratatui",
  "serde",
  "serde_json",

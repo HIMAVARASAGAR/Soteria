@@ -1,15 +1,9 @@
-//! Core domain types, versioned semantic events, themes, and shared invariants for Soteria.
+//! Core domain types, versioned semantic events, themes, redaction, and shared invariants for Soteria.
 
-pub const APP_NAME: &str = "soteria";
-pub const APP_TAGLINE: &str = "Software engineering & security workbench";
+pub mod brand;
+pub mod events;
+pub mod redaction;
+pub mod theme;
+pub mod workbench;
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn brand_constants_match_identity() {
-        assert_eq!(APP_NAME, "soteria");
-        assert!(!APP_TAGLINE.is_empty());
-    }
-}
+pub use brand::{APP_NAME, APP_TAGLINE, APP_VERSION, SPINNER_VERBS, TURN_COMPLETION_VERBS};
