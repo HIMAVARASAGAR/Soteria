@@ -1,19 +1,19 @@
 # Soteria Rust Engineering State
 
 ## Current Checkpoint
-**CP7 — Complete Ratatui Terminal Interface (VERIFIED)** → Advancing to **CP8 — Full Parity Audit, Differential Verification & Benchmarks**
+**CP8 — Full Parity Audit, Differential Verification & Benchmarks (VERIFIED)** → Advancing to **CP9 — Final Release Qualification & Handover**
 
 ## Completed Work
-- **CP0**..**CP6** verified & committed (`13706f5`, `39bae25`, `719130f`, `2463e01`, `b1aae74`, `db151b1`, `b15eb80`).
-- **CP7**:
-  - `soteria-tui::overlays` & `soteria-tui::app`: Command Palette (`Ctrl+P`/`/commands`), Theme Studio (`/themes` with all 8 palettes, Up/Down live full-canvas preview, `Enter` persist, `Esc` revert), Context Inspector (`/context`), async deterministic Security Findings Drawer (`/audit`/`/scan` with Rule/Match/Fix inspector), Capabilities Matrix (`/capabilities`), Session Picker (`/resume`), Diff Review (`/diff` via `similar`), Config Drawer (`/config` with non-trapping `/` search), Help (`/help`), `!cmd` shell lane (blocked outside `Trusted`), `/compact`, and `/` composer autocomplete strip.
-  - Fixed `/themes` vs `/theme <name>` prefix matching order in `handle_composer_submit`.
-  - Visually verified all 6 captures in native macOS `Terminal.app` (`120×35`) plus `TestBackend` tests across `80×24`, `120×35`, `160×45` verifying full-canvas `Paper` theme painting with zero unstyled dark gaps.
+- **CP0**..**CP7** verified & committed (`13706f5`, `39bae25`, `719130f`, `2463e01`, `b1aae74`, `db151b1`, `b15eb80`, `da67798`).
+- **CP8**:
+  - Added CLI differential & security invariance test suite (`crates/soteria-cli/tests/differential_cp8.rs`): tests `capabilities --json`, fail-closed `-p` without implicit upstream gateway, SARIF 2.1.0 + secret masking + exit code `2` on CRITICAL findings vs `0` on clean directory, Markdown report rendering, SSRF metadata refusal, and round-trip JSON schema + WCAG contrast + legacy alias resolution across all 8 palettes.
+  - Audited all 14 `MIGRATION_LEDGER.md` rows against read-only `Soteria-integration` and documented exact scope boundaries and deferred secondary adapters cleanly.
+  - Executed release build & apples-to-apples benchmarks (`target/release/soteria` `14.38 MiB`, `6.49 ms` `--help` / `7.36 ms` `capabilities --json`, `7.80–12.89 MiB` RSS vs Node/TS `840.56 ms` / `622.28 ms` and `227–272 MiB` RSS).
 
 ## Verification Results
-- **CP7 Cargo suite**: `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` (45/45 passed), plus live `Terminal.app` capture suite (`CP7_VISUAL_COMPLETE`, 6 PNGs inspected via `read_file`).
+- **CP8 Cargo suite**: `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` (48/48 passed including 3 `differential_cp8` tests), `cargo build --release --workspace` PASS.
 
-## Next Implementation Steps (CP8)
-1. Audit all 14 `MIGRATION_LEDGER.md` rows against `Soteria-integration` (read-only) and add differential verification tests covering theme validation, SARIF 2.1.0/Markdown reporting, context accounting sums, and secret redaction/masking invariants.
-2. Benchmark compiled `target/release/soteria` startup latency, CLI subcommand execution, RSS memory, and binary size vs TS (`bun` / `node`) in `Soteria-integration` (read-only).
-3. Update `MIGRATION_LEDGER.md` & `ENGINEERING_STATE.md` with honest parity notes and benchmark measurements, and commit CP8.
+## Next Implementation Steps (CP9)
+1. Verify clean read-only state across all 4 existing TS worktrees (`Soteria`, `Soteria-integration`, `Soteria-performance`, `Soteria-tui`).
+2. Run clean final release qualification (`target/release/soteria --help`, `capabilities --json`, clean `Terminal.app` release launch check, full test/clippy/fmt pass).
+3. Commit CP9 and deliver the final engineering report.

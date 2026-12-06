@@ -38,3 +38,27 @@ Status taxonomy per subsystem:
 | **SUB-12** | Skills, MCP, Hooks & Config | `src/skills/*`, `src/services/mcp/*`, `src/utils/hooks/*`, `src/utils/config.ts`, `src/utils/settings/*`, `src/keybindings/*` | Skill discovery & strict token budgeting, MCP stdio JSON-RPC client with `${VAR:-default}` env expansion & kill-on-drop without authority escalation, persistent preferences | `soteria-runtime::skills`, `soteria-runtime::mcp`, `soteria-storage` | Yes | Yes | Yes | Yes | Yes |
 | **SUB-13** | Ratatui Terminal Interface | Design SVGs `01`–`36`, `responsive/*.svg`, `components/event-states.svg`, `themes/*.json` | Native Ratatui + Crossterm full-canvas themed rendering (8 palettes, zero unstyled gaps), Trust/Welcome/Conv/Approval, Command Palette (`Ctrl+P`), Theme Studio (live preview + revert), Context Inspector, Async Findings Drawer, Capabilities, Diff (`similar`), Session Picker, Config (`/` filter), Help, `!cmd` lane, mouse + 80x24/120x35/160x45 layouts | `soteria-tui` | Yes | Yes | Yes | Yes | Yes |
 | **SUB-14** | Headless CLI & Programmatic API | `src/cli/workbenchCli.ts`, `src/entrypoints/cli.tsx`, `src/entrypoints/sdk/*`, `src/main.tsx`, `src/cli/print.ts` | `soteria capabilities`, `scan`, `inspect-url`, `inspect-artifact`, `inspect-log`, `report`, `evidence`, `-p/--print`, `--resume`, JSON/SARIF outputs, exit code 2 on CRITICAL | `soteria-cli` | Yes | Yes | Yes | Yes | Yes |
+
+---
+
+## Measured Benchmarks — CP8 (Native Rust Release vs Read-Only TS Baseline)
+
+Measured on macOS ARM64 against the unmodified read-only `Soteria-integration` baseline:
+
+| Metric | Rust (`target/release/soteria`) | TS Baseline (`node bin/soteria`) | Delta |
+|---|---|---|---|
+| **Binary / Footprint** | **14.38 MiB** (`15,076,224` B standalone, bundled SQLite+FTS5 & Rustls) | `24 MiB` `dist/cli.mjs` + `309 MiB` `node_modules` + Node | Single zero-dep binary |
+| **`--help` median startup** | **6.49 ms** (steady min `6.22 ms`, mean `54.21 ms` w/ first-run macOS sig) | **840.56 ms** (mean `851.41 ms`) | **~129.5× faster** |
+| **`capabilities --json` median** | **7.36 ms** (mean `7.93 ms`) | **622.28 ms** (mean `622.06 ms`) | **~84.5× faster** |
+| **Peak RSS (`--help`)** | **7.80 MiB** | **272.61 MiB** | **~35× lower RSS** |
+| **Peak RSS (`capabilities`)** | **9.55 MiB** | **227.14 MiB** | **~23.8× lower RSS** |
+| **`scan all <fixture> --offline --sarif`** | **10.10 ms** median (`12.33 MiB` RSS) | — | Deterministic zero-LLM |
+| **`scan all crates/ --offline --json`** | **29.84 ms** median (`12.89 MiB` RSS) | — | Multi-crate repo scan |
+
+---
+
+## Honest Scope Notes & Deferred Secondary Surfaces
+
+1. **Cloud IAM Provider Signing (`SUB-05`)**: Anthropic, OpenAI/compatible, Gemini API, GitHub Models, Mistral, and Ollama adapters are natively implemented with isolated config and zero implicit gateways. Cloud SigV4/ADC credential exchanges (AWS Bedrock, GCP Vertex OAuth) and OpenAI Codex OAuth are not embedded; users point compatible gateways via `OPENAI_BASE_URL` / `ANTHROPIC_BASE_URL` + explicit credentials.
+2. **Secondary Built-in Tools (`SUB-10`) & Remote MCP/Hooks (`SUB-12`)**: Core workspace coding/shell/git-worktree tools and deterministic cybersecurity workbench commands (`capabilities`, `scan`, `inspect-url`, `inspect-artifact`, `inspect-log`, `report`, `evidence`) are implemented and verified. Secondary TS helpers (`LSPTool`, interactive `NotebookEditTool`, `WebSearchTool`, remote HTTP/SSE MCP transport, and user shell hook runners) are deferred.
+3. **Separate Browser/IDE Bridge (`SUB-13`)**: `soteria_rust` delivers the native Ratatui terminal application; the auxiliary `src/server/cyberIdeServer.ts` HTTP web-IDE companion server from TS is intentionally outside native TUI scope.
