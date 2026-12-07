@@ -89,6 +89,7 @@ pub fn render_active_overlay(
     hits: &mut HitRegions,
 ) {
     match &state.modal {
+        ModalState::Providers(manager) => manager.render(frame, area, theme, hits),
         ModalState::ModelPicker(picker) => {
             crate::model_picker::render(frame, area, picker, state, theme, hits)
         }

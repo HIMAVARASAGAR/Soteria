@@ -2649,6 +2649,7 @@ dependencies = [
  "hex",
  "ignore",
  "regex",
+ "security-framework",
  "serde",
  "serde_json",
  "sha2 0.11.3",
@@ -2662,6 +2663,7 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tracing",
+ "url",
  "uuid",
 ]
 

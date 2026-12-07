@@ -2,6 +2,7 @@
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CommandId {
+    Provider,
     Model,
     Context,
     Compact,
@@ -31,6 +32,14 @@ pub struct CommandSpec {
 }
 
 pub const COMMANDS: &[CommandSpec] = &[
+    CommandSpec {
+        id: CommandId::Provider,
+        slash: "/provider",
+        aliases: &[],
+        arguments: "",
+        label: "Add, edit, authenticate or activate provider profiles",
+        category: "Providers",
+    },
     CommandSpec {
         id: CommandId::Model,
         slash: "/model",

@@ -5,6 +5,7 @@ pub mod compact;
 pub mod loop_guard;
 pub mod mcp;
 pub mod orchestrator;
+pub mod profiles;
 pub mod scheduler;
 pub mod session;
 pub mod skills;

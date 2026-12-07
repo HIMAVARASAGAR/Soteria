@@ -3,6 +3,7 @@
 pub mod app;
 mod model_picker;
 pub mod overlays;
+mod provider_manager;
 pub mod render;
 pub mod terminal;
 pub mod theme;

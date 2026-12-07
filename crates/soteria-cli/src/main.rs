@@ -116,10 +116,23 @@ async fn main() -> Result<()> {
         (TrustMode::UntrustedReadOnly, true)
     };
 
-    let provider_cfg = ResolvedProviderConfig::from_env();
-    let provider: Option<Arc<dyn ProviderAdapter>> = match provider_cfg {
-        Some(ref cfg) => Some(build_provider_adapter(cfg).context("initialize provider client")?),
-        None => None,
+    let mut startup_notice = None;
+    let saved =
+        soteria_runtime::profiles::saved_provider(&storage, cli.resume.as_deref().unwrap_or(""));
+    let provider: Option<Arc<dyn ProviderAdapter>> = match saved {
+        Ok(Some(adapter)) => adapter,
+        Ok(None) => ResolvedProviderConfig::from_env()
+            .as_ref()
+            .map(build_provider_adapter)
+            .transpose()
+            .context("initialize provider client")?,
+        Err(err) if cli.print.is_some() => anyhow::bail!("{err}"),
+        Err(err) => {
+            startup_notice = Some(format!(
+                "Provider needs attention: {err} Open /provider to edit or switch profiles."
+            ));
+            None
+        }
     };
 
     let runtime = AgentSessionRuntime::new(storage);
@@ -181,6 +194,7 @@ async fn main() -> Result<()> {
         RunTuiOptions {
             initial_palette: palette,
             force_read_only: cli.trust_read_only,
+            startup_notice,
             show_trust_dialog,
             mouse_enabled: !cli.no_mouse,
         },

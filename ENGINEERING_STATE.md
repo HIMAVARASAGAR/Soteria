@@ -18,3 +18,7 @@
 ## Qualification Criteria
 - Zero dependencies on Node.js, Bun, Ink, OpenTUI, JavaScript runtimes, or upstream `Soteria-*` worktrees at build or runtime.
 - Strict `cargo fmt --all --check`, `cargo check --workspace --all-targets`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, and `cargo build --release --workspace` passing with zero warnings and zero failures.
+
+## Phase II verified workflows
+
+Command navigation, workspace-specific session switching, trust decisions and revocation, model request selection, and named provider profile management are integrated. Run `python3 tests/terminal_interactions.py target/debug/soteria` after building the CLI to reproduce the disposable terminal scenario. Cloud identity, provider-specific reasoning and the remaining inventory are open in the parity matrix.

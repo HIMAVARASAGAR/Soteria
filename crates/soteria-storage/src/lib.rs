@@ -1,7 +1,9 @@
 //! Persistent SQLite store for sessions, messages, semantic events, FTS5 memory, and config/theme preferences.
 
 pub mod memory;
+mod profiles;
 mod workspace_trust;
+pub use profiles::ProviderProfile;
 
 pub use memory::{
     MemoryCategory, MemoryIngestItem, MemoryStats, RetrievedMemoryHit, VirtualConversationMemory,
@@ -133,6 +135,30 @@ impl StorageDb {
     fn init_schema(conn: &Connection) -> Result<(), StorageError> {
         conn.execute_batch(
             "
+            CREATE TABLE IF NOT EXISTS provider_profiles (
+                id TEXT PRIMARY KEY, name TEXT NOT NULL COLLATE NOCASE UNIQUE, provider TEXT NOT NULL,
+                endpoint TEXT NOT NULL, model TEXT NOT NULL, credential TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS retired_credentials (
+                id TEXT NOT NULL, name TEXT NOT NULL, provider TEXT NOT NULL,
+                endpoint TEXT NOT NULL, model TEXT NOT NULL, credential TEXT PRIMARY KEY
+            );
+            CREATE TRIGGER IF NOT EXISTS retire_changed_key AFTER UPDATE ON provider_profiles
+            WHEN OLD.credential NOT IN ('none','environment') AND OLD.credential != NEW.credential
+            BEGIN
+                INSERT OR IGNORE INTO retired_credentials VALUES
+                    (OLD.id,OLD.name,OLD.provider,OLD.endpoint,OLD.model,OLD.credential);
+            END;
+            CREATE TRIGGER IF NOT EXISTS retire_deleted_key AFTER DELETE ON provider_profiles
+            WHEN OLD.credential NOT IN ('none','environment')
+            BEGIN
+                INSERT OR IGNORE INTO retired_credentials VALUES
+                    (OLD.id,OLD.name,OLD.provider,OLD.endpoint,OLD.model,OLD.credential);
+            END;
+            CREATE TABLE IF NOT EXISTS provider_assignments (
+                scope TEXT PRIMARY KEY,
+                profile TEXT REFERENCES provider_profiles(id) ON DELETE SET NULL
+            );
             CREATE TABLE IF NOT EXISTS model_preferences (
                 route TEXT NOT NULL,
                 session_id TEXT NOT NULL,

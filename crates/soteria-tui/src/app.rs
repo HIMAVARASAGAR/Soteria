@@ -40,6 +40,7 @@ pub enum ModalState {
         selected_idx: usize,
     },
     ModelPicker(crate::model_picker::ModelPicker),
+    Providers(Box<crate::provider_manager::Manager>),
     ThemeStudio {
         saved_id: SoteriaPaletteId,
         selected_idx: usize,
@@ -165,6 +166,7 @@ fn conversation_transcript(session: &RuntimeSession) -> Vec<TranscriptItem> {
 }
 
 pub struct RunTuiOptions {
+    pub startup_notice: Option<String>,
     pub initial_palette: SoteriaPaletteId,
     pub force_read_only: bool,
     pub show_trust_dialog: bool,
@@ -219,6 +221,13 @@ pub async fn run_interactive_tui(
         modal_tx: Some(modal_tx),
     };
 
+    if let Some(text) = opts.startup_notice {
+        state.transcript.push(TranscriptItem::SystemNotice {
+            text,
+            is_error: true,
+        });
+    }
+
     let mut rx = session.subscribe();
     let mut reader = EventStream::new();
     let mut hits = HitRegions::default();
@@ -251,7 +260,7 @@ pub async fn run_interactive_tui(
                 }
             } => {
                 state.model_discovery = None;
-                if let ModalState::ModelPicker(picker) = &mut state.modal {
+                if let ModalState::Providers(manager) = &mut state.modal {manager.finish_probe(result)} else if let ModalState::ModelPicker(picker) = &mut state.modal {
                     match result {
                         Ok(models) => {
                             picker.status = format!("{} models returned by the provider", models.len());
@@ -282,6 +291,7 @@ pub async fn run_interactive_tui(
             }
         }
         if !matches!(state.modal, ModalState::ModelPicker(_))
+            && !matches!(&state.modal,ModalState::Providers(manager) if manager.probing)
             && let Some(job) = state.model_discovery.take()
         {
             job.abort();
@@ -517,6 +527,10 @@ fn handle_key_event(
                 }
                 _ => {}
             }
+            return false;
+        }
+        ModalState::Providers(_) => {
+            crate::provider_manager::key(state, session, key);
             return false;
         }
         ModalState::ModelPicker(_) => {
@@ -800,6 +814,9 @@ fn handle_mouse_event(
             for (rect, idx) in &hits.modal_buttons {
                 if rect.contains((x, y).into()) {
                     match state.modal.clone() {
+                        ModalState::Providers(_) => {
+                            crate::provider_manager::click(state, session, *idx)
+                        }
                         ModalState::ModelPicker(_) => {
                             if let ModalState::ModelPicker(picker) = &mut state.modal {
                                 picker.selected = *idx;
@@ -995,6 +1012,7 @@ fn handle_composer_submit(
                     selected_idx: 0,
                 };
             }
+            CommandId::Provider => crate::provider_manager::open(state,session),
             CommandId::Model => match args {
                 "" | "refresh" => crate::model_picker::refresh(state,session),
                 "help" | "-h" | "--help" => state.transcript.push(TranscriptItem::SystemNotice {text:"/model opens the catalog. /model <id> selects an identifier. /model default restores the configured model.".into(),is_error:false}),

@@ -67,17 +67,18 @@ pub struct RuntimeSession {
     events_tx: broadcast::Sender<RuntimeEvent>,
 }
 
-fn route_key(provider: &dyn ProviderAdapter) -> String {
+pub(crate) fn route_key(provider: &dyn ProviderAdapter, profile: Option<&str>) -> String {
     use sha2::{Digest, Sha256};
     let endpoint = provider.endpoint().unwrap_or("").trim_end_matches('/');
+    let prefix = profile.map(|id| format!("{id}:")).unwrap_or_default();
     format!(
-        "{}:{}",
+        "{prefix}{}:{}",
         provider.kind().display_name(),
         hex::encode(Sha256::digest(endpoint.as_bytes()))
     )
 }
 
-fn validate_model(model: &str) -> Result<(), String> {
+pub(crate) fn validate_model(model: &str) -> Result<(), String> {
     if model.is_empty()
         || model.len() > 512
         || !model
@@ -140,7 +141,19 @@ impl RuntimeSession {
             return Err("Finish the current turn before changing models.".into());
         }
         self.storage
-            .save_model_choice(&route_key(adapter.as_ref()), &self.session_id, model, true)
+            .save_model_choice(
+                &route_key(
+                    adapter.as_ref(),
+                    self.storage
+                        .profile_assignment(&self.session_id)
+                        .map_err(|e| e.to_string())?
+                        .flatten()
+                        .as_deref(),
+                ),
+                &self.session_id,
+                model,
+                true,
+            )
             .map_err(|e| e.to_string())?;
         state.model = Some(model.into());
         state.last_usage = None;
@@ -183,6 +196,25 @@ impl RuntimeSession {
             created_at: now.clone(),
             updated_at: now,
         });
+    }
+
+    pub(crate) fn install_profile(
+        &self,
+        adapter: Arc<dyn ProviderAdapter>,
+        model: String,
+        persist: impl FnOnce() -> Result<(), String>,
+    ) -> Result<(), String> {
+        let mut binding = self.provider.lock().expect("provider mutex");
+        let mut state = self.inner.lock().expect("session mutex");
+        if state.active_turn_id.is_some() {
+            return Err("Finish the active turn before changing providers.".into());
+        }
+        persist()?;
+        state.model = Some(model);
+        state.provider_label = Some(adapter.kind().display_name().into());
+        state.last_usage = None;
+        *binding = Some(adapter);
+        Ok(())
     }
 
     pub fn set_provider(&self, adapter: Option<Arc<dyn ProviderAdapter>>) {
@@ -863,7 +895,17 @@ impl AgentSessionRuntime {
         };
         let model = self
             .storage
-            .preferred_model(&route_key(adapter.as_ref()), session_id)
+            .preferred_model(
+                &route_key(
+                    adapter.as_ref(),
+                    self.storage
+                        .profile_assignment(session_id)
+                        .map_err(|err| err.to_string())?
+                        .flatten()
+                        .as_deref(),
+                ),
+                session_id,
+            )
             .map_err(|err| err.to_string())?
             .unwrap_or_else(|| adapter.model().into());
         validate_model(&model)?;
@@ -876,9 +918,21 @@ impl AgentSessionRuntime {
         trust_mode: TrustMode,
         provider: Option<Arc<dyn ProviderAdapter>>,
     ) -> Result<RuntimeSession, String> {
-        let cwd_path = cwd.into();
+        self.new_conversation(cwd.into(), trust_mode, provider, "")
+    }
+
+    fn new_conversation(
+        &self,
+        cwd_path: PathBuf,
+        trust_mode: TrustMode,
+        provider: Option<Arc<dyn ProviderAdapter>>,
+        inherit_from: &str,
+    ) -> Result<RuntimeSession, String> {
         let session_id = Uuid::new_v4().to_string();
         let now = Utc::now().to_rfc3339();
+        self.storage
+            .inherit_profile(&session_id, inherit_from)
+            .map_err(|err| err.to_string())?;
         let model = self.model_for_session(provider.as_ref(), &session_id)?;
         let provider_label = provider
             .as_ref()
@@ -899,7 +953,19 @@ impl AgentSessionRuntime {
 
         if let (Some(adapter), Some(model)) = (&provider, &model) {
             self.storage
-                .save_model_choice(&route_key(adapter.as_ref()), &session_id, model, false)
+                .save_model_choice(
+                    &route_key(
+                        adapter.as_ref(),
+                        self.storage
+                            .profile_assignment(&session_id)
+                            .map_err(|err| err.to_string())?
+                            .flatten()
+                            .as_deref(),
+                    ),
+                    &session_id,
+                    model,
+                    false,
+                )
                 .map_err(|err| err.to_string())?;
         }
 
@@ -981,9 +1047,18 @@ impl AgentSessionRuntime {
             if current.cwd != std::path::Path::new(&record.cwd) || id == current.session_id {
                 return Err("Select a different conversation from this workspace.".into());
             }
+            let provider = match crate::profiles::saved_provider(&self.storage, id)? {
+                Some(saved) => saved,
+                None => provider,
+            };
             self.resume_session_with_trust(id, provider, current.trust_mode())?
         } else {
-            self.create_session(&current.cwd, current.trust_mode(), provider)?
+            self.new_conversation(
+                current.cwd.clone(),
+                current.trust_mode(),
+                provider,
+                &current.session_id,
+            )?
         };
         self.sessions
             .lock()

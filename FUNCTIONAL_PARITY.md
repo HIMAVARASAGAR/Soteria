@@ -204,3 +204,13 @@ Source: src/integrations/generated/integrationArtifacts.generated.ts, PROVIDER_P
 | theme, themes | Picker and command argument share dispatch, theme persists | Full original settings and custom theme editing |
 | model | Search and select a discovered ID, select a custom ID, reset to configured default, refresh or inspect. Runtime request and restart/restore tests cover endpoint isolation. | Profile-aware catalogs, extended metadata, organization policies and broader provider support |
 | workspace trust | First-use decisions, persistence, revalidation at startup, inspection and revocation, hidden ordinary indicators | Native Terminal.app qualification, non-Unix persistent identity |
+
+## Provider profile milestone
+
+| Reference behavior | Native path | Evidence and remaining scope |
+|---|---|---|
+| Provider picker and setup, credential source and custom base URL | `/provider`, runtime profiles and SQLite assignments | Add, edit, select, test catalog, remove. Seven route choices. Manual API key entry uses macOS Keychain. Environment credentials are bound to their configured endpoint. Keychain operations and external connectivity await platform qualification. |
+| Effective model on session switch | Runtime profile activation, route-scoped model preferences | Recording provider and reopened SQLite tests cover switching and a new conversation inheriting a resumed profile. |
+| Persistence and interactive recovery | CLI startup, manager dialog, storage deletion trigger | A removed profile leaves an explicit disconnected binding. Retired Keychain references are retained for cleanup retries. PTY checks exercised adding a custom profile, setting a model, restarting and removing it. |
+
+The original GitHub preset uses Copilot. The native GitHub Models adapter addresses a different service. Copilot authorization and transport remain open alongside the other unported provider registrations.
