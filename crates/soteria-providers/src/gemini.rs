@@ -139,6 +139,8 @@ impl GeminiAdapter {
                 "maxOutputTokens": req.max_tokens.unwrap_or(4096),
             }
         });
+        crate::ReasoningCapability::for_model(self.kind(), self.endpoint(), &req.model)
+            .apply(req.reasoning, &mut payload);
         if !system_texts.is_empty() {
             payload["systemInstruction"] = json!({
                 "parts": [{ "text": system_texts.join("\n\n") }]
@@ -358,5 +360,54 @@ impl ProviderAdapter for GeminiAdapter {
 
         let _ = tx.send(StreamChunk::Done { finish_reason }).await;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod reasoning_contract {
+    use super::*;
+    use crate::{Reasoning, ReasoningCapability};
+    #[test]
+    fn budgets_follow_the_selected_model() {
+        let adapter = GeminiAdapter::from_config(&ResolvedProviderConfig {
+            kind: ProviderKind::Gemini,
+            base_url: None,
+            api_key: Some("fixture".into()),
+            model: "gemini-2.5-pro".into(),
+        })
+        .unwrap();
+        let mut req = ProviderChatRequest {
+            model: "gemini-2.5-flash-lite".into(),
+            messages: vec![],
+            tools: vec![],
+            max_tokens: Some(4096),
+            reasoning: Reasoning::Default,
+        };
+        let cap = ReasoningCapability::for_model(adapter.kind(), adapter.endpoint(), &req.model);
+        assert!(cap.parse("511").is_err());
+        for (choice, wire) in [("auto", -1), ("off", 0), ("512", 512), ("24576", 24576)] {
+            req.reasoning = cap.parse(choice).unwrap();
+            let body = adapter.build_payload(&req);
+            assert_eq!(
+                body.pointer("/generationConfig/thinkingConfig/thinkingBudget"),
+                Some(&json!(wire))
+            );
+            assert!(
+                body.pointer("/generationConfig/thinkingConfig/thinkingLevel")
+                    .is_none()
+            );
+        }
+        req.model = "gemini-2.5-pro".into();
+        let cap = ReasoningCapability::for_model(adapter.kind(), adapter.endpoint(), &req.model);
+        for rejected in ["off", "127", "32769", "low"] {
+            assert!(cap.parse(rejected).is_err());
+        }
+        req.reasoning = Reasoning::Default;
+        assert!(
+            adapter
+                .build_payload(&req)
+                .pointer("/generationConfig/thinkingConfig")
+                .is_none()
+        );
     }
 }

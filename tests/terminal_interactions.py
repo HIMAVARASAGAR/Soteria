@@ -20,7 +20,7 @@ BINARY = Path(sys.argv[1] if len(sys.argv) > 1 else "target/debug/soteria").reso
 
 
 class Terminal:
-    def __init__(self, root, *flags):
+    def __init__(self, root, *flags, provider_env=None):
         self.rows = [[" "] * 120 for _ in range(35)]
         self.row = self.col = 0
         self.decoder = codecs.getincrementaldecoder("utf-8")("replace")
@@ -36,7 +36,7 @@ class Terminal:
             self.process = subprocess.Popen(
                 [BINARY, "--cwd", root / "ws", "--config-dir", root / "config", *flags],
                 stdin=slave, stdout=slave, stderr=slave, preexec_fn=attach,
-                env={"HOME": str(root), "PATH": "/usr/bin:/bin", "TERM": "xterm-256color"},
+                env={"HOME": str(root), "PATH": "/usr/bin:/bin", "TERM": "xterm-256color", **(provider_env or {})},
             )
         finally:
             os.close(slave)
@@ -150,6 +150,16 @@ def run():
             tui.input(b"\x1b")
             tui.input(b"/model current\r", b"Current model: none")
 
+        # Selecting an explicit model and effort never invokes the chat endpoint.
+        reasoning_root = root / "effort"
+        (reasoning_root / "ws").mkdir(parents=True)
+        environment = {"OPENAI_API_KEY": "fixture", "OPENAI_MODEL": "o3"}
+        with Terminal(reasoning_root, "--trust-read-only", provider_env=environment) as tui:
+            tui.input(expected=b"Welcome")
+            tui.input(b"/effort\r", b"Reasoning effort")
+            tui.input(b"\x1b[B\r", b"Reasoning for o3: low")
+            tui.input(b"/model gpt-4o\r", b"Selected model")
+            tui.input(b"/effort status\r", b"unavailable for the selected provider")
         with sqlite3.connect(root / "config/soteria.db") as db:
             assert db.execute("SELECT count(*) FROM provider_profiles").fetchone() == (0,)
             assert db.execute("SELECT count(*) FROM messages").fetchone() == (1,)

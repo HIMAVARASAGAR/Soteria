@@ -5,6 +5,8 @@ mod discovery;
 pub mod error_classify;
 pub mod gemini;
 pub mod openai;
+pub mod reasoning;
+pub use reasoning::{Reasoning, ReasoningCapability};
 pub mod sanitize;
 pub mod types;
 

@@ -40,6 +40,10 @@ pub enum ModalState {
         selected_idx: usize,
     },
     ModelPicker(crate::model_picker::ModelPicker),
+    EffortPicker {
+        choices: Vec<&'static str>,
+        selected: usize,
+    },
     Providers(Box<crate::provider_manager::Manager>),
     ThemeStudio {
         saved_id: SoteriaPaletteId,
@@ -124,6 +128,7 @@ pub struct AppStateSnapshot {
     pub cwd_display: String,
     pub branch: Option<String>,
     pub provider_label: Option<String>,
+    pub reasoning: soteria_providers::ReasoningCapability,
     pub model_label: Option<String>,
     pub transcript: Vec<TranscriptItem>,
     pub expanded_tools: HashSet<String>,
@@ -201,6 +206,7 @@ pub async fn run_interactive_tui(
         branch,
         provider_label,
         model_label: diag.model,
+        reasoning: session.reasoning_capability(),
         transcript: conversation_transcript(&session),
         expanded_tools: HashSet::new(),
         expand_details: false,
@@ -310,6 +316,7 @@ pub async fn run_interactive_tui(
                     state.modal_tx = Some(tx);
                     state.transcript = conversation_transcript(&session);
                     state.model_label = session.diagnostics().model;
+                    state.reasoning = session.reasoning_capability();
                     state.provider_label = session.provider_label();
                     state.last_tokens = session
                         .last_usage()
@@ -529,6 +536,20 @@ fn handle_key_event(
             }
             return false;
         }
+        ModalState::EffortPicker { choices, selected } => {
+            match key.code {
+                KeyCode::Esc => state.modal = ModalState::None,
+                KeyCode::Up => *selected = (*selected + choices.len() - 1) % choices.len(),
+                KeyCode::Down | KeyCode::Tab => *selected = (*selected + 1) % choices.len(),
+                KeyCode::Enter => {
+                    let cmd = format!("/effort {}", choices[*selected]);
+                    state.modal = ModalState::None;
+                    return handle_composer_submit(state, session, cmd);
+                }
+                _ => {}
+            }
+            return false;
+        }
         ModalState::Providers(_) => {
             crate::provider_manager::key(state, session, key);
             return false;
@@ -541,7 +562,7 @@ fn handle_key_event(
             query,
             selected_idx,
         } => {
-            let items = soteria_runtime::commands::filter_palette_commands(query);
+            let items = soteria_runtime::commands::filter_palette_commands(query, state.reasoning);
             match key.code {
                 KeyCode::Esc => state.modal = ModalState::None,
                 KeyCode::Up if !items.is_empty() => {
@@ -714,7 +735,7 @@ fn handle_key_event(
         return false;
     }
 
-    let matches = completions(&state.input);
+    let matches = completions(&state.input, state.reasoning);
     if !matches.is_empty() {
         let len = matches.len();
         match key.code {
@@ -814,6 +835,12 @@ fn handle_mouse_event(
             for (rect, idx) in &hits.modal_buttons {
                 if rect.contains((x, y).into()) {
                     match state.modal.clone() {
+                        ModalState::EffortPicker { choices, .. } => {
+                            if let Some(value) = choices.get(*idx) {
+                                state.modal = ModalState::None;
+                                handle_composer_submit(state, session, format!("/effort {value}"));
+                            }
+                        }
                         ModalState::Providers(_) => {
                             crate::provider_manager::click(state, session, *idx)
                         }
@@ -910,7 +937,7 @@ fn handle_composer_submit(
     text: String,
 ) -> bool {
     if text.starts_with('/') {
-        let (spec, args) = match parse_command(&text) {
+        let (spec, args) = match parse_command(&text, state.reasoning) {
             Ok(parsed) => parsed,
             Err(error) => {
                 state.transcript.push(TranscriptItem::SystemNotice {
@@ -1011,6 +1038,16 @@ fn handle_composer_submit(
                     query: args.into(),
                     selected_idx: 0,
                 };
+            }
+            CommandId::Effort if args.is_empty() => {
+                let choices = state.reasoning.choices();
+                let selected = session.reasoning_value().ok().and_then(|v| choices.iter().position(|&c| c == v)).unwrap_or(0);
+                state.modal = ModalState::EffortPicker { choices, selected };
+            }
+            CommandId::Effort | CommandId::Thinking => {
+                let result = session.configure_reasoning(args, spec.id == CommandId::Thinking);
+                let is_error = result.is_err();
+                state.transcript.push(TranscriptItem::SystemNotice {text:result.unwrap_or_else(|e|e),is_error});
             }
             CommandId::Provider => crate::provider_manager::open(state,session),
             CommandId::Model => match args {

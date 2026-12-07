@@ -159,6 +159,10 @@ impl StorageDb {
                 scope TEXT PRIMARY KEY,
                 profile TEXT REFERENCES provider_profiles(id) ON DELETE SET NULL
             );
+            CREATE TABLE IF NOT EXISTS reasoning_preferences (
+                route TEXT NOT NULL, model TEXT NOT NULL, session TEXT NOT NULL,
+                value TEXT NOT NULL, PRIMARY KEY(route,model,session)
+            );
             CREATE TABLE IF NOT EXISTS model_preferences (
                 route TEXT NOT NULL,
                 session_id TEXT NOT NULL,
@@ -251,6 +255,38 @@ impl StorageDb {
                 rec.updated_at
             ],
         )?;
+        Ok(())
+    }
+
+    pub fn reasoning_preference(
+        &self,
+        route: &str,
+        model: &str,
+        session: &str,
+    ) -> Result<Option<String>, StorageError> {
+        Ok(self.conn.lock().expect("db mutex").query_row(
+            "SELECT value FROM reasoning_preferences WHERE route=?1 AND model=?2 AND session IN ('',?3) ORDER BY (session=?3) DESC LIMIT 1",
+            params![route, model, session], |row| row.get(0)
+        ).optional()?)
+    }
+
+    pub fn save_reasoning(
+        &self,
+        route: &str,
+        model: &str,
+        session: &str,
+        value: &str,
+        persistent: bool,
+    ) -> Result<(), StorageError> {
+        let mut conn = self.conn.lock().expect("db mutex");
+        let tx = conn.transaction()?;
+        let sql = "INSERT INTO reasoning_preferences(route,model,session,value) VALUES(?1,?2,?3,?4)
+                   ON CONFLICT(route,model,session) DO UPDATE SET value=excluded.value";
+        if persistent {
+            tx.execute(sql, params![route, model, "", value])?;
+        }
+        tx.execute(sql, params![route, model, session, value])?;
+        tx.commit()?;
         Ok(())
     }
 

@@ -1,7 +1,11 @@
 //! Built-in interactive command metadata and parsing shared by terminal clients.
 
+use soteria_providers::ReasoningCapability;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CommandId {
+    Effort,
+    Thinking,
     Provider,
     Model,
     Context,
@@ -31,7 +35,33 @@ pub struct CommandSpec {
     pub category: &'static str,
 }
 
+impl CommandSpec {
+    pub fn available(&self, capability: ReasoningCapability) -> bool {
+        match self.id {
+            CommandId::Effort => matches!(capability, ReasoningCapability::Effort(_)),
+            CommandId::Thinking => matches!(capability, ReasoningCapability::Budget { .. }),
+            _ => true,
+        }
+    }
+}
+
 pub const COMMANDS: &[CommandSpec] = &[
+    CommandSpec {
+        id: CommandId::Effort,
+        slash: "/effort",
+        aliases: &[],
+        arguments: "[level|auto|status]",
+        label: "Choose reasoning effort for the active model",
+        category: "Providers",
+    },
+    CommandSpec {
+        id: CommandId::Thinking,
+        slash: "/thinking",
+        aliases: &["/think"],
+        arguments: "[budget|auto|status]",
+        label: "Configure the model’s thinking token budget",
+        category: "Providers",
+    },
     CommandSpec {
         id: CommandId::Provider,
         slash: "/provider",
@@ -170,7 +200,10 @@ pub const COMMANDS: &[CommandSpec] = &[
     },
 ];
 
-pub fn parse_command(input: &str) -> Result<(&'static CommandSpec, &str), String> {
+pub fn parse_command(
+    input: &str,
+    capability: ReasoningCapability,
+) -> Result<(&'static CommandSpec, &str), String> {
     let (name, args) = input
         .trim()
         .split_once(char::is_whitespace)
@@ -179,13 +212,19 @@ pub fn parse_command(input: &str) -> Result<(&'static CommandSpec, &str), String
         .iter()
         .find(|cmd| cmd.slash == name || cmd.aliases.contains(&name))
         .ok_or_else(|| "Unknown command. Use /commands to search.".to_string())?;
+    if !spec.available(capability) {
+        return Err(format!(
+            "{} is unavailable for the selected provider and model.",
+            spec.slash
+        ));
+    }
     if spec.arguments.is_empty() && !args.trim().is_empty() {
         return Err(format!("{} takes no arguments", spec.slash));
     }
     Ok((spec, args.trim()))
 }
 
-pub fn completions(input: &str) -> Vec<&'static CommandSpec> {
+pub fn completions(input: &str, capability: ReasoningCapability) -> Vec<&'static CommandSpec> {
     let Some(prefix) = input.strip_prefix('/') else {
         return vec![];
     };
@@ -194,6 +233,7 @@ pub fn completions(input: &str) -> Vec<&'static CommandSpec> {
     }
     let mut found: Vec<_> = COMMANDS
         .iter()
+        .filter(|cmd| cmd.available(capability))
         .filter(|cmd| {
             cmd.slash.starts_with(input) || cmd.aliases.iter().any(|a| a.starts_with(input))
         })
@@ -202,10 +242,14 @@ pub fn completions(input: &str) -> Vec<&'static CommandSpec> {
     found
 }
 
-pub fn filter_palette_commands(query: &str) -> Vec<&'static CommandSpec> {
+pub fn filter_palette_commands(
+    query: &str,
+    capability: ReasoningCapability,
+) -> Vec<&'static CommandSpec> {
     let q = query.trim().trim_start_matches('/').to_ascii_lowercase();
     COMMANDS
         .iter()
+        .filter(|cmd| cmd.available(capability))
         .filter(|cmd| {
             cmd.id != CommandId::Commands
                 && (cmd.slash.contains(&q)
@@ -223,16 +267,29 @@ mod tests {
     #[test]
     fn every_name_is_unique_and_round_trips() {
         let mut names = std::collections::HashSet::new();
+        let default = ReasoningCapability::Unavailable;
         for cmd in COMMANDS {
+            let cap = match cmd.id {
+                CommandId::Thinking => ReasoningCapability::Budget {
+                    min: 1,
+                    max: 64,
+                    disable: true,
+                },
+                CommandId::Effort => ReasoningCapability::Effort(&["low"]),
+                _ => default,
+            };
             for name in std::iter::once(cmd.slash).chain(cmd.aliases.iter().copied()) {
                 assert!(names.insert(name));
-                assert_eq!(parse_command(name).unwrap().0.id, cmd.id);
-                assert_eq!(completions(name)[0].id, cmd.id);
+                assert_eq!(parse_command(name, cap).unwrap().0.id, cmd.id);
+                assert_eq!(completions(name, cap)[0].id, cmd.id);
             }
         }
-        assert!(parse_command("/quit accidental").is_err());
-        assert!(parse_command("/unregistered").is_err());
-        assert_eq!(parse_command("/commands  a filter ").unwrap().1, "a filter");
-        assert!(completions("/theme paper").is_empty());
+        assert!(parse_command("/quit accidental", default).is_err());
+        assert!(parse_command("/unregistered", default).is_err());
+        assert_eq!(
+            parse_command("/commands  a filter ", default).unwrap().1,
+            "a filter"
+        );
+        assert!(completions("/theme paper", default).is_empty());
     }
 }

@@ -92,6 +92,100 @@ pub(crate) fn validate_model(model: &str) -> Result<(), String> {
 }
 
 impl RuntimeSession {
+    pub fn reasoning_capability(&self) -> soteria_providers::ReasoningCapability {
+        let binding = self.provider.lock().expect("provider mutex");
+        let state = self.inner.lock().expect("session mutex");
+        match (binding.as_ref(), state.model.as_deref()) {
+            (Some(p), Some(model)) => {
+                soteria_providers::ReasoningCapability::for_model(p.kind(), p.endpoint(), model)
+            }
+            _ => soteria_providers::ReasoningCapability::Unavailable,
+        }
+    }
+
+    fn profile_route(&self, provider: &dyn ProviderAdapter) -> Result<String, String> {
+        let id = self
+            .storage
+            .profile_assignment(&self.session_id)
+            .map_err(|err| err.to_string())?
+            .flatten();
+        Ok(route_key(provider, id.as_deref()))
+    }
+
+    fn read_reasoning(
+        &self,
+        provider: &dyn ProviderAdapter,
+        model: &str,
+    ) -> Result<String, String> {
+        Ok(self
+            .storage
+            .reasoning_preference(&self.profile_route(provider)?, model, &self.session_id)
+            .map_err(|err| err.to_string())?
+            .unwrap_or_else(|| "default".into()))
+    }
+
+    pub fn reasoning_value(&self) -> Result<String, String> {
+        let binding = self.provider.lock().expect("provider mutex");
+        let state = self.inner.lock().expect("session mutex");
+        let provider = binding.as_ref().ok_or("Configure a provider first.")?;
+        self.read_reasoning(
+            provider.as_ref(),
+            state.model.as_deref().unwrap_or(provider.model()),
+        )
+    }
+
+    pub fn configure_reasoning(&self, args: &str, toggle: bool) -> Result<String, String> {
+        use soteria_providers::ReasoningCapability;
+        let binding = self.provider.lock().expect("provider mutex");
+        let state = self.inner.lock().expect("session mutex");
+        let p = binding.as_ref().ok_or("Configure a provider first.")?;
+        let model = state.model.as_deref().ok_or("Select a model first.")?;
+        let cap = ReasoningCapability::for_model(p.kind(), p.endpoint(), model);
+        let current = self.read_reasoning(p.as_ref(), model)?;
+        let args = args.trim().to_ascii_lowercase();
+        let (value, persistent) = args
+            .strip_prefix("session ")
+            .map_or((args.as_str(), true), |s| (s, false));
+        if matches!(value, "help" | "-h" | "--help")
+            || (value.is_empty()
+                && matches!(cap, ReasoningCapability::Budget { disable: false, .. }))
+        {
+            let mut options = cap.choices().join(", ");
+            if let ReasoningCapability::Budget { min, max, .. } = cap {
+                options.push_str(&format!(", {min}–{max} tokens"));
+            }
+            return Ok(format!(
+                "Reasoning for {model}: {current}. Choose {options}. Prefix with session for a conversation-only override."
+            ));
+        }
+        if matches!(value, "current" | "status") {
+            return Ok(format!("Reasoning for {model}: {current}"));
+        }
+        let value = if toggle && value.is_empty() {
+            if current == "off" || current == "0" {
+                "auto"
+            } else {
+                "off"
+            }
+        } else {
+            value
+        };
+        cap.parse(value)?;
+        if state.active_turn_id.is_some() {
+            return Err("Finish the active turn before changing reasoning.".into());
+        }
+        self.storage
+            .save_reasoning(
+                &self.profile_route(p.as_ref())?,
+                model,
+                &self.session_id,
+                value,
+                persistent,
+            )
+            .map_err(|err| err.to_string())?;
+        Ok(format!("Reasoning for {model}: {value}"))
+    }
+
     pub fn subscribe(&self) -> broadcast::Receiver<RuntimeEvent> {
         self.events_tx.subscribe()
     }
@@ -422,7 +516,7 @@ impl RuntimeSession {
         let cancel = CancellationToken::new();
         let started = std::time::Instant::now();
 
-        let (provider, model) = {
+        let (provider, model, reasoning) = {
             let binding = self.provider.lock().expect("provider mutex");
             let provider = binding
                 .as_ref()
@@ -432,6 +526,17 @@ impl RuntimeSession {
             if g.active_turn_id.is_some() {
                 return Err("A turn is already running in this session".into());
             }
+            let model = g.model.clone().unwrap_or_else(|| provider.model().into());
+            let cap = soteria_providers::ReasoningCapability::for_model(
+                provider.kind(),
+                provider.endpoint(),
+                &model,
+            );
+            let reasoning = if cap == soteria_providers::ReasoningCapability::Unavailable {
+                soteria_providers::Reasoning::Default
+            } else {
+                cap.parse(&self.read_reasoning(provider.as_ref(), &model)?)?
+            };
             g.turn_count += 1;
             g.active_turn_id = Some(turn_id.clone());
             g.active_turn_cancel = Some(cancel.clone());
@@ -441,8 +546,7 @@ impl RuntimeSession {
             g.messages.push(ProviderMessage::User {
                 content: user_text.to_string(),
             });
-            let model = g.model.clone().unwrap_or_else(|| provider.model().into());
-            (provider, model)
+            (provider, model, reasoning)
         };
         let _ = self.storage.append_message(
             &self.session_id,
@@ -458,7 +562,7 @@ impl RuntimeSession {
         self.set_phase(ExecutionPhase::ProviderWait, Some(model.clone()));
 
         let turn_result = self
-            .run_turn_loop(provider, &model, &turn_id, cancel.clone())
+            .run_turn_loop(provider, &model, reasoning, &turn_id, cancel.clone())
             .await;
 
         let duration_ms = started.elapsed().as_millis() as u64;
@@ -526,6 +630,7 @@ impl RuntimeSession {
         &self,
         provider: Arc<dyn ProviderAdapter>,
         model: &str,
+        reasoning: soteria_providers::Reasoning,
         turn_id: &str,
         cancel: CancellationToken,
     ) -> Result<String, String> {
@@ -558,6 +663,7 @@ impl RuntimeSession {
                 messages: messages_snapshot,
                 tools: self.tools.specs(),
                 max_tokens: Some(4096),
+                reasoning,
             };
 
             let (chunk_tx, mut chunk_rx) = mpsc::channel::<StreamChunk>(128);

@@ -78,6 +78,7 @@ fn render_header(
         ModalState::SessionPicker { .. } => "Sessions",
         ModalState::ConfigDrawer { .. } => "Config",
         ModalState::DiffReview { .. } => "Diff Review",
+        ModalState::EffortPicker { .. } => "Reasoning effort",
         ModalState::Providers(_) => "Providers",
         ModalState::ModelPicker(_) => "Models",
         ModalState::HelpDrawer { .. } => "Help",

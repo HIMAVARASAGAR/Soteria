@@ -41,6 +41,7 @@ pub fn activate(state: &mut AppStateSnapshot, session: &RuntimeSession, model: &
     match session.select_model(model) {
         Ok(model) => {
             state.model_label = Some(model.clone());
+            state.reasoning = session.reasoning_capability();
             state.last_tokens = None;
             state.transcript.push(TranscriptItem::SystemNotice {
                 text: format!("Selected model {model}"),

@@ -75,3 +75,6 @@ Model management now connects the existing native adapters to a searchable Ratat
 
 ### Phase II provider profiles
 Connected the provider management overlay, CLI startup and runtime to named profile records. SQLite stores credential references. Native macOS Keychain operations are compiled, and secret entry is masked. Profile and model tests passed offline, including two profiles sharing an endpoint, explicit detach after deletion, and session-specific restoration. POSIX PTY interaction passed against a rebuilt debug executable. No live credential or paid service was used.
+
+### Phase II reasoning controls
+Traced effort/thinking handlers, settings, shim and SDK budget paths. Implemented contextual controls for qualified OpenAI and Gemini models. Offline provider contracts, runtime tests, workspace check, strict Clippy and the PTY effort selector passed. Other model families remain open.

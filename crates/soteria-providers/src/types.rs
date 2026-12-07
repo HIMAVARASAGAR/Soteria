@@ -268,6 +268,7 @@ pub struct ProviderChatRequest {
     pub messages: Vec<ProviderMessage>,
     pub tools: Vec<ProviderToolSpec>,
     pub max_tokens: Option<u32>,
+    pub reasoning: crate::Reasoning,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]

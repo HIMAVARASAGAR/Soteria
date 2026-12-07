@@ -132,8 +132,16 @@ impl OpenAiCompatibleAdapter {
                 .collect();
             payload["tools"] = Value::Array(tools);
         }
+        let controls =
+            crate::ReasoningCapability::for_model(self.kind(), self.endpoint(), &req.model);
+        controls.apply(req.reasoning, &mut payload);
         if let Some(max_toks) = req.max_tokens {
-            payload["max_tokens"] = json!(max_toks);
+            let field = if matches!(controls, crate::ReasoningCapability::Effort(_)) {
+                "max_completion_tokens"
+            } else {
+                "max_tokens"
+            };
+            payload[field] = json!(max_toks);
         }
         payload
     }
@@ -387,5 +395,45 @@ impl ProviderAdapter for OpenAiCompatibleAdapter {
 
         let _ = tx.send(StreamChunk::Done { finish_reason }).await;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod reasoning_contract {
+    use super::*;
+    use crate::Reasoning;
+
+    #[test]
+    fn chat_effort_is_model_and_transport_specific() {
+        let adapter = OpenAiCompatibleAdapter::new(
+            "https://api.openai.com/v1",
+            None,
+            "gpt-4o",
+            ProviderKind::OpenAiCompatible,
+        )
+        .unwrap();
+        let mut req = ProviderChatRequest {
+            model: "o4-mini".into(),
+            messages: vec![],
+            tools: vec![],
+            max_tokens: Some(4096),
+            reasoning: Reasoning::Effort("high"),
+        };
+        let body = adapter.build_payload(&req);
+        assert_eq!(body["reasoning_effort"], "high");
+        assert_eq!(body["max_completion_tokens"], 4096);
+        assert!(body.get("max_tokens").is_none());
+        req.reasoning = Reasoning::Default;
+        assert!(
+            adapter
+                .build_payload(&req)
+                .get("reasoning_effort")
+                .is_none()
+        );
+        req.model = "gpt-4o".into();
+        req.reasoning = Reasoning::Effort("high");
+        let body = adapter.build_payload(&req);
+        assert_eq!(body["max_tokens"], 4096);
+        assert!(body.get("reasoning_effort").is_none());
     }
 }

@@ -305,6 +305,7 @@ pub fn key(state: &mut AppStateSnapshot, session: &RuntimeSession, event: KeyEve
     match manager.input(session, event) {
         Ok(close) => {
             state.model_label = session.diagnostics().model;
+            state.reasoning = session.reasoning_capability();
             state.provider_label = session.provider_label();
             if close {
                 state.modal = ModalState::None;

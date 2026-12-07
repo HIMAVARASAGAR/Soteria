@@ -214,3 +214,12 @@ Source: src/integrations/generated/integrationArtifacts.generated.ts, PROVIDER_P
 | Persistence and interactive recovery | CLI startup, manager dialog, storage deletion trigger | A removed profile leaves an explicit disconnected binding. Retired Keychain references are retained for cleanup retries. PTY checks exercised adding a custom profile, setting a model, restarting and removing it. |
 
 The original GitHub preset uses Copilot. The native GitHub Models adapter addresses a different service. Copilot authorization and transport remain open alongside the other unported provider registrations.
+
+## Reasoning controls
+
+| Source and scope | Native implementation | Qualification |
+|---|---|---|
+| `commands/effort/{index,effort}`, `utils/effort`, `services/api/openaiShim.ts` chat_completions | Contextual /effort picker, direct level, auto/unset, current/status. Qualified OpenAI o3, o3-mini and o4-mini send reasoning_effort and max_completion_tokens. | Offline body tests, recording provider across process-level storage reopen and native PTY. Unknown models and other OpenAI-compatible routes are excluded from this capability table. |
+| `commands/thinking/{index,thinking}`, provider-specific budget controls | /thinking and /think toggle supported Gemini 2.5 Flash models. Token budgets and automatic mode for 2.5 Flash, Flash-Lite and Pro. Pro forbids disabling, Flash-Lite enforces its minimum. | Native generateContent body tests cover limits, disabled, dynamic and default omission. Scope is route/profile/model, with explicit session overrides. |
+
+Source behavior used broad effort categories. The qualified native controls follow the [Chat Completions contract](https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create) and [Gemini model-specific budget ranges](https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/thinking). Anthropic adaptive thinking, signed reasoning replay, Gemini 3 levels, Codex, alias defaults, environment precedence and broader model metadata are open.

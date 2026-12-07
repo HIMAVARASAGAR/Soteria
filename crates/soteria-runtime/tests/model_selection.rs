@@ -11,7 +11,7 @@ use tokio_util::sync::CancellationToken;
 
 struct RecordingProvider {
     endpoint: &'static str,
-    requests: Mutex<Vec<String>>,
+    requests: Mutex<Vec<(String, soteria_providers::Reasoning)>>,
 }
 
 #[async_trait]
@@ -31,7 +31,10 @@ impl ProviderAdapter for RecordingProvider {
         tx: mpsc::Sender<StreamChunk>,
         _: CancellationToken,
     ) -> Result<(), ProviderError> {
-        self.requests.lock().unwrap().push(request.model);
+        self.requests
+            .lock()
+            .unwrap()
+            .push((request.model, request.reasoning));
         tx.send(StreamChunk::TextDelta("recorded".into()))
             .await
             .unwrap();
@@ -46,7 +49,7 @@ async fn selection_reaches_requests_and_survives_reopen_without_crossing_routes(
     let config = root.join("config");
     std::fs::create_dir_all(&cwd).unwrap();
     let provider = Arc::new(RecordingProvider {
-        endpoint: "https://first.invalid/v1",
+        endpoint: "https://api.openai.com/v1",
         requests: Mutex::default(),
     });
     let sid = {
@@ -54,7 +57,10 @@ async fn selection_reaches_requests_and_survives_reopen_without_crossing_routes(
         let session = rt
             .create_session(&cwd, TrustMode::ReadOnly, Some(provider.clone()))
             .unwrap();
-        session.select_model("selected").unwrap();
+        session.select_model("o3").unwrap();
+        session.configure_reasoning("medium", false).unwrap();
+        session.configure_reasoning("session high", false).unwrap();
+        assert!(session.configure_reasoning("xhigh", false).is_err());
         assert!(session.select_model("../bad").is_err());
         session.submit_user_turn("first turn").await.unwrap();
         session.session_id
@@ -63,11 +69,23 @@ async fn selection_reaches_requests_and_survives_reopen_without_crossing_routes(
     let fresh = rt
         .create_session(&cwd, TrustMode::ReadOnly, Some(provider.clone()))
         .unwrap();
-    assert_eq!(fresh.diagnostics().model.as_deref(), Some("selected"));
+    assert_eq!(fresh.diagnostics().model.as_deref(), Some("o3"));
+    fresh.submit_user_turn("fresh turn").await.unwrap();
     fresh.select_model("another").unwrap();
+    assert_eq!(
+        fresh.reasoning_capability(),
+        soteria_providers::ReasoningCapability::Unavailable
+    );
     let previous = rt.resume_session(&sid, Some(provider.clone())).unwrap();
     previous.submit_user_turn("restored turn").await.unwrap();
-    assert_eq!(*provider.requests.lock().unwrap(), ["selected", "selected"]);
+    assert_eq!(
+        *provider.requests.lock().unwrap(),
+        [
+            ("o3".into(), soteria_providers::Reasoning::Effort("high")),
+            ("o3".into(), soteria_providers::Reasoning::Effort("medium")),
+            ("o3".into(), soteria_providers::Reasoning::Effort("high"))
+        ]
+    );
     let other = Arc::new(RecordingProvider {
         endpoint: "https://second.invalid/v1",
         requests: Mutex::default(),

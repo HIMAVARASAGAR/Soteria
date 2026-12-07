@@ -26,7 +26,7 @@ pub fn render_autocomplete_strip(
     hits: &mut HitRegions,
     theme: &RatatuiTheme,
 ) {
-    let matches = completions(&state.input);
+    let matches = completions(&state.input, state.reasoning);
     if matches.is_empty() {
         return;
     }
@@ -89,6 +89,27 @@ pub fn render_active_overlay(
     hits: &mut HitRegions,
 ) {
     match &state.modal {
+        ModalState::EffortPicker { choices, selected } => {
+            let inner = overlay_frame(
+                frame,
+                area,
+                "Reasoning effort · ↑↓ choose · Enter apply",
+                60,
+                12,
+                theme,
+            );
+            let lines = choices
+                .iter()
+                .enumerate()
+                .take(inner.height.into())
+                .map(|(i, v)| {
+                    hits.modal_buttons
+                        .push((Rect::new(inner.x, inner.y + i as u16, inner.width, 1), i));
+                    Line::from(format!("{} {v}", if i == *selected { "›" } else { " " }))
+                })
+                .collect::<Vec<_>>();
+            frame.render_widget(Paragraph::new(lines).style(theme.surface_style()), inner);
+        }
         ModalState::Providers(manager) => manager.render(frame, area, theme, hits),
         ModalState::ModelPicker(picker) => {
             crate::model_picker::render(frame, area, picker, state, theme, hits)
@@ -96,7 +117,7 @@ pub fn render_active_overlay(
         ModalState::CommandPalette {
             query,
             selected_idx,
-        } => render_command_palette(frame, area, query, *selected_idx, theme, hits),
+        } => render_command_palette(frame, area, query, *selected_idx, state, hits),
         ModalState::ThemeStudio {
             saved_id,
             selected_idx,
@@ -124,7 +145,7 @@ pub fn render_active_overlay(
             changes,
             selected_idx,
         } => render_diff_review(frame, area, changes, *selected_idx, theme),
-        ModalState::HelpDrawer { scroll } => render_help_drawer(frame, area, theme, *scroll),
+        ModalState::HelpDrawer { scroll } => render_help_drawer(frame, area, state, *scroll),
         ModalState::None | ModalState::TrustDialog { .. } | ModalState::Approval { .. } => {}
     }
 }
@@ -165,9 +186,10 @@ fn render_command_palette(
     area: Rect,
     query: &str,
     selected_idx: usize,
-    theme: &RatatuiTheme,
+    state: &AppStateSnapshot,
     hits: &mut HitRegions,
 ) {
+    let theme = &state.theme;
     let inner = overlay_frame(frame, area, "Command Palette (Ctrl+P)", 76, 20, theme);
     let rows = Layout::default()
         .direction(Direction::Vertical)
@@ -201,7 +223,7 @@ fn render_command_palette(
         rows[0],
     );
 
-    let items = filter_palette_commands(query);
+    let items = filter_palette_commands(query, state.reasoning);
     let height = usize::from(rows[1].height);
     let start = (selected_idx + 1).saturating_sub(height);
     let lines: Vec<Line<'static>> = items
@@ -836,7 +858,8 @@ fn render_diff_review(
     );
 }
 
-fn render_help_drawer(frame: &mut Frame<'_>, area: Rect, theme: &RatatuiTheme, scroll: usize) {
+fn render_help_drawer(frame: &mut Frame<'_>, area: Rect, state: &AppStateSnapshot, scroll: usize) {
+    let theme = &state.theme;
     let inner = overlay_frame(
         frame,
         area,
@@ -852,13 +875,18 @@ fn render_help_drawer(frame: &mut Frame<'_>, area: Rect, theme: &RatatuiTheme, s
         Line::from(""),
     ]
     .into_iter()
-    .chain(COMMANDS.iter().map(|cmd| {
-        Line::from(format!(
-            "{:<24} {}",
-            format!("{} {}", cmd.slash, cmd.arguments),
-            cmd.label
-        ))
-    }))
+    .chain(
+        COMMANDS
+            .iter()
+            .filter(|cmd| cmd.available(state.reasoning))
+            .map(|cmd| {
+                Line::from(format!(
+                    "{:<24} {}",
+                    format!("{} {}", cmd.slash, cmd.arguments),
+                    cmd.label
+                ))
+            }),
+    )
     .collect::<Vec<_>>();
     let offset = scroll.min(lines.len().saturating_sub(inner.height.into()));
     frame.render_widget(

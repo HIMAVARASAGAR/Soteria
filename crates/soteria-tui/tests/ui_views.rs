@@ -21,6 +21,7 @@ fn base_state(palette: SoteriaPaletteId) -> AppStateSnapshot {
         cwd_display: "/tmp/demo-ws".into(),
         branch: Some("main".into()),
         provider_label: Some("configured".into()),
+        reasoning: Default::default(),
         model_label: Some("gpt-4o".into()),
         transcript: Vec::new(),
         expanded_tools: HashSet::new(),
