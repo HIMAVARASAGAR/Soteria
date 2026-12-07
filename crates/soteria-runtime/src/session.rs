@@ -5,6 +5,7 @@ use crate::connectors::ConnectorRegistry;
 use crate::hooks::{HookEvent, HookRegistry};
 use crate::loop_guard::{LoopGuardDecision, StepToolOutcome, ToolFailureLoopGuard};
 use crate::mcp::McpManager;
+use crate::orchestrator::SubagentOrchestrator;
 use crate::plugins::PluginManager;
 use crate::scheduler::{ExecutionScheduler, SchedulerConfig, SchedulerDiagnostics};
 use crate::skills::{ActiveSkillRegistry, SkillDefinition, discover_skills_in_dir};
@@ -75,6 +76,7 @@ pub struct RuntimeSession {
     connectors: ConnectorRegistry,
     active_skills: Arc<Mutex<ActiveSkillRegistry>>,
     tasks: Arc<Mutex<TaskStore>>,
+    orchestrator: SubagentOrchestrator,
     provider: Arc<Mutex<Option<Arc<dyn ProviderAdapter>>>>,
     inner: Arc<Mutex<SessionStateInner>>,
     events_tx: broadcast::Sender<RuntimeEvent>,
@@ -367,6 +369,29 @@ impl RuntimeSession {
 
     pub fn tasks(&self) -> &Arc<Mutex<TaskStore>> {
         &self.tasks
+    }
+
+    pub fn orchestrator(&self) -> &SubagentOrchestrator {
+        &self.orchestrator
+    }
+
+    pub fn orchestration_telemetry_report(&self) -> String {
+        let snap = self.orchestrator.telemetry();
+        let ready = self.tasks.lock().expect("tasks").ready_tasks().len();
+        format!(
+            "Orchestration Telemetry\nSubagent runs: {} (ok={}, failed={}, dedup_hits={})\nMeasured wall time: {} ms | tokens: in={} out={}\nTools: {} (redundant_reads={}, failed={}) | Ready DAG tasks: {}",
+            snap.total_runs,
+            snap.succeeded_runs,
+            snap.failed_runs,
+            snap.deduplicated_hits,
+            snap.total_wall_time_ms,
+            snap.total_input_tokens,
+            snap.total_output_tokens,
+            snap.total_tool_calls,
+            snap.total_redundant_reads,
+            snap.total_failed_tools,
+            ready,
+        )
     }
 
     pub fn reload_extensions(&self) {
@@ -1914,6 +1939,7 @@ struct SessionExtensions {
     connectors: ConnectorRegistry,
     active_skills: Arc<Mutex<ActiveSkillRegistry>>,
     tasks: Arc<Mutex<TaskStore>>,
+    orchestrator: SubagentOrchestrator,
 }
 
 pub struct AgentSessionRuntime {
@@ -1933,7 +1959,12 @@ impl AgentSessionRuntime {
         &self.storage
     }
 
-    fn build_extensions(&self, cwd: &std::path::Path, trust_mode: TrustMode) -> SessionExtensions {
+    fn build_extensions(
+        &self,
+        cwd: &std::path::Path,
+        trust_mode: TrustMode,
+        scheduler: &ExecutionScheduler,
+    ) -> SessionExtensions {
         let plugins = PluginManager::load(self.storage.config_dir(), cwd, trust_mode);
         let mcp = McpManager::load(self.storage.config_dir(), cwd);
         for (name, servers) in plugins.active_mcp_servers() {
@@ -1944,6 +1975,7 @@ impl AgentSessionRuntime {
         let connectors = ConnectorRegistry::new(mcp.clone());
         let active_skills = Arc::new(Mutex::new(ActiveSkillRegistry::with_budget(16_000)));
         let tasks = Arc::new(Mutex::new(TaskStore::default()));
+        let orchestrator = SubagentOrchestrator::new(scheduler.clone(), None);
         SessionExtensions {
             mcp,
             plugins,
@@ -1951,6 +1983,7 @@ impl AgentSessionRuntime {
             connectors,
             active_skills,
             tasks,
+            orchestrator,
         }
     }
 
@@ -2056,14 +2089,15 @@ impl AgentSessionRuntime {
         ));
         let repo_index = Arc::new(Mutex::new(RepositoryIndex::new(&cwd_path, None)));
         let (events_tx, _) = broadcast::channel(256);
-        let ext = self.build_extensions(&cwd_path, trust_mode);
+        let scheduler = ExecutionScheduler::new(SchedulerConfig::default());
+        let ext = self.build_extensions(&cwd_path, trust_mode, &scheduler);
         let session = RuntimeSession {
             session_id: session_id.clone(),
             cwd: cwd_path.clone(),
             storage: self.storage.clone(),
             memory,
             repo_index,
-            scheduler: ExecutionScheduler::new(SchedulerConfig::default()),
+            scheduler,
             tools: Arc::new(ToolRegistry::default_cp1()),
             mcp: ext.mcp,
             plugins: ext.plugins,
@@ -2071,6 +2105,7 @@ impl AgentSessionRuntime {
             connectors: ext.connectors,
             active_skills: ext.active_skills,
             tasks: ext.tasks,
+            orchestrator: ext.orchestrator,
             provider: Arc::new(Mutex::new(provider)),
             inner: Arc::new(Mutex::new(SessionStateInner {
                 status: RuntimeSessionStatus::Idle,
@@ -2264,14 +2299,15 @@ impl AgentSessionRuntime {
         ));
         let repo_index = Arc::new(Mutex::new(RepositoryIndex::new(&cwd_path, None)));
         let (events_tx, _) = broadcast::channel(256);
-        let ext = self.build_extensions(&cwd_path, trust_mode);
+        let scheduler = ExecutionScheduler::new(SchedulerConfig::default());
+        let ext = self.build_extensions(&cwd_path, trust_mode, &scheduler);
         let session = RuntimeSession {
             session_id: session_id.to_string(),
             cwd: cwd_path.clone(),
             storage: self.storage.clone(),
             memory,
             repo_index,
-            scheduler: ExecutionScheduler::new(SchedulerConfig::default()),
+            scheduler,
             tools: Arc::new(ToolRegistry::default_cp1()),
             mcp: ext.mcp,
             plugins: ext.plugins,
@@ -2279,6 +2315,7 @@ impl AgentSessionRuntime {
             connectors: ext.connectors,
             active_skills: ext.active_skills,
             tasks: ext.tasks,
+            orchestrator: ext.orchestrator,
             provider: Arc::new(Mutex::new(provider)),
             inner: Arc::new(Mutex::new(SessionStateInner {
                 status: RuntimeSessionStatus::Idle,

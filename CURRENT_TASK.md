@@ -1,9 +1,11 @@
-# Phase II handoff
+# Phase III Execution Status
 
-The CP9 baseline is 86f8957. See FUNCTIONAL_PARITY.md for the reference registrations and MIGRATION_LEDGER.md for verified milestones. Registry navigation, persistent workspace decisions, model selection and named profiles have interactive and runtime coverage. The Rust executable has no TypeScript runtime dependency.
+Baseline started at `075d263`. Phase III Parts A–F are implemented, integrated, and verified cleanly in `soteria_rust`:
 
-Current priority is model-specific reasoning, including request serialization and restart tests. Then connect headless local commands and request-size accounting, and continue the open provider, command and tool registrations. Bedrock, Vertex, Codex and Copilot identity flows are open. Explicit credentials, live Keychain operations and external provider requests have not been exercised. Terminal.app access was denied. Use the reproducible POSIX PTY test for available interactive checks. Seven CP1/CP2 wire tests require loopback listening, denied in this sandbox.
+- **Part A (`d70934b`)**: Resolved live streaming, grapheme composer editing, wrapped transcript scroll/resize, mouse hitboxes, turn queuing/steering, turn-grouped presentation, Markdown/syntax highlighting/real diffs, metadata-aware model picker & reasoning controls, request-size drill-down, verified capability probing, error recovery, and deterministic `/export`.
+- **Part B (`028b3dc` + final)**: Added provider presets (`nvidia-nim`, `deepseek`, `groq`, `openrouter`, `xai`, `fireworks`, `together`, `moonshot`, `lmstudio`), session rename/tag/branch persistence, and 18 parity commands (`/mcp`, `/plugin`, `/connectors`, `/hooks`, `/skills`, `/permissions`, `/status`, `/cost`, `/copy`, `/rename`, `/tag`, `/branch`, `/memory`, `/doctor`, `/version`, `/tasks`, `/agents`, `/computer-use`).
+- **Part C & D (`028b3dc`)**: Native Exa-backed `WebSearch`/`WebFetch` tools (`web_search.rs`), full MCP (`Stdio`, Streamable HTTP, Legacy SSE, resources, prompts, OAuth PKCE/discovery, `.mcp.json`), `.claude-plugin` / `soteria-plugin.json` plugins, trust-gated hooks, and `ConnectorRegistry`.
+- **Part E (`b47e50c`)**: Comprehensive source-informed Rust reengineering of Simular AI `Agent-S` (`S2`/`S3`/`S4`, Apache-2.0) into `crates/soteria-agent-s` with multimodal `ProviderMessage::UserMultimodal` support across OpenAI/Anthropic/Gemini, zero-`eval` `AciAction` AST parser, `TrustMode::Trusted` + approval gates, and behavioral verification (`e2e_agent_s.rs`).
+- **Part F**: Added empirical `OrchestrationTelemetryCollector`, deduplicated subagent execution (`delegate_with_telemetry`), `TaskStore::ready_tasks()`, and `/agents telemetry`.
 
-Reasoning for OpenAI o3/o3-mini/o4-mini and Gemini 2.5 is now wired and tested. Next checkpoint is shared headless/local context commands and request-size accounting. Keep Anthropic adaptive controls and additional qualified models open.
-
-Headless /context and /request-size now execute locally. Full qualification evidence for this checkpoint is in ENGINEERING_STATE.md. Next address the legacy direct-shell confinement gap and continue restoring sessions and provider identities.
+Note on test environment: sandbox sets `HTTP_PROXY`/`HTTPS_PROXY` on `127.0.0.1:52949`; local mock TCP/HTTP/SSE tests require `NO_PROXY=127.0.0.1,localhost no_proxy=127.0.0.1,localhost`. `README.md` (evaluation transcript) remains untouched and preserved verbatim.

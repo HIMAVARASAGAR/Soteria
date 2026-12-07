@@ -1953,24 +1953,33 @@ fn handle_composer_submit(
                 }
             }
             CommandId::Agents => {
-                let agents: Vec<String> = session
-                    .plugins()
-                    .list()
-                    .into_iter()
-                    .filter(|p| p.enabled)
-                    .flat_map(|p| p.agents)
-                    .map(|a| format!("- {}:{} — {}", a.plugin_name, a.agent_name, a.description))
-                    .collect();
-                let msg = if agents.is_empty() {
-                    "Built-in orchestration runtime ready (depth-capped subagents + monotonic permission inheritance). Add custom agents via plugin `agents/*.md`."
-                        .into()
+                if args.trim() == "telemetry" {
+                    state.transcript.push(TranscriptItem::SystemNotice {
+                        text: session.orchestration_telemetry_report(),
+                        is_error: false,
+                    });
                 } else {
-                    agents.join("\n")
-                };
-                state.transcript.push(TranscriptItem::SystemNotice {
-                    text: msg,
-                    is_error: false,
-                });
+                    let agents: Vec<String> = session
+                        .plugins()
+                        .list()
+                        .into_iter()
+                        .filter(|p| p.enabled)
+                        .flat_map(|p| p.agents)
+                        .map(|a| format!("- {}:{} — {}", a.plugin_name, a.agent_name, a.description))
+                        .collect();
+                    let msg = if agents.is_empty() {
+                        format!(
+                            "Built-in orchestration runtime ready (depth-capped subagents + monotonic permission inheritance). Add custom agents via plugin `agents/*.md`.\n\n{}",
+                            session.orchestration_telemetry_report()
+                        )
+                    } else {
+                        agents.join("\n")
+                    };
+                    state.transcript.push(TranscriptItem::SystemNotice {
+                        text: msg,
+                        is_error: false,
+                    });
+                }
             }
             CommandId::Mcp => {
                 handle_mcp_command(state, session, args);

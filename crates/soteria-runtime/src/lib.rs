@@ -28,8 +28,9 @@ pub use mcp::{
     McpToolInfo, StdioMcpClient, StreamableHttpMcpClient, expand_env_vars,
 };
 pub use orchestrator::{
-    EffectiveSubagentPermissions, PermissionBoundary, SubagentOrchestrator, SubagentResult,
-    enforce_subagent_permission_boundary,
+    EffectiveSubagentPermissions, OrchestrationMetricsSnapshot, OrchestrationTelemetryCollector,
+    PermissionBoundary, SubagentExecutionTelemetry, SubagentOrchestrator, SubagentResult,
+    SubagentRunOutput, enforce_subagent_permission_boundary,
 };
 pub use plugins::{
     LoadedPlugin, PluginAgentDef, PluginCommandDef, PluginManager, PluginManifest, PluginScope,

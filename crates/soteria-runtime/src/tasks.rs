@@ -105,6 +105,18 @@ impl TaskStore {
             .cloned()
             .collect()
     }
+
+    /// Returns unblocked `Pending` tasks ready for concurrent scheduling in the DAG.
+    pub fn ready_tasks(&self) -> Vec<TaskItem> {
+        self.inner
+            .lock()
+            .expect("task store mutex")
+            .1
+            .values()
+            .filter(|t| t.status == TaskStatus::Pending && t.blocked_by.is_empty())
+            .cloned()
+            .collect()
+    }
 }
 
 fn would_create_cycle(tasks: &BTreeMap<String, TaskItem>, start: &str, target: &str) -> bool {

@@ -191,3 +191,79 @@ for line in sys.stdin:
     assert_eq!(tools.len(), 1);
     assert_eq!(tools[0].name, "echo_tool");
 }
+
+#[tokio::test]
+async fn cp6_orchestration_telemetry_dedup_and_ready_dag_tasks() {
+    use soteria_runtime::SubagentRunOutput;
+
+    let sched = ExecutionScheduler::new(SchedulerConfig::default());
+    let orch = SubagentOrchestrator::new(sched, Some(3));
+    let out1 = orch
+        .delegate_with_telemetry(
+            "researcher",
+            "inspect auth module",
+            "/ws",
+            "openai",
+            &[],
+            None,
+            None,
+            true,
+            CancellationToken::new(),
+            |_id, _eff, _lin, _cancel| async {
+                Ok(SubagentRunOutput {
+                    summary: "checked auth.rs".into(),
+                    evidence_refs: vec!["src/auth.rs".into()],
+                    input_tokens: 450,
+                    output_tokens: 120,
+                    tool_calls: 4,
+                    redundant_reads: 1,
+                    failed_tools: 0,
+                    retries: 0,
+                    completion_verified: true,
+                })
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(out1.telemetry.tool_calls, 4);
+    assert!(out1.telemetry.completion_verified);
+
+    // Identical cached work hits deduplication cleanly without re-running closure.
+    let _out2 = orch
+        .delegate_with_telemetry(
+            "researcher",
+            "inspect auth module",
+            "/ws",
+            "openai",
+            &[],
+            None,
+            None,
+            true,
+            CancellationToken::new(),
+            |_id, _eff, _lin, _cancel| async { panic!("should have deduplicated") },
+        )
+        .await
+        .unwrap();
+
+    let snap = orch.telemetry();
+    assert_eq!(snap.total_runs, 1);
+    assert_eq!(snap.succeeded_runs, 1);
+    assert_eq!(snap.deduplicated_hits, 1);
+    assert_eq!(snap.total_input_tokens, 450);
+    assert_eq!(snap.total_redundant_reads, 1);
+
+    // DAG ready_tasks returns only unblocked pending tasks until blocker finishes.
+    let store = TaskStore::default();
+    let t1 = store.create("Step 1", "First", None);
+    let t2 = store.create("Step 2", "Depends on 1", None);
+    store.add_dependency(&t1.id, &t2.id).unwrap();
+    let ready_before = store.ready_tasks();
+    assert_eq!(ready_before.len(), 1);
+    assert_eq!(ready_before[0].id, t1.id);
+    store
+        .update_status(&t1.id, TaskStatus::Completed, None)
+        .unwrap();
+    let ready_after = store.ready_tasks();
+    assert_eq!(ready_after.len(), 1);
+    assert_eq!(ready_after[0].id, t2.id);
+}

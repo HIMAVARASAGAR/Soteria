@@ -26,3 +26,20 @@ Command navigation, workspace-specific session switching, trust decisions and re
 The registry now gates effort and thinking controls by active model and transport in autocomplete, palette, help and dispatch. OpenAI o-series effort and Gemini 2.5 budgets have offline serialization coverage. Runtime coverage includes conversation-only and persistent preferences.
 
 Local diagnostics milestone verified cargo fmt, all-target check, strict Clippy, release build and native release PTY interaction. Full workspace tests had 50 passes and seven failures at TCP mock setup (sandbox denied bind). Print-mode tests cover no-provider success, restored history, content privacy and errors.
+
+## Phase III Verified Deliverables
+
+- **Part A (`d70934b`) — Live Evaluation Defects Fixed**:
+  - Byte-safe SSE buffer + 120s chunk timeout + `ToolInputDelta` + extended OpenAI/Anthropic/Gemini reasoning & discovery metadata (`soteria-providers`).
+  - Grapheme & display-width `ComposerState` (arrows, Home/End, word nav/delete, multiline `Shift+Enter`/`Ctrl+J`, history, mouse click placement, bracketed paste).
+  - Exact wrapped `VisualRow` transcript layout, synchronized bottom-following & scroll bounds across resize (`80x24`, `120x30`, `160x45`, `241x63`), 1-to-1 mouse hitboxes, turn-grouped tool blocks, `pulldown-cmark` + `syntect` Markdown & real `similar::TextDiff` diffs.
+  - Non-overlapping turn lifecycle + queued/steering follow-ups, rich failure diagnostics + recovery suggestions, verified `capabilities` checks, and zero-LLM redacted deterministic `/export`.
+- **Parts B, C, D (`028b3dc`) — Web, MCP, Plugins, Hooks, Connectors & Parity**:
+  - Native Exa hosted Streamable HTTP MCP `WebSearch` & `WebFetch` (`web_search.rs`) with SSRF validation, domain filtering, secret scrubbing, and 12 KiB output caps (tested against mock HTTP MCP + live Exa MCP endpoint probe).
+  - Full `McpManager` (`stdio`, Streamable HTTP + `Mcp-Session-Id`, Legacy SSE `event: endpoint`, resources, prompts, PKCE/OAuth discovery, `.mcp.json`), trust-gated `PluginManager` & `HookRegistry`, `ConnectorRegistry` (available vs connected, auth state, read/write capabilities), SQLite session rename/tag/branch, 9 additional provider presets, and 17 parity slash commands.
+- **Part E (`b47e50c`) — Native Rust Agent-S Computer-Use Subsystem**:
+  - New workspace crate `crates/soteria-agent-s` (`Apache-2.0`, attributed to Simular AI `Agent-S` in `NOTICE` and documented in `AGENT_S_TRACEABILITY.md`) + native multimodal `ProviderImageInput`/`UserMultimodal` across OpenAI, Anthropic, and Gemini adapters.
+  - Safe AST `AciAction` parser replacing Python `eval`/`exec`, `AgentS3` Worker + reflection + image/turn flushing + `CodeAgent` sub-loop, `bBoN` `BehaviorNarrator` + `ComparativeJudge`, S2 `SubtaskDag` + `ExperienceMemoryStore`, S4 `ShadowInterfaceVariant` split guard, runtime `ComputerUse` tool & `/computer-use` command gated by `TrustMode::Trusted`.
+- **Part F — Dynamic Orchestration Telemetry & DAG Readiness Foundation**:
+  - `OrchestrationTelemetryCollector` + `SubagentExecutionTelemetry` (`wall_time_ms`, tokens, `tool_calls`, `redundant_reads`, `failed_tools`, `retries`, `completion_verified`), deduplicated subagent cache hits, `TaskStore::ready_tasks()`, and `/agents telemetry`.
+

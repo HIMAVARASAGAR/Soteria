@@ -359,8 +359,8 @@ pub const COMMANDS: &[CommandSpec] = &[
         id: CommandId::Agents,
         slash: "/agents",
         aliases: &[],
-        arguments: "[list]",
-        label: "List built-in and plugin agent definitions",
+        arguments: "[list|telemetry]",
+        label: "List built-in/plugin agents or inspect orchestration telemetry",
         category: "Orchestration",
     },
     CommandSpec {
@@ -596,6 +596,9 @@ Output reservation: {}
             }
         }
         CommandId::Agents => {
+            if args.trim() == "telemetry" {
+                return Ok(session.orchestration_telemetry_report());
+            }
             let agents = session.plugins().list();
             let plugin_agents: Vec<String> = agents
                 .into_iter()
@@ -604,7 +607,10 @@ Output reservation: {}
                 .map(|a| format!("- {}:{} — {}", a.plugin_name, a.agent_name, a.description))
                 .collect();
             if plugin_agents.is_empty() {
-                Ok("Built-in orchestration agents active (depth-guarded subagents). No plugin agent markdown definitions loaded.".into())
+                Ok(format!(
+                    "Built-in orchestration agents active (depth-guarded subagents). No plugin agent markdown definitions loaded.\n\n{}",
+                    session.orchestration_telemetry_report()
+                ))
             } else {
                 Ok(plugin_agents.join("\n"))
             }
