@@ -126,7 +126,14 @@ async fn main() -> Result<()> {
             .map(build_provider_adapter)
             .transpose()
             .context("initialize provider client")?,
-        Err(err) if cli.print.is_some() => anyhow::bail!("{err}"),
+        Err(err)
+            if cli
+                .print
+                .as_ref()
+                .is_some_and(|s| !s.trim_start().starts_with('/')) =>
+        {
+            anyhow::bail!("{err}")
+        }
         Err(err) => {
             startup_notice = Some(format!(
                 "Provider needs attention: {err} Open /provider to edit or switch profiles."
@@ -147,6 +154,12 @@ async fn main() -> Result<()> {
     };
 
     if let Some(prompt) = cli.print {
+        if prompt.trim_start().starts_with('/') {
+            let report = soteria_runtime::commands::print_command(&session, prompt.trim_start())
+                .map_err(anyhow::Error::msg)?;
+            println!("{}", report.trim_end());
+            return Ok(());
+        }
         if session.diagnostics().model.is_none() {
             anyhow::bail!(
                 "No LLM provider configured. Set OPENAI_API_KEY (or OPENAI_BASE_URL + OPENAI_MODEL for local endpoints); Soteria never injects an implicit upstream gateway."
@@ -157,7 +170,15 @@ async fn main() -> Result<()> {
         let print_session = session.clone();
         let printer = tokio::spawn(async move {
             let mut stdout = std::io::stdout();
-            while let Ok(ev) = rx.recv().await {
+            loop {
+                let ev = match rx.recv().await {
+                    Ok(ev) => ev,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                        print_session.cancel_active_turn();
+                        break;
+                    }
+                };
                 match ev {
                     RuntimeEvent::StreamDelta {
                         delta_type: StreamDeltaKind::Text,
@@ -181,10 +202,12 @@ async fn main() -> Result<()> {
         });
 
         let result = session.submit_user_turn(&prompt).await;
-        let _ = printer.await;
         if let Err(err) = result {
+            printer.abort();
+            let _ = printer.await;
             anyhow::bail!("{err}");
         }
+        printer.await.context("print stream failed")?;
         return Ok(());
     }
 

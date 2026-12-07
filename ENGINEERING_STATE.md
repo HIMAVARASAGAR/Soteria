@@ -24,3 +24,5 @@
 Command navigation, workspace-specific session switching, trust decisions and revocation, model request selection, and named provider profile management are integrated. Run `python3 tests/terminal_interactions.py target/debug/soteria` after building the CLI to reproduce the disposable terminal scenario. Cloud identity, provider-specific reasoning and the remaining inventory are open in the parity matrix.
 
 The registry now gates effort and thinking controls by active model and transport in autocomplete, palette, help and dispatch. OpenAI o-series effort and Gemini 2.5 budgets have offline serialization coverage. Runtime coverage includes conversation-only and persistent preferences.
+
+Local diagnostics milestone verified cargo fmt, all-target check, strict Clippy, release build and native release PTY interaction. Full workspace tests had 50 passes and seven failures at TCP mock setup (sandbox denied bind). Print-mode tests cover no-provider success, restored history, content privacy and errors.

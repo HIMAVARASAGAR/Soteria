@@ -9,6 +9,7 @@ pub enum CommandId {
     Provider,
     Model,
     Context,
+    RequestSize,
     Compact,
     Theme,
     Diff,
@@ -85,6 +86,14 @@ pub const COMMANDS: &[CommandSpec] = &[
         arguments: "[trust|revoke]",
         label: "Inspect or change workspace trust",
         category: "Security",
+    },
+    CommandSpec {
+        id: CommandId::RequestSize,
+        slash: "/request-size",
+        aliases: &[],
+        arguments: "",
+        label: "Show estimated request context load and top contributors",
+        category: "Telemetry",
     },
     CommandSpec {
         id: CommandId::Context,
@@ -222,6 +231,46 @@ pub fn parse_command(
         return Err(format!("{} takes no arguments", spec.slash));
     }
     Ok((spec, args.trim()))
+}
+
+/// Resolve local print-mode commands before any provider turn is submitted.
+pub fn print_command(session: &crate::RuntimeSession, input: &str) -> Result<String, String> {
+    use std::fmt::Write;
+    let (spec, _) = parse_command(input, session.reasoning_capability())?;
+    match spec.id {
+        CommandId::RequestSize => Ok(session.request_size().to_string()),
+        CommandId::Context => {
+            let report = session.context_usage();
+            let mut output = format!(
+                "Context usage
+Model: {}
+Estimated tokens: {}
+Context window: {}
+Output reservation: {}
+",
+                session
+                    .diagnostics()
+                    .model
+                    .as_deref()
+                    .unwrap_or("unconfigured"),
+                report.estimated_total_tokens,
+                report.budget.context_window,
+                report.budget.output_reservation
+            );
+            if let Some(measured) = report.provider_measured_input_tokens {
+                writeln!(output, "Last measured input: {measured} tokens").unwrap();
+            }
+            for row in report
+                .categories
+                .iter()
+                .filter(|c| c.tokens > 0 && !c.is_deferred)
+            {
+                writeln!(output, "{}: {} tokens", row.name, row.tokens).unwrap();
+            }
+            Ok(output)
+        }
+        _ => Err(format!("{} requires an interactive session.", spec.slash)),
+    }
 }
 
 pub fn completions(input: &str, capability: ReasoningCapability) -> Vec<&'static CommandSpec> {

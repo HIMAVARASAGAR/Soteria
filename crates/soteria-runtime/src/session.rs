@@ -348,13 +348,21 @@ impl RuntimeSession {
         g.last_error = None;
     }
 
+    fn system_prompt(&self) -> String {
+        format!(
+            "You are Soteria, an engineering and cybersecurity workbench operating in {}. Be concise, accurate, and cite only observed files/tool outputs.",
+            self.cwd.display()
+        )
+    }
+
+    pub fn request_size(&self) -> soteria_workbench::RequestSizeReport {
+        soteria_workbench::build_request_size_report(&self.context_usage())
+    }
+
     pub fn context_usage(&self) -> ContextAccountingReport {
         let g = self.inner.lock().expect("session mutex");
         let model = g.model.as_deref().unwrap_or("gpt-4o");
-        let system_prompt_tokens = estimate_text_tokens(&format!(
-            "You are Soteria, an engineering and cybersecurity workbench operating in {}.",
-            self.cwd.display()
-        ));
+        let system_prompt_tokens = estimate_text_tokens(&self.system_prompt());
         let tool_schema_tokens: u64 = self
             .tools
             .specs()
@@ -649,10 +657,7 @@ impl RuntimeSession {
             let messages_snapshot = {
                 let g = self.inner.lock().expect("session mutex");
                 let mut sys = vec![ProviderMessage::System {
-                    content: format!(
-                        "You are Soteria, an engineering and cybersecurity workbench operating in {}. Be concise, accurate, and cite only observed files/tool outputs.",
-                        self.cwd.display()
-                    ),
+                    content: self.system_prompt(),
                 }];
                 sys.extend(g.messages.clone());
                 sys

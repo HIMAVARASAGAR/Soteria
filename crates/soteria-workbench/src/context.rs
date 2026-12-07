@@ -271,6 +271,30 @@ impl AutoCompactCircuitBreaker {
     }
 }
 
+impl std::fmt::Display for RequestSizeReport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        writeln!(f, "Request context size")?;
+        writeln!(
+            f,
+            "Estimated context load: {} tokens (roughly {} bytes at 4 bytes/token)",
+            self.estimated_tokens, self.estimated_bytes
+        )?;
+        writeln!(f, "Wire size depends on provider encoding and attachments.")?;
+        if self.contributors.is_empty() {
+            return write!(f, "No request contributors found for the current context.");
+        }
+        writeln!(f, "\nTop contributors")?;
+        for row in self.contributors.iter().take(10) {
+            writeln!(
+                f,
+                "{}   {} tokens   ~{} bytes",
+                row.label, row.tokens, row.bytes
+            )?;
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

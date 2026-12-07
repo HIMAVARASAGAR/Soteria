@@ -78,3 +78,7 @@ Connected the provider management overlay, CLI startup and runtime to named prof
 
 ### Phase II reasoning controls
 Traced effort/thinking handlers, settings, shim and SDK budget paths. Implemented contextual controls for qualified OpenAI and Gemini models. Offline provider contracts, runtime tests, workspace check, strict Clippy and the PTY effort selector passed. Other model families remain open.
+
+### Phase II local diagnostics
+
+The /request-size registration now opens a transient report or emits text in print mode. /context also works in print mode. Both use the runtime's current system prompt and accounting. Headless unknown and interactive-only commands return local errors before a model turn. Tests verify restored history contributes to estimates, sensitive content stays out of reports and no transcript entries are created. Workspace qualification at this checkpoint passed fmt, all-target check, strict Clippy, release build and release PTY interactions. Cargo reported 50 passed and seven listener-bind failures in the two existing mock-server suites.

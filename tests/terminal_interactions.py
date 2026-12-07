@@ -124,6 +124,8 @@ def run():
             tui.input(b"/them\t")
             tui.input(b"paper\r")
             assert json.loads((root / "config/preferences.json").read_text())["theme"] == "paper"
+            tui.input(b"/request-size\r", b"Estimated context load")
+            tui.input(b"\x1b")
             tui.input(b"/unregistered\r", b"Unknown command")
 
         with Terminal(root) as tui:

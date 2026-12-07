@@ -72,6 +72,7 @@ fn render_header(
         ModalState::Approval { .. } => "Execution / Approval",
         ModalState::CommandPalette { .. } => "Commands",
         ModalState::ThemeStudio { .. } => "Theme Studio",
+        ModalState::RequestSize { .. } => "Request size",
         ModalState::ContextInspector { .. } => "Context Inspector",
         ModalState::FindingsDrawer { .. } => "Security / Audit",
         ModalState::CapabilitiesView { .. } => "Capabilities",

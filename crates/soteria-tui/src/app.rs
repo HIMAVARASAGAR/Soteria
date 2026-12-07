@@ -50,6 +50,9 @@ pub enum ModalState {
         selected_idx: usize,
         palettes: Vec<SoteriaPaletteId>,
     },
+    RequestSize {
+        report: String,
+    },
     ContextInspector {
         report: soteria_workbench::ContextAccountingReport,
     },
@@ -698,7 +701,8 @@ fn handle_key_event(
             }
             return false;
         }
-        ModalState::ContextInspector { .. }
+        ModalState::RequestSize { .. }
+        | ModalState::ContextInspector { .. }
         | ModalState::CapabilitiesView { .. }
         | ModalState::DiffReview { .. } => {
             if matches!(key.code, KeyCode::Esc | KeyCode::Enter) {
@@ -1056,6 +1060,7 @@ fn handle_composer_submit(
                 "list" | "show" | "display" | "current" | "view" | "get" | "check" | "describe" | "print" | "version" | "about" | "status" | "?" => state.transcript.push(TranscriptItem::SystemNotice {text:format!("Current model: {}",session.diagnostics().model.as_deref().unwrap_or("none")),is_error:false}),
                 model => crate::model_picker::activate(state,session,model),
             },
+            CommandId::RequestSize => state.modal = ModalState::RequestSize {report:session.request_size().to_string()},
             CommandId::Context => {
                 state.modal = ModalState::ContextInspector {
                     report: session.context_usage(),

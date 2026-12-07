@@ -223,3 +223,8 @@ The original GitHub preset uses Copilot. The native GitHub Models adapter addres
 | `commands/thinking/{index,thinking}`, provider-specific budget controls | /thinking and /think toggle supported Gemini 2.5 Flash models. Token budgets and automatic mode for 2.5 Flash, Flash-Lite and Pro. Pro forbids disabling, Flash-Lite enforces its minimum. | Native generateContent body tests cover limits, disabled, dynamic and default omission. Scope is route/profile/model, with explicit session overrides. |
 
 Source behavior used broad effort categories. The qualified native controls follow the [Chat Completions contract](https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create) and [Gemini model-specific budget ranges](https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/thinking). Anthropic adaptive thinking, signed reasoning replay, Gemini 3 levels, Codex, alias defaults, environment precedence and broader model metadata are open.
+
+| Diagnostic command | Source registrations and effects | Native evidence and open detail |
+|---|---|---|
+| /request-size | commands/request-size/index, request-size, request-size-noninteractive, utils/requestSizeBreakdown. Dismissible local report, no new transcript messages. | Native overlay and print/restore tests use real runtime accounting, top ten contributors and rough byte equivalents. Per-server, per-skill and last-wire diagnostics depend on further runtime instrumentation. |
+| /context | commands/context/index, context-noninteractive. Both interactive and print variants. | Native context report and print-mode breakdown. Additional category-level detail depends on loading the corresponding tools and skills. |

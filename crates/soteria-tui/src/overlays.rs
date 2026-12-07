@@ -123,6 +123,15 @@ pub fn render_active_overlay(
             selected_idx,
             palettes,
         } => render_theme_studio(frame, area, *saved_id, *selected_idx, palettes, theme),
+        ModalState::RequestSize { report } => {
+            let inner = overlay_frame(frame, area, "Request size · Esc close", 86, 21, theme);
+            frame.render_widget(
+                Paragraph::new(report.as_str())
+                    .style(theme.surface_style())
+                    .wrap(Wrap { trim: false }),
+                inner,
+            );
+        }
         ModalState::ContextInspector { report } => {
             render_context_inspector(frame, area, report, theme)
         }
