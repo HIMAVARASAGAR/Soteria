@@ -2,14 +2,15 @@
 //! derived from `gui_agents/s3/agents/grounding.py` (with Python `eval`/`exec` removed).
 
 use crate::desktop_env::Observation;
-use crate::formatters::{call_llm_once, call_llm_once_with_thinking};
+use crate::formatters::call_llm_once;
 use crate::memory::PHRASE_TO_WORD_COORDS_PROMPT;
 use base64::Engine as _;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use soteria_providers::{
-    ProviderAdapter, ProviderImageInput, ProviderMessage, Reasoning, ReasoningCapability,
+    ProviderAdapter, ProviderError, ProviderImageInput, ProviderMessage, Reasoning,
+    ReasoningCapability, ReasoningWireOverride,
 };
 use std::collections::{BTreeMap, HashMap};
 use std::process::Command;
@@ -252,11 +253,31 @@ impl GroundedCommand {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CoordinateConvention {
+    #[default]
+    Auto,
+    Normalized1000,
+    ImagePixels,
+    LogicalPixels,
+    UnitFloat,
+}
+
 #[derive(Debug, Clone)]
 pub struct GroundingConfig {
     pub width: u32,
     pub height: u32,
     pub model: String,
+    pub convention: CoordinateConvention,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct GroundingTelemetry {
+    pub latency_ms: u64,
+    pub payload_bytes: usize,
+    pub retries: usize,
+    pub usage: Option<soteria_providers::TokenUsage>,
 }
 
 #[derive(Debug, Clone)]
@@ -283,12 +304,45 @@ pub fn resize_coordinates(
     (x.max(0), y.max(0))
 }
 
+fn is_normalized_1000_model(model: &str) -> bool {
+    let lower = model.to_ascii_lowercase();
+    lower.contains("ui-tars")
+        || lower.contains("qwen2.5-vl")
+        || lower.contains("qwen-vl")
+        || lower.contains("nemotron")
+        || lower.contains("gemma-3")
+        || lower.contains("minimax")
+        || lower.contains("os-atlas")
+        || lower.contains("aguvis")
+        || lower.contains("seeclick")
+}
+
 pub fn extract_grounding_coords(
     resp: &str,
     screen_w: u32,
     screen_h: u32,
     grounding_w: u32,
     grounding_h: u32,
+) -> Result<(i32, i32), String> {
+    extract_grounding_coords_with_convention(
+        resp,
+        screen_w,
+        screen_h,
+        grounding_w,
+        grounding_h,
+        "",
+        CoordinateConvention::Auto,
+    )
+}
+
+pub fn extract_grounding_coords_with_convention(
+    resp: &str,
+    screen_w: u32,
+    screen_h: u32,
+    grounding_w: u32,
+    grounding_h: u32,
+    model: &str,
+    convention: CoordinateConvention,
 ) -> Result<(i32, i32), String> {
     let pair: Option<(f64, f64)> = if let Some(cap) = POINT_TAG_RE.captures(resp) {
         let a = cap[1].parse::<f64>().ok();
@@ -311,24 +365,49 @@ pub fn extract_grounding_coords(
             resp.trim()
         ));
     };
-    if x_val <= 1.0 && y_val <= 1.0 && (resp.contains('.') || (x_val < 1.0 && y_val < 1.0)) {
+    if convention == CoordinateConvention::UnitFloat
+        || (x_val <= 1.0 && y_val <= 1.0 && (resp.contains('.') || (x_val < 1.0 && y_val < 1.0)))
+    {
         return Ok((
-            (x_val * (screen_w as f64)).round() as i32,
-            (y_val * (screen_h as f64)).round() as i32,
+            (x_val * (screen_w as f64))
+                .round()
+                .clamp(0.0, screen_w.saturating_sub(1) as f64) as i32,
+            (y_val * (screen_h as f64))
+                .round()
+                .clamp(0.0, screen_h.saturating_sub(1) as f64) as i32,
         ));
     }
-    let gw = if grounding_w == 0 {
-        screen_w
-    } else {
-        grounding_w
+
+    let use_norm_1000 = match convention {
+        CoordinateConvention::Normalized1000 => x_val <= 1000.0 && y_val <= 1000.0,
+        CoordinateConvention::ImagePixels | CoordinateConvention::LogicalPixels => false,
+        CoordinateConvention::UnitFloat => false,
+        CoordinateConvention::Auto => {
+            x_val <= 1000.0
+                && y_val <= 1000.0
+                && (resp.contains("<point>")
+                    || resp.contains("<|box_start|>")
+                    || (grounding_w == 1000 && grounding_h == 1000)
+                    || is_normalized_1000_model(model))
+        }
     };
-    let gh = if grounding_h == 0 {
-        screen_h
+
+    let (gw, gh) = if use_norm_1000 {
+        (1000, 1000)
     } else {
-        grounding_h
+        (
+            if grounding_w == 0 {
+                screen_w
+            } else {
+                grounding_w
+            },
+            if grounding_h == 0 {
+                screen_h
+            } else {
+                grounding_h
+            },
+        )
     };
-    // Nemotron / Qwen VL `<point>` outputs often emit normalized [0..1000] integers even when pixel
-    // bounds are requested; honor explicit `grounding_w`/`grounding_h` when set, otherwise clamp safely.
     let (tx, ty) = resize_coordinates(
         [x_val.round() as i32, y_val.round() as i32],
         screen_w,
@@ -337,13 +416,18 @@ pub fn extract_grounding_coords(
         gh,
     );
     Ok((
-        tx.min(screen_w.saturating_sub(1) as i32),
-        ty.min(screen_h.saturating_sub(1) as i32),
+        tx.clamp(0, screen_w.saturating_sub(1) as i32),
+        ty.clamp(0, screen_h.saturating_sub(1) as i32),
     ))
 }
 
 fn disable_thinking_for_grounding(provider: &dyn ProviderAdapter, model: &str) -> Reasoning {
-    let cap = ReasoningCapability::for_model(provider.kind(), provider.endpoint(), model);
+    let cap = ReasoningCapability::for_model_resolved(
+        provider.kind(),
+        provider.endpoint(),
+        model,
+        ReasoningWireOverride::Auto,
+    );
     cap.parse("none")
         .or_else(|_| cap.parse("off"))
         .unwrap_or(Reasoning::Default)
@@ -351,8 +435,7 @@ fn disable_thinking_for_grounding(provider: &dyn ProviderAdapter, model: &str) -
 
 /// Calls grounding VLM (`Query:{ref_expr}\nOutput only the coordinate of one point in your response.`)
 /// and extracts the `[x, y]` coordinate pair (`grounding.py:generate_coords`), supporting `<point>`,
-/// normalized `[0..1]`, and integer coordinates. Disables chain-of-thought on coordinate-only calls
-/// when supported and retries once cleanly if output was truncated/empty.
+/// normalized `[0..1]`, `[0..1000]`, and integer pixel coordinates. Propagates cancellation cleanly.
 pub async fn ground_element_coords(
     grounding_provider: &dyn ProviderAdapter,
     grounding_cfg: &GroundingConfig,
@@ -360,21 +443,56 @@ pub async fn ground_element_coords(
     obs: &Observation,
     cancel: CancellationToken,
 ) -> Result<(i32, i32), String> {
+    let (coords, _) = ground_element_coords_with_telemetry(
+        grounding_provider,
+        grounding_cfg,
+        ref_expr,
+        obs,
+        cancel,
+    )
+    .await?;
+    Ok(coords)
+}
+
+pub async fn ground_element_coords_with_telemetry(
+    grounding_provider: &dyn ProviderAdapter,
+    grounding_cfg: &GroundingConfig,
+    ref_expr: &str,
+    obs: &Observation,
+    cancel: CancellationToken,
+) -> Result<((i32, i32), GroundingTelemetry), String> {
+    if cancel.is_cancelled() {
+        return Err("Request cancelled".into());
+    }
     let b64 = base64::engine::general_purpose::STANDARD.encode(&obs.screenshot_png);
-    let gw = if grounding_cfg.width == 0 {
-        obs.width
-    } else {
-        grounding_cfg.width
-    };
-    let gh = if grounding_cfg.height == 0 {
-        obs.height
-    } else {
-        grounding_cfg.height
+    let (gw, gh) = match grounding_cfg.convention {
+        CoordinateConvention::Normalized1000 => (1000, 1000),
+        CoordinateConvention::Auto if is_normalized_1000_model(&grounding_cfg.model) => {
+            (1000, 1000)
+        }
+        _ => (
+            if grounding_cfg.width == 0 {
+                obs.width
+            } else {
+                grounding_cfg.width
+            },
+            if grounding_cfg.height == 0 {
+                obs.height
+            } else {
+                grounding_cfg.height
+            },
+        ),
     };
     let reasoning = disable_thinking_for_grounding(grounding_provider, &grounding_cfg.model);
-    let base_prompt = format!(
-        "Query:{ref_expr}\nScreenshot resolution: {gw}x{gh}. Output ONLY two integers `x, y` in pixels (0..{gw}, 0..{gh}) for one point in your response.\n"
-    );
+    let base_prompt = if gw == 1000 && gh == 1000 {
+        format!(
+            "Query:{ref_expr}\nOutput ONLY two integers `x, y` in normalized 0..1000 coordinates (0,0 is top-left; 1000,1000 is bottom-right) for one point in your response.\n"
+        )
+    } else {
+        format!(
+            "Query:{ref_expr}\nScreenshot resolution: {gw}x{gh}. Output ONLY two integers `x, y` in pixels (0..{gw}, 0..{gh}) for one point in your response.\n"
+        )
+    };
     let img = ProviderImageInput {
         media_type: "image/png".into(),
         base64_data: b64,
@@ -385,7 +503,7 @@ pub async fn ground_element_coords(
         images: vec![img.clone()],
         put_text_last: true,
     };
-    let (resp, thinking) = call_llm_once_with_thinking(
+    let out1 = crate::formatters::call_llm_once_with_outcome(
         grounding_provider,
         &grounding_cfg.model,
         vec![msg],
@@ -394,22 +512,45 @@ pub async fn ground_element_coords(
         cancel.clone(),
     )
     .await
-    .map_err(|e| format!("Grounding model failed: {e}"))?;
+    .map_err(|e| match e {
+        ProviderError::Cancelled => "Request cancelled".to_string(),
+        other => format!("Grounding model failed: {other}"),
+    })?;
 
-    if let Ok(coords) = extract_grounding_coords(&resp, obs.width, obs.height, gw, gh) {
-        return Ok(coords);
+    let mut telemetry = GroundingTelemetry {
+        latency_ms: out1.latency_ms,
+        payload_bytes: out1.payload_bytes,
+        retries: 0,
+        usage: out1.usage.clone(),
+    };
+
+    if let Ok(coords) = extract_grounding_coords_with_convention(
+        &out1.text,
+        obs.width,
+        obs.height,
+        gw,
+        gh,
+        &grounding_cfg.model,
+        grounding_cfg.convention,
+    ) {
+        return Ok((coords, telemetry));
+    }
+
+    if cancel.is_cancelled() {
+        return Err("Request cancelled".into());
     }
 
     // Retry once cleanly with explicit repair prompt & larger token budget if empty/truncated.
+    telemetry.retries += 1;
     let retry_msg = ProviderMessage::UserMultimodal {
         content: format!(
             "Your previous coordinate response was incomplete (`{}`). Reply ONLY with two integers `x, y` within 0..{gw} and 0..{gh} locating: {ref_expr}",
-            resp.trim()
+            out1.text.trim()
         ),
         images: vec![img],
         put_text_last: true,
     };
-    let (retry_resp, retry_thinking) = call_llm_once_with_thinking(
+    let out2 = crate::formatters::call_llm_once_with_outcome(
         grounding_provider,
         &grounding_cfg.model,
         vec![retry_msg],
@@ -418,24 +559,59 @@ pub async fn ground_element_coords(
         cancel,
     )
     .await
-    .map_err(|e| format!("Grounding retry failed: {e}"))?;
+    .map_err(|e| match e {
+        ProviderError::Cancelled => "Request cancelled".to_string(),
+        other => format!("Grounding retry failed: {other}"),
+    })?;
 
-    if let Ok(coords) = extract_grounding_coords(&retry_resp, obs.width, obs.height, gw, gh) {
-        return Ok(coords);
+    telemetry.latency_ms += out2.latency_ms;
+    telemetry.payload_bytes += out2.payload_bytes;
+    if let Some(u2) = out2.usage {
+        let u = telemetry.usage.get_or_insert_with(Default::default);
+        u.input_tokens += u2.input_tokens;
+        u.output_tokens += u2.output_tokens;
+    }
+
+    if let Ok(coords) = extract_grounding_coords_with_convention(
+        &out2.text,
+        obs.width,
+        obs.height,
+        gw,
+        gh,
+        &grounding_cfg.model,
+        grounding_cfg.convention,
+    ) {
+        return Ok((coords, telemetry));
     }
 
     // Last resort: check trailing coordinate pair in reasoning stream if text stayed empty.
-    for candidate_think in [&retry_thinking, &thinking] {
+    for candidate_think in [&out2.thinking, &out1.thinking] {
         if let Some(tail) = candidate_think.lines().rev().find(|l| {
             DIGIT_RE.find_iter(l).count() >= 2
                 && (l.contains(',') || l.contains('(') || l.contains("point"))
-        }) && let Ok(coords) = extract_grounding_coords(tail, obs.width, obs.height, gw, gh)
-        {
-            return Ok(coords);
+        }) && let Ok(coords) = extract_grounding_coords_with_convention(
+            tail,
+            obs.width,
+            obs.height,
+            gw,
+            gh,
+            &grounding_cfg.model,
+            grounding_cfg.convention,
+        ) {
+            return Ok((coords, telemetry));
         }
     }
 
-    extract_grounding_coords(&retry_resp, obs.width, obs.height, gw, gh)
+    extract_grounding_coords_with_convention(
+        &out2.text,
+        obs.width,
+        obs.height,
+        gw,
+        gh,
+        &grounding_cfg.model,
+        grounding_cfg.convention,
+    )
+    .map(|c| (c, telemetry))
 }
 
 /// Runs `tesseract` TSV OCR when installed (`grounding.py:get_ocr_elements`).
@@ -562,14 +738,47 @@ pub async fn resolve_grounded_command(
     obs: &Observation,
     cancel: CancellationToken,
 ) -> Result<GroundedCommand, String> {
-    Ok(match action {
+    let (cmd, _) = resolve_grounded_command_with_telemetry(
+        action,
+        gen_provider,
+        gen_model,
+        grounding_provider,
+        grounding_cfg,
+        obs,
+        cancel,
+    )
+    .await?;
+    Ok(cmd)
+}
+
+pub async fn resolve_grounded_command_with_telemetry(
+    action: &AciAction,
+    gen_provider: &dyn ProviderAdapter,
+    gen_model: &str,
+    grounding_provider: &dyn ProviderAdapter,
+    grounding_cfg: &GroundingConfig,
+    obs: &Observation,
+    cancel: CancellationToken,
+) -> Result<(GroundedCommand, GroundingTelemetry), String> {
+    let mut tel = GroundingTelemetry::default();
+    let merge = |dst: &mut GroundingTelemetry, src: GroundingTelemetry| {
+        dst.latency_ms += src.latency_ms;
+        dst.payload_bytes += src.payload_bytes;
+        dst.retries += src.retries;
+        if let Some(su) = src.usage {
+            let u = dst.usage.get_or_insert_with(Default::default);
+            u.input_tokens += su.input_tokens;
+            u.output_tokens += su.output_tokens;
+        }
+    };
+    let cmd = match action {
         AciAction::Click {
             element_description,
             num_clicks,
             button_type,
             hold_keys,
         } => {
-            let (x, y) = ground_element_coords(
+            let ((x, y), t) = ground_element_coords_with_telemetry(
                 grounding_provider,
                 grounding_cfg,
                 element_description,
@@ -577,6 +786,7 @@ pub async fn resolve_grounded_command(
                 cancel,
             )
             .await?;
+            merge(&mut tel, t);
             GroundedCommand::Click {
                 x,
                 y,
@@ -592,10 +802,18 @@ pub async fn resolve_grounded_command(
             enter,
         } => {
             let click_xy = match element_description {
-                Some(desc) => Some(
-                    ground_element_coords(grounding_provider, grounding_cfg, desc, obs, cancel)
-                        .await?,
-                ),
+                Some(desc) => {
+                    let (xy, t) = ground_element_coords_with_telemetry(
+                        grounding_provider,
+                        grounding_cfg,
+                        desc,
+                        obs,
+                        cancel,
+                    )
+                    .await?;
+                    merge(&mut tel, t);
+                    Some(xy)
+                }
                 None => None,
             };
             GroundedCommand::Type {
@@ -610,7 +828,7 @@ pub async fn resolve_grounded_command(
             ending_description,
             hold_keys,
         } => {
-            let (x1, y1) = ground_element_coords(
+            let ((x1, y1), t1) = ground_element_coords_with_telemetry(
                 grounding_provider,
                 grounding_cfg,
                 starting_description,
@@ -618,7 +836,8 @@ pub async fn resolve_grounded_command(
                 cancel.clone(),
             )
             .await?;
-            let (x2, y2) = ground_element_coords(
+            merge(&mut tel, t1);
+            let ((x2, y2), t2) = ground_element_coords_with_telemetry(
                 grounding_provider,
                 grounding_cfg,
                 ending_description,
@@ -626,6 +845,7 @@ pub async fn resolve_grounded_command(
                 cancel,
             )
             .await?;
+            merge(&mut tel, t2);
             GroundedCommand::DragAndDrop {
                 x1,
                 y1,
@@ -664,7 +884,7 @@ pub async fn resolve_grounded_command(
             clicks,
             shift,
         } => {
-            let (x, y) = ground_element_coords(
+            let ((x, y), t) = ground_element_coords_with_telemetry(
                 grounding_provider,
                 grounding_cfg,
                 element_description,
@@ -672,6 +892,7 @@ pub async fn resolve_grounded_command(
                 cancel,
             )
             .await?;
+            merge(&mut tel, t);
             GroundedCommand::Scroll {
                 x,
                 y,
@@ -709,7 +930,8 @@ pub async fn resolve_grounded_command(
         AciAction::Wait { seconds } => GroundedCommand::Wait { seconds: *seconds },
         AciAction::Done => GroundedCommand::Done,
         AciAction::Fail => GroundedCommand::Fail,
-    })
+    };
+    Ok((cmd, tel))
 }
 
 // ─── Safe Rust AST Parser for `agent.<method>(...)` (Zero eval/exec) ───────
@@ -1250,6 +1472,34 @@ mod tests {
         assert_eq!(
             extract_grounding_coords("(0.5, 0.25)", 1600, 1000, 1000, 1000).unwrap(),
             (800, 250)
+        );
+        // Normalized [0..1000] <point> regression from live transcript (464, 368 on 1440x936)
+        assert_eq!(
+            extract_grounding_coords_with_convention(
+                "<point>464, 368</point>",
+                1440,
+                936,
+                0,
+                0,
+                "nvidia/nemotron-3.5-super-vl-120b-a12b",
+                CoordinateConvention::Auto,
+            )
+            .unwrap(),
+            (668, 344)
+        );
+        // Explicit ImagePixels treats raw numbers directly inside obs bounds
+        assert_eq!(
+            extract_grounding_coords_with_convention(
+                "464, 368",
+                1440,
+                936,
+                1440,
+                936,
+                "custom-model",
+                CoordinateConvention::ImagePixels,
+            )
+            .unwrap(),
+            (464, 368)
         );
     }
 }

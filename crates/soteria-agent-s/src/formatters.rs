@@ -5,6 +5,7 @@ use crate::memory::FORMATTING_FEEDBACK_PROMPT;
 use regex::Regex;
 use soteria_providers::{
     ProviderAdapter, ProviderChatRequest, ProviderError, ProviderMessage, Reasoning, StreamChunk,
+    TokenUsage,
 };
 use std::future::Future;
 use std::pin::Pin;
@@ -91,15 +92,34 @@ pub fn integer_answer_check(response: &str) -> Result<(), &'static str> {
 pub type FormatChecker =
     Box<dyn Fn(&str) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send>> + Send + Sync>;
 
-/// Executes a non-tool chat request returning `(visible_text, thinking_text)`.
-pub async fn call_llm_once_with_thinking(
+#[derive(Debug, Clone)]
+pub struct LlmCallOutcome {
+    pub text: String,
+    pub thinking: String,
+    pub usage: Option<TokenUsage>,
+    pub payload_bytes: usize,
+    pub latency_ms: u64,
+    pub retries: usize,
+}
+
+fn estimate_messages_payload_bytes(messages: &[ProviderMessage]) -> usize {
+    serde_json::to_vec(messages).map(|v| v.len()).unwrap_or(0)
+}
+
+/// Executes a non-tool chat request returning `(visible_text, thinking_text, usage, payload_bytes, latency_ms)`.
+pub async fn call_llm_once_with_outcome(
     provider: &dyn ProviderAdapter,
     model: &str,
     messages: Vec<ProviderMessage>,
     max_tokens: Option<u32>,
     reasoning: Reasoning,
     cancel: CancellationToken,
-) -> Result<(String, String), ProviderError> {
+) -> Result<LlmCallOutcome, ProviderError> {
+    if cancel.is_cancelled() {
+        return Err(ProviderError::Cancelled);
+    }
+    let started = std::time::Instant::now();
+    let payload_bytes = estimate_messages_payload_bytes(&messages);
     let (tx, mut rx) = mpsc::channel::<StreamChunk>(128);
     let req = ProviderChatRequest {
         model: model.to_string(),
@@ -112,17 +132,42 @@ pub async fn call_llm_once_with_thinking(
     let (res, collected) = tokio::join!(provider.stream_chat(req, tx, cancel), async move {
         let mut text_out = String::new();
         let mut think_out = String::new();
+        let mut usage_out: Option<TokenUsage> = None;
         while let Some(chunk) = rx.recv().await {
             match chunk {
                 StreamChunk::TextDelta(d) => text_out.push_str(&d),
                 StreamChunk::ThinkingDelta(d) => think_out.push_str(&d),
+                StreamChunk::Usage(u) if u.input_tokens > 0 || u.output_tokens > 0 => {
+                    usage_out = Some(u);
+                }
                 _ => {}
             }
         }
-        (text_out, think_out)
+        (text_out, think_out, usage_out)
     });
     res?;
-    Ok(collected)
+    Ok(LlmCallOutcome {
+        text: collected.0,
+        thinking: collected.1,
+        usage: collected.2,
+        payload_bytes,
+        latency_ms: started.elapsed().as_millis() as u64,
+        retries: 0,
+    })
+}
+
+/// Executes a non-tool chat request returning `(visible_text, thinking_text)`.
+pub async fn call_llm_once_with_thinking(
+    provider: &dyn ProviderAdapter,
+    model: &str,
+    messages: Vec<ProviderMessage>,
+    max_tokens: Option<u32>,
+    reasoning: Reasoning,
+    cancel: CancellationToken,
+) -> Result<(String, String), ProviderError> {
+    let out = call_llm_once_with_outcome(provider, model, messages, max_tokens, reasoning, cancel)
+        .await?;
+    Ok((out.text, out.thinking))
 }
 
 /// Executes a non-tool chat request against a Soteria `ProviderAdapter`, collecting full text.
@@ -140,6 +185,88 @@ pub async fn call_llm_once(
     Ok(text)
 }
 
+/// Calls LLM with up to 3 attempts, injecting `FORMATTING_FEEDBACK_PROMPT` on format failure,
+/// returning full text + aggregated usage, payload bytes, latency, and format retries.
+pub async fn call_llm_formatted_with_outcome(
+    provider: &dyn ProviderAdapter,
+    model: &str,
+    base_messages: Vec<ProviderMessage>,
+    checkers: &[FormatChecker],
+    reasoning: Reasoning,
+    cancel: CancellationToken,
+) -> Result<LlmCallOutcome, ProviderError> {
+    let mut messages = base_messages;
+    let mut last_response = String::new();
+    let mut total_bytes = 0usize;
+    let mut total_latency = 0u64;
+    let mut retries = 0usize;
+    let mut total_usage = TokenUsage::default();
+    let mut saw_usage = false;
+    for attempt in 0..3 {
+        if cancel.is_cancelled() {
+            return Err(ProviderError::Cancelled);
+        }
+        let outcome = call_llm_once_with_outcome(
+            provider,
+            model,
+            messages.clone(),
+            Some(2048),
+            reasoning,
+            cancel.clone(),
+        )
+        .await?;
+        total_bytes += outcome.payload_bytes;
+        total_latency += outcome.latency_ms;
+        if let Some(u) = outcome.usage {
+            saw_usage = true;
+            total_usage.input_tokens += u.input_tokens;
+            total_usage.output_tokens += u.output_tokens;
+            total_usage.cache_read_input_tokens += u.cache_read_input_tokens;
+            total_usage.cache_creation_input_tokens += u.cache_creation_input_tokens;
+        }
+        last_response = outcome.text.clone();
+        let mut errors = Vec::new();
+        for checker in checkers {
+            if let Err(msg) = checker(&outcome.text).await {
+                errors.push(msg);
+            }
+        }
+        if errors.is_empty() {
+            return Ok(LlmCallOutcome {
+                text: outcome.text,
+                thinking: outcome.thinking,
+                usage: saw_usage.then_some(total_usage),
+                payload_bytes: total_bytes,
+                latency_ms: total_latency,
+                retries,
+            });
+        }
+        if attempt < 2 {
+            retries += 1;
+            let feedback = errors
+                .into_iter()
+                .map(|e| format!("- {e}"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            messages.push(ProviderMessage::Assistant {
+                content: Some(outcome.text),
+                tool_calls: Vec::new(),
+            });
+            messages.push(ProviderMessage::User {
+                content: FORMATTING_FEEDBACK_PROMPT.replace("FORMATTING_FEEDBACK", &feedback),
+            });
+        }
+    }
+    Ok(LlmCallOutcome {
+        text: last_response,
+        thinking: String::new(),
+        usage: saw_usage.then_some(total_usage),
+        payload_bytes: total_bytes,
+        latency_ms: total_latency,
+        retries,
+    })
+}
+
 /// Calls LLM with up to 3 attempts, injecting `FORMATTING_FEEDBACK_PROMPT` on format failure.
 pub async fn call_llm_formatted(
     provider: &dyn ProviderAdapter,
@@ -149,44 +276,16 @@ pub async fn call_llm_formatted(
     reasoning: Reasoning,
     cancel: CancellationToken,
 ) -> Result<String, ProviderError> {
-    let mut messages = base_messages;
-    let mut last_response = String::new();
-    for attempt in 0..3 {
-        let response = call_llm_once(
-            provider,
-            model,
-            messages.clone(),
-            Some(2048),
-            reasoning,
-            cancel.clone(),
-        )
-        .await?;
-        last_response = response.clone();
-        let mut errors = Vec::new();
-        for checker in checkers {
-            if let Err(msg) = checker(&response).await {
-                errors.push(msg);
-            }
-        }
-        if errors.is_empty() {
-            return Ok(response);
-        }
-        if attempt < 2 {
-            let feedback = errors
-                .into_iter()
-                .map(|e| format!("- {e}"))
-                .collect::<Vec<_>>()
-                .join("\n");
-            messages.push(ProviderMessage::Assistant {
-                content: Some(response),
-                tool_calls: Vec::new(),
-            });
-            messages.push(ProviderMessage::User {
-                content: FORMATTING_FEEDBACK_PROMPT.replace("FORMATTING_FEEDBACK", &feedback),
-            });
-        }
-    }
-    Ok(last_response)
+    let out = call_llm_formatted_with_outcome(
+        provider,
+        model,
+        base_messages,
+        checkers,
+        reasoning,
+        cancel,
+    )
+    .await?;
+    Ok(out.text)
 }
 
 #[cfg(test)]

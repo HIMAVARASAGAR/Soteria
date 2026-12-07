@@ -318,6 +318,43 @@ fn adapter(
 }
 
 pub type Adapter = Arc<dyn ProviderAdapter>;
+
+pub fn load_profile_adapter(
+    db: &StorageDb,
+    profile_id: &str,
+    model_override: Option<&str>,
+) -> Result<Arc<dyn ProviderAdapter>, String> {
+    let mut profile = db
+        .profiles()
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .find(|p| p.id == profile_id)
+        .ok_or_else(|| format!("ComputerUse profile `{profile_id}` not found."))?;
+    if let Some(m) = model_override
+        && !m.trim().is_empty()
+    {
+        profile.model = m.trim().to_string();
+    }
+    adapter(db, &profile, None)
+}
+
+pub fn build_role_adapter(
+    route_id: &str,
+    endpoint_url: &str,
+    model: &str,
+    api_key: Option<&str>,
+) -> Result<Arc<dyn ProviderAdapter>, String> {
+    let r = route(route_id)?;
+    let ep = endpoint(endpoint_url)?;
+    validate_model(model)?;
+    build_provider_adapter(&ResolvedProviderConfig {
+        kind: r.kind,
+        model: model.to_string(),
+        base_url: Some(ep),
+        api_key: api_key.map(str::to_string),
+    })
+    .map_err(|e| e.to_string())
+}
 pub fn saved_provider(db: &StorageDb, session: &str) -> Result<Option<Option<Adapter>>, String> {
     match db.profile_assignment(session).map_err(|e| e.to_string())? {
         None => Ok(None),

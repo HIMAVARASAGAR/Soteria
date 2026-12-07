@@ -2,6 +2,7 @@
 
 pub mod commands;
 pub mod compact;
+pub mod computer_use;
 pub mod connectors;
 pub mod export;
 pub mod hooks;

@@ -436,23 +436,41 @@ pub fn print_command(session: &crate::RuntimeSession, input: &str) -> Result<Str
         CommandId::Context => {
             let report = session.context_usage();
             let mut output = format!(
-                "Context usage
-Model: {}
-Estimated tokens: {}
-Context window: {}
-Output reservation: {}
-",
+                "Context usage\n\
+Model: {}\n\
+Metadata source: {}\n\
+Published context window: {}\n\
+Effective context window: {} (input budget: {})\n\
+Output reservation: {}\n\
+Estimated tokens: {}\n",
                 session
                     .diagnostics()
                     .model
                     .as_deref()
                     .unwrap_or("unconfigured"),
-                report.estimated_total_tokens,
+                report.metadata_source,
+                report
+                    .published_context_window
+                    .map(|n| n.to_string())
+                    .unwrap_or_else(|| "unknown".into()),
                 report.budget.context_window,
-                report.budget.output_reservation
+                report.budget.input_budget,
+                report.budget.output_reservation,
+                report.estimated_total_tokens,
             );
+            if let Some(cap) = report.user_context_cap {
+                writeln!(output, "User context cap: {cap} tokens").unwrap();
+            }
             if let Some(measured) = report.provider_measured_input_tokens {
-                writeln!(output, "Last measured input: {measured} tokens").unwrap();
+                writeln!(
+                    output,
+                    "Provider measured usage: {measured} in / {} out tokens",
+                    report.provider_measured_output_tokens.unwrap_or(0)
+                )
+                .unwrap();
+            }
+            for c in &report.conflicts {
+                writeln!(output, "Conflict: {c}").unwrap();
             }
             for row in report
                 .categories

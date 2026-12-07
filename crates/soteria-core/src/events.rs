@@ -80,6 +80,13 @@ pub enum SemanticEvent {
         execution_tier: ExecutionTier,
         summary: Option<String>,
     },
+    #[serde(rename = "tool.progress")]
+    ToolProgress {
+        tool_use_id: String,
+        summary: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        detail_line: Option<String>,
+    },
     #[serde(rename = "tool.completed")]
     ToolCompleted {
         tool_use_id: String,
@@ -318,6 +325,15 @@ pub fn apply_semantic_event(state: &mut WorkbenchState, envelope: &SemanticEvent
                     completed_at: None,
                 },
             );
+        }
+        SemanticEvent::ToolProgress {
+            tool_use_id,
+            summary,
+            ..
+        } => {
+            if let Some(prev) = state.tool_calls.get_mut(tool_use_id) {
+                prev.summary = Some(summary.clone());
+            }
         }
         SemanticEvent::ToolCompleted {
             tool_use_id,
@@ -627,6 +643,8 @@ pub enum RuntimeEvent {
         session_id: String,
         tool_name: String,
         tool_use_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        arguments: Option<String>,
     },
     ToolProgress {
         session_id: String,

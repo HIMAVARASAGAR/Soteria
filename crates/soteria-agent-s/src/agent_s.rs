@@ -3,21 +3,48 @@
 //! and cancellation.
 
 use crate::aci::{GroundedCommand, GroundingConfig, extract_ocr_elements_with_tesseract};
-use crate::desktop_env::{ActionApprover, ComputerEnvironment};
+use crate::desktop_env::{ActionApprover, ComputerEnvironment, Observation};
 use crate::worker::{Worker, WorkerStepInfo};
 use serde::{Deserialize, Serialize};
-use soteria_providers::ProviderAdapter;
+use sha2::{Digest, Sha256};
+use soteria_providers::{ProviderAdapter, TokenUsage};
 use tokio::sync::mpsc::UnboundedSender;
 use tokio_util::sync::CancellationToken;
 
 #[derive(Debug, Clone)]
 pub struct AgentSConfig {
     pub worker_model: String,
+    pub reflection_model: Option<String>,
     pub grounding_cfg: GroundingConfig,
     pub max_steps: usize,
     pub max_trajectory_length: usize,
     pub enable_reflection: bool,
     pub code_agent_budget: usize,
+    pub verify_outcome_with_llm: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AgentSTelemetry {
+    pub worker_provider: String,
+    pub worker_model: String,
+    pub grounding_provider: String,
+    pub grounding_model: String,
+    pub reflection_provider: String,
+    pub reflection_model: String,
+    pub total_wall_ms: u64,
+    pub worker_inference_ms: u64,
+    pub grounding_inference_ms: u64,
+    pub reflection_inference_ms: u64,
+    pub capture_encode_ms: u64,
+    pub native_exec_ms: u64,
+    pub settle_ms: u64,
+    pub verify_ms: u64,
+    pub retries: usize,
+    pub max_payload_bytes: usize,
+    pub total_payload_bytes: usize,
+    pub worker_tokens: TokenUsage,
+    pub grounding_tokens: TokenUsage,
+    pub reflection_tokens: TokenUsage,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -27,6 +54,8 @@ pub struct AgentSStepRecord {
     pub grounded: GroundedCommand,
     pub execution_output: String,
     pub reflection: Option<String>,
+    #[serde(default)]
+    pub duration_ms: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -44,18 +73,26 @@ pub struct AgentSRunReport {
     pub steps: Vec<AgentSStepRecord>,
     pub notes: Vec<String>,
     pub final_observation_summary: Option<String>,
+    #[serde(default)]
+    pub telemetry: AgentSTelemetry,
 }
 
 pub struct AgentS3 {
     pub worker: Worker,
     pub max_steps: usize,
+    pub verify_outcome_with_llm: bool,
 }
 
 impl AgentS3 {
     pub fn new(config: AgentSConfig, env: &dyn ComputerEnvironment) -> Self {
-        let worker = Worker::new(
+        let reflection_model = config
+            .reflection_model
+            .clone()
+            .unwrap_or_else(|| config.worker_model.clone());
+        let worker = Worker::new_with_reflection_model(
             env.platform_name(),
             config.worker_model,
+            reflection_model,
             config.grounding_cfg,
             config.max_trajectory_length,
             config.enable_reflection,
@@ -65,6 +102,7 @@ impl AgentS3 {
         Self {
             worker,
             max_steps: config.max_steps.clamp(1, 100),
+            verify_outcome_with_llm: config.verify_outcome_with_llm,
         }
     }
 
@@ -81,18 +119,47 @@ impl AgentS3 {
         approver: &dyn ActionApprover,
         cancel: CancellationToken,
     ) -> Result<WorkerStepInfo, String> {
+        self.predict_next_step_with_roles(
+            instruction,
+            gen_provider,
+            grounding_provider,
+            gen_provider,
+            env,
+            approver,
+            cancel,
+        )
+        .await
+        .map(|(info, _, _)| info)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn predict_next_step_with_roles(
+        &mut self,
+        instruction: &str,
+        gen_provider: &dyn ProviderAdapter,
+        grounding_provider: &dyn ProviderAdapter,
+        reflection_provider: &dyn ProviderAdapter,
+        env: &dyn ComputerEnvironment,
+        approver: &dyn ActionApprover,
+        cancel: CancellationToken,
+    ) -> Result<(WorkerStepInfo, Observation, u64), String> {
+        let cap_started = std::time::Instant::now();
         let obs = env.capture_observation().await?;
-        self.worker
-            .generate_next_action(
+        let cap_ms = cap_started.elapsed().as_millis() as u64;
+        let info = self
+            .worker
+            .generate_next_action_with_roles(
                 instruction,
                 &obs,
                 gen_provider,
                 grounding_provider,
+                reflection_provider,
                 env,
                 approver,
                 cancel,
             )
-            .await
+            .await?;
+        Ok((info, obs, cap_ms))
     }
 
     pub async fn run_task(
@@ -104,10 +171,11 @@ impl AgentS3 {
         approver: &dyn ActionApprover,
         cancel: CancellationToken,
     ) -> Result<AgentSRunReport, String> {
-        self.run_task_with_progress(
+        self.run_task_with_roles(
             instruction,
             gen_provider,
             grounding_provider,
+            gen_provider,
             env,
             approver,
             cancel,
@@ -127,14 +195,55 @@ impl AgentS3 {
         cancel: CancellationToken,
         progress_tx: Option<UnboundedSender<AgentSProgress>>,
     ) -> Result<AgentSRunReport, String> {
+        self.run_task_with_roles(
+            instruction,
+            gen_provider,
+            grounding_provider,
+            gen_provider,
+            env,
+            approver,
+            cancel,
+            progress_tx,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn run_task_with_roles(
+        &mut self,
+        instruction: &str,
+        gen_provider: &dyn ProviderAdapter,
+        grounding_provider: &dyn ProviderAdapter,
+        reflection_provider: &dyn ProviderAdapter,
+        env: &dyn ComputerEnvironment,
+        approver: &dyn ActionApprover,
+        cancel: CancellationToken,
+        progress_tx: Option<UnboundedSender<AgentSProgress>>,
+    ) -> Result<AgentSRunReport, String> {
         self.reset();
+        let run_started = std::time::Instant::now();
+        let mut telemetry = AgentSTelemetry {
+            worker_provider: gen_provider.kind().display_name().into(),
+            worker_model: self.worker.model.clone(),
+            grounding_provider: grounding_provider.kind().display_name().into(),
+            grounding_model: self.worker.grounding_cfg.model.clone(),
+            reflection_provider: reflection_provider.kind().display_name().into(),
+            reflection_model: self.worker.reflection_model.clone(),
+            ..Default::default()
+        };
+
         let mut records = Vec::new();
         let mut completion_status = format!("MAX_STEPS_{}", self.max_steps);
         let mut executed_mutating_actions = 0usize;
         let mut consecutive_transient_errors = 0usize;
+        let mut stagnant_mutating_steps = 0usize;
+        let mut prev_obs_hash: Option<[u8; 32]> = None;
+        let mut last_action_sig: Option<String> = None;
+        let mut repeated_action_count = 0usize;
         let mut final_observation_summary = None;
 
         for step_idx in 0..self.max_steps {
+            let step_started = std::time::Instant::now();
             if cancel.is_cancelled() {
                 completion_status = "CANCELLED".into();
                 break;
@@ -148,30 +257,37 @@ impl AgentS3 {
                         step_idx + 1,
                         self.max_steps
                     ),
-                    detail_line: "Observing desktop and querying Worker/Grounding models".into(),
+                    detail_line: format!(
+                        "worker={} | grounder={}",
+                        self.worker.model, self.worker.grounding_cfg.model
+                    ),
                 });
             }
 
-            let info = match self
-                .predict_next_step(
+            let (info, obs, cap_ms) = match self
+                .predict_next_step_with_roles(
                     instruction,
                     gen_provider,
                     grounding_provider,
+                    reflection_provider,
                     env,
                     approver,
                     cancel.clone(),
                 )
                 .await
             {
-                Ok(info) => {
+                Ok(v) => {
                     consecutive_transient_errors = 0;
-                    info
+                    v
                 }
                 Err(err) => {
                     let lower = err.to_ascii_lowercase();
-                    let fatal = cancel.is_cancelled()
-                        || lower.contains("vision-capable")
+                    if cancel.is_cancelled() || lower.contains("request cancelled") {
+                        return Err("Request cancelled".into());
+                    }
+                    let fatal = lower.contains("vision-capable")
                         || lower.contains("does not accept screenshot")
+                        || lower.contains("rejected screenshot")
                         || lower.contains("blocked:")
                         || lower.contains("unauthorized")
                         || consecutive_transient_errors >= 2;
@@ -179,6 +295,7 @@ impl AgentS3 {
                         return Err(err);
                     }
                     consecutive_transient_errors += 1;
+                    telemetry.retries += 1;
                     self.worker.note_recovery_feedback(format!(
                         "Previous step failed before executing an action: {err}. \
                          Inspect the fresh screenshot, consider keyboard hotkeys or alternative UI elements, \
@@ -201,7 +318,48 @@ impl AgentS3 {
                 }
             };
 
+            telemetry.capture_encode_ms += cap_ms;
+            accumulate_step_telemetry(&mut telemetry, &info);
+
+            let obs_hash: [u8; 32] = Sha256::digest(&obs.screenshot_png).into();
+            if let Some(prev) = prev_obs_hash
+                && prev == obs_hash
+                && executed_mutating_actions > 0
+                && !matches!(
+                    info.grounded,
+                    GroundedCommand::Done | GroundedCommand::Fail | GroundedCommand::Wait { .. }
+                )
+            {
+                stagnant_mutating_steps += 1;
+            } else if prev_obs_hash.is_some_and(|prev| prev != obs_hash) {
+                stagnant_mutating_steps = 0;
+            }
+            prev_obs_hash = Some(obs_hash);
+
             let summary = info.grounded.summary();
+            let action_sig = format!("{:?}", info.grounded);
+            if last_action_sig.as_deref() == Some(action_sig.as_str()) {
+                repeated_action_count += 1;
+            } else {
+                last_action_sig = Some(action_sig);
+                repeated_action_count = 1;
+            }
+
+            if (repeated_action_count >= 3 || stagnant_mutating_steps >= 3)
+                && !matches!(info.grounded, GroundedCommand::Done | GroundedCommand::Fail)
+            {
+                telemetry.retries += 1;
+                self.worker.note_recovery_feedback(
+                    "Nonproductive action loop detected: the screen did not change across repeated attempts. \
+                     Change strategy immediately (e.g., use keyboard hotkeys like Cmd+L / Cmd+T or `overwrite=True`, \
+                     verify window/field focus, or inspect why the UI element did not respond) rather than repeating the same step.",
+                );
+                if stagnant_mutating_steps >= 5 {
+                    completion_status = "STALLED_NO_PROGRESS".into();
+                    break;
+                }
+            }
+
             match &info.grounded {
                 GroundedCommand::Done => {
                     if executed_mutating_actions == 0 && step_idx + 1 < self.max_steps {
@@ -224,14 +382,71 @@ impl AgentS3 {
                         }
                         continue;
                     }
+                    if let Some(gap) = reflection_indicates_incomplete(info.reflection.as_deref())
+                        && step_idx + 1 < self.max_steps
+                    {
+                        self.worker.note_recovery_feedback(format!(
+                            "Premature agent.done() rejected because trajectory reflection reported unresolved gaps: {gap}. \
+                             Do not redefine the user's objective to claim success; complete the actual requested steps first."
+                        ));
+                        if let Some(ref tx) = progress_tx {
+                            let _ = tx.send(AgentSProgress {
+                                step: step_idx + 1,
+                                max_steps: self.max_steps,
+                                summary: format!(
+                                    "Step {}/{}: rejected unverified Done per reflection",
+                                    step_idx + 1,
+                                    self.max_steps
+                                ),
+                                detail_line: gap,
+                            });
+                        }
+                        continue;
+                    }
+
+                    let v_started = std::time::Instant::now();
                     final_observation_summary =
                         build_final_observation_summary(env, info.reflection.as_deref()).await;
+                    if self.verify_outcome_with_llm
+                        && step_idx + 1 < self.max_steps
+                        && let Some(gap) = verify_screen_outcome_with_llm(
+                            instruction,
+                            &obs,
+                            final_observation_summary.as_deref(),
+                            gen_provider,
+                            &self.worker.model,
+                            cancel.clone(),
+                        )
+                        .await
+                    {
+                        telemetry.verify_ms += v_started.elapsed().as_millis() as u64;
+                        self.worker.note_recovery_feedback(format!(
+                            "Outcome verification failed against the user's original request: {gap}. \
+                             Do NOT substitute a different site or claim partial completion. Fix the remaining steps on screen."
+                        ));
+                        if let Some(ref tx) = progress_tx {
+                            let _ = tx.send(AgentSProgress {
+                                step: step_idx + 1,
+                                max_steps: self.max_steps,
+                                summary: format!(
+                                    "Step {}/{}: outcome verifier rejected premature Done",
+                                    step_idx + 1,
+                                    self.max_steps
+                                ),
+                                detail_line: gap,
+                            });
+                        }
+                        continue;
+                    }
+                    telemetry.verify_ms += v_started.elapsed().as_millis() as u64;
+
                     records.push(AgentSStepRecord {
                         step: step_idx + 1,
                         summary: summary.clone(),
                         grounded: info.grounded,
                         execution_output: "DONE".into(),
                         reflection: info.reflection,
+                        duration_ms: step_started.elapsed().as_millis() as u64,
                     });
                     if let Some(ref tx) = progress_tx {
                         let _ = tx.send(AgentSProgress {
@@ -259,6 +474,7 @@ impl AgentS3 {
                         grounded: info.grounded,
                         execution_output: "FAIL".into(),
                         reflection: info.reflection,
+                        duration_ms: step_started.elapsed().as_millis() as u64,
                     });
                     completion_status = "FAIL".into();
                     break;
@@ -294,19 +510,26 @@ impl AgentS3 {
                         grounded: info.grounded,
                         execution_output: exec_out,
                         reflection: info.reflection,
+                        duration_ms: step_started.elapsed().as_millis() as u64,
                     });
                 }
                 cmd => {
                     approver
                         .authorize_action(&summary, cmd.is_read_only())
                         .await?;
+                    let exec_started = std::time::Instant::now();
                     let exec_out = match env.execute_grounded(cmd).await {
-                        Ok(out) => out,
+                        Ok(out) => {
+                            telemetry.native_exec_ms += exec_started.elapsed().as_millis() as u64;
+                            out
+                        }
                         Err(err) => {
+                            telemetry.native_exec_ms += exec_started.elapsed().as_millis() as u64;
                             if consecutive_transient_errors >= 2 {
                                 return Err(err);
                             }
                             consecutive_transient_errors += 1;
+                            telemetry.retries += 1;
                             self.worker.note_recovery_feedback(format!(
                                 "Action `{summary}` execution returned error: {err}. \
                                  Recover cleanly from the current screen using an alternative action or hotkey."
@@ -317,6 +540,7 @@ impl AgentS3 {
                                 grounded: info.grounded,
                                 execution_output: format!("ERROR: {err}"),
                                 reflection: info.reflection,
+                                duration_ms: step_started.elapsed().as_millis() as u64,
                             });
                             continue;
                         }
@@ -324,8 +548,9 @@ impl AgentS3 {
                     if !cmd.is_read_only() {
                         executed_mutating_actions += 1;
                         if !matches!(cmd, GroundedCommand::Wait { .. }) {
-                            // Give OS windows, Chrome tabs, and page loads time to settle before next capture.
+                            let s_started = std::time::Instant::now();
                             tokio::time::sleep(std::time::Duration::from_millis(650)).await;
+                            telemetry.settle_ms += s_started.elapsed().as_millis() as u64;
                         }
                     }
                     if let Some(ref tx) = progress_tx {
@@ -347,18 +572,133 @@ impl AgentS3 {
                         grounded: info.grounded,
                         execution_output: exec_out,
                         reflection: info.reflection,
+                        duration_ms: step_started.elapsed().as_millis() as u64,
                     });
                 }
             }
         }
 
+        telemetry.total_wall_ms = run_started.elapsed().as_millis() as u64;
         Ok(AgentSRunReport {
             instruction: instruction.to_string(),
             completion_status,
             steps: records,
             notes: self.worker.notes.clone(),
             final_observation_summary,
+            telemetry,
         })
+    }
+}
+
+fn add_usage(dst: &mut TokenUsage, src: Option<&TokenUsage>) {
+    if let Some(u) = src {
+        dst.input_tokens += u.input_tokens;
+        dst.output_tokens += u.output_tokens;
+        dst.cache_read_input_tokens += u.cache_read_input_tokens;
+        dst.cache_creation_input_tokens += u.cache_creation_input_tokens;
+    }
+}
+
+fn accumulate_step_telemetry(telemetry: &mut AgentSTelemetry, info: &WorkerStepInfo) {
+    let t = &info.telemetry;
+    telemetry.worker_inference_ms += t.worker_ms;
+    telemetry.grounding_inference_ms += t.grounding_ms;
+    telemetry.reflection_inference_ms += t.reflection_ms;
+    telemetry.retries += t.worker_retries + t.grounding_retries;
+    let step_max = t
+        .worker_payload_bytes
+        .max(t.grounding_payload_bytes)
+        .max(t.reflection_payload_bytes);
+    telemetry.max_payload_bytes = telemetry.max_payload_bytes.max(step_max);
+    telemetry.total_payload_bytes +=
+        t.worker_payload_bytes + t.grounding_payload_bytes + t.reflection_payload_bytes;
+    add_usage(&mut telemetry.worker_tokens, t.worker_usage.as_ref());
+    add_usage(&mut telemetry.grounding_tokens, t.grounding_usage.as_ref());
+    add_usage(
+        &mut telemetry.reflection_tokens,
+        t.reflection_usage.as_ref(),
+    );
+}
+
+fn reflection_indicates_incomplete(reflection: Option<&str>) -> Option<String> {
+    let text = reflection?.trim();
+    if text.is_empty() {
+        return None;
+    }
+    let lower = text.to_ascii_lowercase();
+    let red_flags = [
+        "not yet complete",
+        "has not been completed",
+        "not aligned with the task",
+        "instead of",
+        "deviated from",
+        "wrong page",
+        "incorrect because the task requires",
+        "not the requested",
+    ];
+    if red_flags.iter().any(|p| lower.contains(p)) {
+        Some(
+            text.lines()
+                .next()
+                .unwrap_or(text)
+                .chars()
+                .take(180)
+                .collect(),
+        )
+    } else {
+        None
+    }
+}
+
+async fn verify_screen_outcome_with_llm(
+    instruction: &str,
+    obs: &Observation,
+    ocr_summary: Option<&str>,
+    provider: &dyn ProviderAdapter,
+    model: &str,
+    cancel: CancellationToken,
+) -> Option<String> {
+    use base64::Engine as _;
+    use soteria_providers::{ProviderImageInput, ProviderMessage, Reasoning};
+
+    let b64 = base64::engine::general_purpose::STANDARD.encode(&obs.screenshot_png);
+    let ocr_hint = ocr_summary.unwrap_or("(no OCR summary)");
+    let prompt = format!(
+        "Original User Instruction: {instruction}\n\n\
+         Post-action observation:\n{ocr_hint}\n\n\
+         Inspect the attached final screenshot strictly against EVERY clause of the Original User Instruction.\n\
+         Do NOT redefine or relax the objective (for instance, landing on a single homepage or GitHub page is NOT valid if Google search results were requested).\n\
+         If ALL parts of the instruction are visibly satisfied on this screenshot, reply starting with `VERIFIED: ` and summarize what is visibly displayed.\n\
+         Otherwise reply starting with `INCOMPLETE: ` followed by what is missing."
+    );
+    let msg = ProviderMessage::UserMultimodal {
+        content: prompt,
+        images: vec![ProviderImageInput {
+            media_type: "image/png".into(),
+            base64_data: b64,
+            detail: Some("high".into()),
+        }],
+        put_text_last: false,
+    };
+    let Ok(out) = crate::formatters::call_llm_once(
+        provider,
+        model,
+        vec![msg],
+        Some(512),
+        Reasoning::Default,
+        cancel,
+    )
+    .await
+    else {
+        return None;
+    };
+    let trimmed = out.trim();
+    if let Some(rest) = trimmed.strip_prefix("INCOMPLETE:") {
+        Some(rest.trim().to_string())
+    } else if trimmed.to_ascii_lowercase().starts_with("incomplete") {
+        Some(trimmed.to_string())
+    } else {
+        None
     }
 }
 

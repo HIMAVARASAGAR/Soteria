@@ -3,21 +3,38 @@
 //! derived from `gui_agents/s3/agents/worker.py`.
 
 use crate::aci::{
-    AciAction, GroundedCommand, GroundingConfig, parse_action_call, resolve_grounded_command,
+    AciAction, GroundedCommand, GroundingConfig, GroundingTelemetry, parse_action_call,
+    resolve_grounded_command_with_telemetry,
 };
 use crate::code_agent::{CodeAgent, CodeAgentResult};
 use crate::desktop_env::{ActionApprover, ComputerEnvironment, Observation};
 use crate::formatters::{
-    FormatChecker, call_llm_formatted, call_llm_once, parse_code_from_string, single_action_check,
-    split_thinking_response,
+    FormatChecker, call_llm_formatted_with_outcome, call_llm_once_with_outcome,
+    parse_code_from_string, single_action_check, split_thinking_response,
 };
 use crate::memory::{REFLECTION_ON_TRAJECTORY, construct_simple_worker_procedural_memory};
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use soteria_providers::{
-    ProviderAdapter, ProviderImageInput, ProviderKind, ProviderMessage, Reasoning,
+    ProviderAdapter, ProviderError, ProviderImageInput, ProviderKind, ProviderMessage, Reasoning,
+    TokenUsage,
 };
 use tokio_util::sync::CancellationToken;
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct WorkerStepTelemetry {
+    pub reflection_ms: u64,
+    pub worker_ms: u64,
+    pub grounding_ms: u64,
+    pub reflection_payload_bytes: usize,
+    pub worker_payload_bytes: usize,
+    pub grounding_payload_bytes: usize,
+    pub worker_retries: usize,
+    pub grounding_retries: usize,
+    pub worker_usage: Option<TokenUsage>,
+    pub grounding_usage: Option<TokenUsage>,
+    pub reflection_usage: Option<TokenUsage>,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorkerStepInfo {
@@ -29,6 +46,8 @@ pub struct WorkerStepInfo {
     pub reflection: Option<String>,
     pub reflection_thoughts: Option<String>,
     pub code_agent_output: Option<CodeAgentResult>,
+    #[serde(default)]
+    pub telemetry: WorkerStepTelemetry,
 }
 
 /// Flushes message history respecting `max_trajectory_length` (`worker.py:flush_messages`).
@@ -82,6 +101,7 @@ pub fn flush_messages(
 pub struct Worker {
     pub platform: String,
     pub model: String,
+    pub reflection_model: String,
     pub grounding_cfg: GroundingConfig,
     pub max_trajectory_length: usize,
     pub enable_reflection: bool,
@@ -107,6 +127,30 @@ impl Worker {
         code_agent_budget: usize,
         code_enabled: bool,
     ) -> Self {
+        let model_str = model.into();
+        Self::new_with_reflection_model(
+            platform,
+            model_str.clone(),
+            model_str,
+            grounding_cfg,
+            max_trajectory_length,
+            enable_reflection,
+            code_agent_budget,
+            code_enabled,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_reflection_model(
+        platform: impl Into<String>,
+        model: impl Into<String>,
+        reflection_model: impl Into<String>,
+        grounding_cfg: GroundingConfig,
+        max_trajectory_length: usize,
+        enable_reflection: bool,
+        code_agent_budget: usize,
+        code_enabled: bool,
+    ) -> Self {
         let platform = platform.into();
         let mut skipped = Vec::new();
         if platform != "linux" {
@@ -119,6 +163,7 @@ impl Worker {
         let mut worker = Self {
             platform,
             model: model.into(),
+            reflection_model: reflection_model.into(),
             grounding_cfg,
             max_trajectory_length,
             enable_reflection,
@@ -162,9 +207,15 @@ impl Worker {
         obs: &Observation,
         provider: &dyn ProviderAdapter,
         cancel: CancellationToken,
-    ) -> (Option<String>, Option<String>) {
+    ) -> (
+        Option<String>,
+        Option<String>,
+        u64,
+        usize,
+        Option<TokenUsage>,
+    ) {
         if !self.enable_reflection {
-            return (None, None);
+            return (None, None, 0, 0, None);
         }
         let b64 = base64::engine::general_purpose::STANDARD.encode(&obs.screenshot_png);
         if self.turn_count == 0 {
@@ -184,7 +235,7 @@ impl Worker {
                     }],
                     put_text_last: false,
                 });
-            (None, None)
+            (None, None, 0, 0, None)
         } else {
             let last_plan = self.worker_history.last().cloned().unwrap_or_default();
             self.reflection_messages
@@ -206,9 +257,9 @@ impl Worker {
                 long_ctx,
                 self.max_trajectory_length,
             );
-            match call_llm_once(
+            match call_llm_once_with_outcome(
                 provider,
-                &self.model,
+                &self.reflection_model,
                 self.reflection_messages.clone(),
                 Some(1024),
                 Reasoning::Default,
@@ -216,12 +267,18 @@ impl Worker {
             )
             .await
             {
-                Ok(full) => {
-                    let (refl, thoughts) = split_thinking_response(&full);
+                Ok(out) => {
+                    let (refl, thoughts) = split_thinking_response(&out.text);
                     self.reflections.push(refl.clone());
-                    (Some(refl), (!thoughts.is_empty()).then_some(thoughts))
+                    (
+                        Some(refl),
+                        (!thoughts.is_empty()).then_some(thoughts),
+                        out.latency_ms,
+                        out.payload_bytes,
+                        out.usage,
+                    )
                 }
-                Err(_) => (None, None),
+                Err(_) => (None, None, 0, 0, None),
             }
         }
     }
@@ -237,6 +294,34 @@ impl Worker {
         approver: &dyn ActionApprover,
         cancel: CancellationToken,
     ) -> Result<WorkerStepInfo, String> {
+        self.generate_next_action_with_roles(
+            instruction,
+            obs,
+            gen_provider,
+            grounding_provider,
+            gen_provider,
+            env,
+            approver,
+            cancel,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn generate_next_action_with_roles(
+        &mut self,
+        instruction: &str,
+        obs: &Observation,
+        gen_provider: &dyn ProviderAdapter,
+        grounding_provider: &dyn ProviderAdapter,
+        reflection_provider: &dyn ProviderAdapter,
+        env: &dyn ComputerEnvironment,
+        approver: &dyn ActionApprover,
+        cancel: CancellationToken,
+    ) -> Result<WorkerStepInfo, String> {
+        if cancel.is_cancelled() {
+            return Err("Request cancelled".into());
+        }
         if self.turn_count == 0
             && let Some(ProviderMessage::System { content }) = self.generator_messages.first_mut()
         {
@@ -264,9 +349,12 @@ impl Worker {
             ));
         }
 
-        let (reflection, reflection_thoughts) = self
-            .generate_reflection(instruction, obs, gen_provider, cancel.clone())
+        let (reflection, reflection_thoughts, refl_ms, refl_bytes, refl_usage) = self
+            .generate_reflection(instruction, obs, reflection_provider, cancel.clone())
             .await;
+        if cancel.is_cancelled() {
+            return Err("Request cancelled".into());
+        }
         if let Some(ref refl) = reflection {
             generator_message.push_str(&format!(
                 "REFLECTION: You may use this reflection on the previous action and overall trajectory:\n{refl}\n"
@@ -334,7 +422,7 @@ impl Worker {
             }),
         ];
 
-        let plan = call_llm_formatted(
+        let worker_out = call_llm_formatted_with_outcome(
             gen_provider,
             &self.model,
             self.generator_messages.clone(),
@@ -344,16 +432,23 @@ impl Worker {
         )
         .await
         .map_err(|e| {
+            if matches!(e, ProviderError::Cancelled) {
+                return "Request cancelled".to_string();
+            }
             let lower = e.to_string().to_ascii_lowercase();
-            if lower.contains("image") || lower.contains("multimodal") || lower.contains("vision") {
+            if lower.contains("image")
+                || lower.contains("multimodal")
+                || lower.contains("vision")
+            {
                 format!(
-                    "Active model `{}` does not accept screenshot image inputs (vision-capable model required for ComputerUse): {e}",
+                    "Worker model `{}` rejected screenshot image inputs (a vision-capable model is required for ComputerUse). Configure a vision-capable Worker via `/computer-use setup` or `/model`.",
                     self.model
                 )
             } else {
                 format!("Worker LLM error: {e}")
             }
         })?;
+        let plan = worker_out.text;
 
         self.worker_history.push(plan.clone());
         self.generator_messages.push(ProviderMessage::Assistant {
@@ -368,6 +463,7 @@ impl Worker {
         };
 
         let mut code_agent_output = None;
+        let mut grounding_tel = GroundingTelemetry::default();
         let grounded = match &action {
             AciAction::SaveToKnowledge { text } => {
                 self.notes.extend(text.clone());
@@ -393,7 +489,7 @@ impl Worker {
                 GroundedCommand::CallCodeAgent { task: task.clone() }
             }
             _ => {
-                resolve_grounded_command(
+                let (cmd, tel) = resolve_grounded_command_with_telemetry(
                     &action,
                     gen_provider,
                     &self.model,
@@ -402,7 +498,9 @@ impl Worker {
                     obs,
                     cancel,
                 )
-                .await?
+                .await?;
+                grounding_tel = tel;
+                cmd
             }
         };
 
@@ -433,6 +531,19 @@ impl Worker {
             reflection,
             reflection_thoughts,
             code_agent_output,
+            telemetry: WorkerStepTelemetry {
+                reflection_ms: refl_ms,
+                worker_ms: worker_out.latency_ms,
+                grounding_ms: grounding_tel.latency_ms,
+                reflection_payload_bytes: refl_bytes,
+                worker_payload_bytes: worker_out.payload_bytes,
+                grounding_payload_bytes: grounding_tel.payload_bytes,
+                worker_retries: worker_out.retries,
+                grounding_retries: grounding_tel.retries,
+                worker_usage: worker_out.usage,
+                grounding_usage: grounding_tel.usage,
+                reflection_usage: refl_usage,
+            },
         })
     }
 }

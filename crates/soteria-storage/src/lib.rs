@@ -64,6 +64,137 @@ fn session_record(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionRecord> {
     })
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CoordinateConvention {
+    #[default]
+    Auto,
+    Normalized1000,
+    ImagePixels,
+    LogicalPixels,
+    UnitFloat,
+}
+
+impl CoordinateConvention {
+    pub const ALL: &'static [Self] = &[
+        Self::Auto,
+        Self::Normalized1000,
+        Self::ImagePixels,
+        Self::LogicalPixels,
+        Self::UnitFloat,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Normalized1000 => "normalized-1000 (0..1000)",
+            Self::ImagePixels => "image-pixels (captured PNG)",
+            Self::LogicalPixels => "logical-pixels (screen)",
+            Self::UnitFloat => "unit-float (0..1)",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ComputerUseQualificationStatus {
+    #[default]
+    Unconfigured,
+    Configured,
+    Compatible,
+    Qualified,
+    Operational,
+}
+
+impl ComputerUseQualificationStatus {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Unconfigured => "unconfigured",
+            Self::Configured => "configured",
+            Self::Compatible => "compatible",
+            Self::Qualified => "qualified",
+            Self::Operational => "operational",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ComputerUseRoleConfig {
+    pub profile_id: Option<String>,
+    pub provider_kind: Option<String>,
+    pub endpoint: Option<String>,
+    pub model: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ComputerUseQualificationRecord {
+    pub status: ComputerUseQualificationStatus,
+    pub worker_latency_ms: Option<u64>,
+    pub grounding_latency_ms: Option<u64>,
+    pub grounding_accuracy_px: Option<f64>,
+    #[serde(default)]
+    pub detected_convention: CoordinateConvention,
+    pub verified_at: Option<String>,
+    #[serde(default)]
+    pub notes: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ComputerUseConfig {
+    pub worker: Option<ComputerUseRoleConfig>,
+    pub grounding: Option<ComputerUseRoleConfig>,
+    pub reflection: Option<ComputerUseRoleConfig>,
+    pub code_agent: Option<ComputerUseRoleConfig>,
+    #[serde(default)]
+    pub grounding_width: u32,
+    #[serde(default)]
+    pub grounding_height: u32,
+    #[serde(default)]
+    pub coordinate_convention: CoordinateConvention,
+    #[serde(default = "default_cu_max_steps")]
+    pub max_steps: usize,
+    #[serde(default = "default_cu_traj")]
+    pub max_trajectory_length: usize,
+    #[serde(default = "default_true")]
+    pub enable_reflection: bool,
+    #[serde(default = "default_true")]
+    pub enable_code_agent: bool,
+    #[serde(default)]
+    pub qualification: Option<ComputerUseQualificationRecord>,
+}
+
+fn default_cu_max_steps() -> usize {
+    15
+}
+fn default_cu_traj() -> usize {
+    4
+}
+fn default_true() -> bool {
+    true
+}
+
+impl Default for ComputerUseConfig {
+    fn default() -> Self {
+        Self {
+            worker: None,
+            grounding: None,
+            reflection: None,
+            code_agent: None,
+            grounding_width: 0,
+            grounding_height: 0,
+            coordinate_convention: CoordinateConvention::Auto,
+            max_steps: 15,
+            max_trajectory_length: 4,
+            enable_reflection: true,
+            enable_code_agent: true,
+            qualification: None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct StoredMessage {
@@ -73,6 +204,10 @@ pub struct StoredMessage {
     pub role: String,
     pub content: String,
     pub token_usage_json: Option<String>,
+    #[serde(default)]
+    pub provider: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
     pub created_at: String,
 }
 
@@ -205,9 +340,17 @@ impl StorageDb {
                 role TEXT NOT NULL,
                 content TEXT NOT NULL,
                 token_usage_json TEXT,
+                provider TEXT,
+                model TEXT,
                 created_at TEXT NOT NULL
             );
             CREATE INDEX IF NOT EXISTS idx_messages_session_seq ON messages(session_id, seq);
+
+            CREATE TABLE IF NOT EXISTS computer_use_config (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                config_json TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
 
             CREATE TABLE IF NOT EXISTS semantic_events (
                 session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
@@ -222,6 +365,8 @@ impl StorageDb {
         )?;
         let _ = conn.execute("ALTER TABLE sessions ADD COLUMN title TEXT", []);
         let _ = conn.execute("ALTER TABLE sessions ADD COLUMN tag TEXT", []);
+        let _ = conn.execute("ALTER TABLE messages ADD COLUMN provider TEXT", []);
+        let _ = conn.execute("ALTER TABLE messages ADD COLUMN model TEXT", []);
         Ok(())
     }
 
@@ -303,10 +448,19 @@ impl StorageDb {
         let tx = conn.transaction()?;
         let mut copied = 0usize;
         {
+            type ForkMessageRow = (
+                i64,
+                String,
+                String,
+                Option<String>,
+                Option<String>,
+                Option<String>,
+                String,
+            );
             let mut stmt = tx.prepare(
-                "SELECT seq, role, content, token_usage_json, created_at FROM messages WHERE session_id = ?1 ORDER BY seq ASC",
+                "SELECT seq, role, content, token_usage_json, provider, model, created_at FROM messages WHERE session_id = ?1 ORDER BY seq ASC",
             )?;
-            let rows: Vec<(i64, String, String, Option<String>, String)> = stmt
+            let rows: Vec<ForkMessageRow> = stmt
                 .query_map(params![source_id], |row| {
                     Ok((
                         row.get(0)?,
@@ -314,15 +468,19 @@ impl StorageDb {
                         row.get(2)?,
                         row.get(3)?,
                         row.get(4)?,
+                        row.get(5)?,
+                        row.get(6)?,
                     ))
                 })?
                 .collect::<Result<_, _>>()?;
-            for (seq, role, content, usage, created_at) in rows {
+            for (seq, role, content, usage, provider, model, created_at) in rows {
                 let msg_id = uuid::Uuid::new_v4().to_string();
                 tx.execute(
-                    "INSERT INTO messages (id, session_id, seq, role, content, token_usage_json, created_at)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                    params![msg_id, target_id, seq, role, content, usage, created_at],
+                    "INSERT INTO messages (id, session_id, seq, role, content, token_usage_json, provider, model, created_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                    params![
+                        msg_id, target_id, seq, role, content, usage, provider, model, created_at
+                    ],
                 )?;
                 copied += 1;
             }
@@ -469,6 +627,20 @@ impl StorageDb {
         content: &str,
         token_usage_json: Option<&str>,
     ) -> Result<u64, StorageError> {
+        self.append_message_with_meta(session_id, id, role, content, token_usage_json, None, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn append_message_with_meta(
+        &self,
+        session_id: &str,
+        id: &str,
+        role: &str,
+        content: &str,
+        token_usage_json: Option<&str>,
+        provider: Option<&str>,
+        model: Option<&str>,
+    ) -> Result<u64, StorageError> {
         let mut conn = self.conn.lock().expect("db mutex poisoned");
         let tx = conn.transaction()?;
         let next_seq: i64 = tx.query_row(
@@ -478,9 +650,19 @@ impl StorageDb {
         )?;
         let now = Utc::now().to_rfc3339();
         tx.execute(
-            "INSERT INTO messages (id, session_id, seq, role, content, token_usage_json, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            params![id, session_id, next_seq, role, content, token_usage_json, now],
+            "INSERT INTO messages (id, session_id, seq, role, content, token_usage_json, provider, model, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                id,
+                session_id,
+                next_seq,
+                role,
+                content,
+                token_usage_json,
+                provider,
+                model,
+                now
+            ],
         )?;
         tx.execute(
             "UPDATE sessions SET updated_at = ?2 WHERE id = ?1",
@@ -493,7 +675,7 @@ impl StorageDb {
     pub fn load_messages(&self, session_id: &str) -> Result<Vec<StoredMessage>, StorageError> {
         let conn = self.conn.lock().expect("db mutex poisoned");
         let mut stmt = conn.prepare(
-            "SELECT id, session_id, seq, role, content, token_usage_json, created_at
+            "SELECT id, session_id, seq, role, content, token_usage_json, provider, model, created_at
              FROM messages WHERE session_id = ?1 ORDER BY seq ASC",
         )?;
         let rows = stmt
@@ -506,11 +688,42 @@ impl StorageDb {
                     role: r.get(3)?,
                     content: r.get(4)?,
                     token_usage_json: r.get(5)?,
-                    created_at: r.get(6)?,
+                    provider: r.get(6)?,
+                    model: r.get(7)?,
+                    created_at: r.get(8)?,
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
         Ok(rows)
+    }
+
+    pub fn load_computer_use_config(&self) -> Result<ComputerUseConfig, StorageError> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        let json_opt: Option<String> = conn
+            .query_row(
+                "SELECT config_json FROM computer_use_config WHERE id = 1",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(match json_opt {
+            Some(raw) => serde_json::from_str(&raw).unwrap_or_default(),
+            None => ComputerUseConfig::default(),
+        })
+    }
+
+    pub fn save_computer_use_config(&self, cfg: &ComputerUseConfig) -> Result<(), StorageError> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        let raw = serde_json::to_string(cfg)?;
+        conn.execute(
+            "INSERT INTO computer_use_config (id, config_json, updated_at)
+             VALUES (1, ?1, ?2)
+             ON CONFLICT(id) DO UPDATE SET
+               config_json = excluded.config_json,
+               updated_at = excluded.updated_at",
+            params![raw, Utc::now().to_rfc3339()],
+        )?;
+        Ok(())
     }
 
     pub fn append_semantic_event(

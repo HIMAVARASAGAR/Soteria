@@ -57,11 +57,34 @@ pub struct ExportRecordEntry {
     pub seq: u64,
     pub timestamp: String,
     pub role: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
     pub content: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub token_usage_json: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub semantic_event: Option<SemanticEvent>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ComputerUseExportRoleMeta {
+    pub profile_id: Option<String>,
+    pub provider: Option<String>,
+    pub endpoint: Option<String>,
+    pub model: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ComputerUseExportMeta {
+    pub worker: Option<ComputerUseExportRoleMeta>,
+    pub grounder: Option<ComputerUseExportRoleMeta>,
+    pub reflection: Option<ComputerUseExportRoleMeta>,
+    pub coordinate_convention: String,
+    pub qualification_status: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -74,6 +97,16 @@ pub struct ExportDocument {
     pub cwd: String,
     pub provider: Option<String>,
     pub model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub initial_provider: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub initial_model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub latest_provider: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub latest_model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub computer_use_roles: Option<ComputerUseExportMeta>,
     pub secret_redaction_applied: bool,
     pub entries: Vec<ExportRecordEntry>,
 }
@@ -115,6 +148,8 @@ fn sanitize_record_message(m: StoredMessage) -> ExportRecordEntry {
         seq: m.seq,
         timestamp: m.created_at,
         role: Some(m.role),
+        provider: m.provider.map(|p| redact_secrets(&p)),
+        model: m.model.map(|model| redact_secrets(&model)),
         content: redact_secrets(&m.content),
         token_usage_json: m.token_usage_json,
         semantic_event: None,
@@ -130,9 +165,20 @@ fn sanitize_semantic_event(env: SemanticEventEnvelope) -> ExportRecordEntry {
         seq: env.seq,
         timestamp: env.timestamp,
         role: None,
+        provider: None,
+        model: None,
         content: redacted,
         token_usage_json: None,
         semantic_event: event,
+    }
+}
+
+fn role_meta(cfg: &soteria_storage::ComputerUseRoleConfig) -> ComputerUseExportRoleMeta {
+    ComputerUseExportRoleMeta {
+        profile_id: cfg.profile_id.clone(),
+        provider: cfg.provider_kind.clone(),
+        endpoint: cfg.endpoint.clone(),
+        model: cfg.model.clone(),
     }
 }
 
@@ -153,6 +199,22 @@ pub fn export_session_transcript(
     let message_count = messages.len();
     let semantic_event_count = semantic_events.len();
 
+    let diag = session.diagnostics();
+    let initial_provider = messages.iter().find_map(|m| m.provider.clone());
+    let initial_model = messages.iter().find_map(|m| m.model.clone());
+    let latest_provider = messages
+        .iter()
+        .rev()
+        .find_map(|m| m.provider.clone())
+        .or_else(|| record.as_ref().and_then(|r| r.provider.clone()))
+        .or_else(|| session.provider_label());
+    let latest_model = messages
+        .iter()
+        .rev()
+        .find_map(|m| m.model.clone())
+        .or_else(|| record.as_ref().and_then(|r| r.model.clone()))
+        .or(diag.model.clone());
+
     let mut entries: Vec<ExportRecordEntry> =
         Vec::with_capacity(message_count + semantic_event_count);
     for m in messages {
@@ -168,7 +230,24 @@ pub fn export_session_transcript(
             .then_with(|| a.kind.cmp(&b.kind))
     });
 
-    let diag = session.diagnostics();
+    let cu_cfg = session.computer_use_config();
+    let computer_use_roles =
+        if cu_cfg.worker.is_some() || cu_cfg.grounding.is_some() || cu_cfg.reflection.is_some() {
+            Some(ComputerUseExportMeta {
+                worker: cu_cfg.worker.as_ref().map(role_meta),
+                grounder: cu_cfg.grounding.as_ref().map(role_meta),
+                reflection: cu_cfg.reflection.as_ref().map(role_meta),
+                coordinate_convention: format!("{:?}", cu_cfg.coordinate_convention),
+                qualification_status: cu_cfg
+                    .qualification
+                    .as_ref()
+                    .map(|q| format!("{:?}", q.status))
+                    .unwrap_or_else(|| "Unconfigured".into()),
+            })
+        } else {
+            None
+        };
+
     let doc = ExportDocument {
         schema_version: 1,
         verbatim: true,
@@ -178,11 +257,13 @@ pub fn export_session_transcript(
             .as_ref()
             .map(|r| r.cwd.clone())
             .unwrap_or_else(|| session.cwd.display().to_string()),
-        provider: record
-            .as_ref()
-            .and_then(|r| r.provider.clone())
-            .or_else(|| session.provider_label()),
-        model: record.as_ref().and_then(|r| r.model.clone()).or(diag.model),
+        provider: latest_provider.clone(),
+        model: latest_model.clone(),
+        initial_provider,
+        initial_model,
+        latest_provider,
+        latest_model,
+        computer_use_roles,
         secret_redaction_applied: true,
         entries,
     };
@@ -200,6 +281,11 @@ pub fn export_session_transcript(
                 "cwd": doc.cwd,
                 "provider": doc.provider,
                 "model": doc.model,
+                "initialProvider": doc.initial_provider,
+                "initialModel": doc.initial_model,
+                "latestProvider": doc.latest_provider,
+                "latestModel": doc.latest_model,
+                "computerUseRoles": doc.computer_use_roles,
                 "secretRedactionApplied": doc.secret_redaction_applied,
             });
             out.push_str(&header.to_string());
@@ -229,18 +315,72 @@ fn render_markdown_export(doc: &ExportDocument) -> String {
     writeln!(out).unwrap();
     writeln!(out, "- **Session ID**: `{}`", doc.session_id).unwrap();
     writeln!(out, "- **Workspace**: `{}`", doc.cwd).unwrap();
-    writeln!(
-        out,
-        "- **Provider**: `{}`",
-        doc.provider.as_deref().unwrap_or("none")
-    )
-    .unwrap();
-    writeln!(
-        out,
-        "- **Model**: `{}`",
-        doc.model.as_deref().unwrap_or("unconfigured")
-    )
-    .unwrap();
+    let prov_changed = doc.initial_provider.is_some()
+        && doc.latest_provider.is_some()
+        && doc.initial_provider != doc.latest_provider;
+    let model_changed = doc.initial_model.is_some()
+        && doc.latest_model.is_some()
+        && doc.initial_model != doc.latest_model;
+    if prov_changed {
+        writeln!(
+            out,
+            "- **Provider (Initial -> Latest)**: `{}` -> `{}`",
+            doc.initial_provider.as_deref().unwrap_or("none"),
+            doc.latest_provider.as_deref().unwrap_or("none")
+        )
+        .unwrap();
+    } else {
+        writeln!(
+            out,
+            "- **Latest Provider**: `{}`",
+            doc.provider.as_deref().unwrap_or("none")
+        )
+        .unwrap();
+    }
+    if model_changed {
+        writeln!(
+            out,
+            "- **Model (Initial -> Latest)**: `{}` -> `{}` (per-turn attribution below)",
+            doc.initial_model.as_deref().unwrap_or("unconfigured"),
+            doc.latest_model.as_deref().unwrap_or("unconfigured")
+        )
+        .unwrap();
+    } else {
+        writeln!(
+            out,
+            "- **Latest Model**: `{}`",
+            doc.model.as_deref().unwrap_or("unconfigured")
+        )
+        .unwrap();
+    }
+    if let Some(ref cu) = doc.computer_use_roles {
+        let fmt_role = |r: &ComputerUseExportRoleMeta| {
+            format!(
+                "{} ({})",
+                r.model,
+                r.provider.as_deref().unwrap_or("session")
+            )
+        };
+        writeln!(
+            out,
+            "- **Computer Use Roles**: Worker=`{}` | Grounder=`{}` | Reflection=`{}` | Coords=`{}` | Qualification=`{}`",
+            cu.worker
+                .as_ref()
+                .map(fmt_role)
+                .unwrap_or_else(|| "unconfigured".into()),
+            cu.grounder
+                .as_ref()
+                .map(fmt_role)
+                .unwrap_or_else(|| "unconfigured".into()),
+            cu.reflection
+                .as_ref()
+                .map(fmt_role)
+                .unwrap_or_else(|| "shared/disabled".into()),
+            cu.coordinate_convention,
+            cu.qualification_status
+        )
+        .unwrap();
+    }
     writeln!(out, "- **Exported At**: `{}`", doc.exported_at).unwrap();
     writeln!(
         out,
@@ -273,7 +413,13 @@ fn render_markdown_export(doc: &ExportDocument) -> String {
                         writeln!(out).unwrap();
                     }
                     "assistant" => {
-                        writeln!(out, "## Assistant ({})", entry.timestamp).unwrap();
+                        let attr = match (entry.provider.as_deref(), entry.model.as_deref()) {
+                            (Some(p), Some(m)) => format!(" [{p} / `{m}`]"),
+                            (None, Some(m)) => format!(" [`{m}`]"),
+                            (Some(p), None) => format!(" [{p}]"),
+                            (None, None) => String::new(),
+                        };
+                        writeln!(out, "## Assistant ({}){attr}", entry.timestamp).unwrap();
                         writeln!(out).unwrap();
                         writeln!(out, "{}", entry.content).unwrap();
                         writeln!(out).unwrap();
@@ -356,6 +502,27 @@ fn render_markdown_export(doc: &ExportDocument) -> String {
                                 writeln!(out, "\n```diff\n{diff}\n```\n").unwrap();
                             }
                         }
+                        SemanticEvent::ToolProgress {
+                            tool_use_id,
+                            summary,
+                            detail_line,
+                        } => {
+                            if let Some(detail) = detail_line {
+                                writeln!(
+                                    out,
+                                    "- `[{}] Progress ({})`: {} — {}",
+                                    entry.timestamp, tool_use_id, summary, detail
+                                )
+                                .unwrap();
+                            } else {
+                                writeln!(
+                                    out,
+                                    "- `[{}] Progress ({})`: {}",
+                                    entry.timestamp, tool_use_id, summary
+                                )
+                                .unwrap();
+                            }
+                        }
                         _ => {
                             writeln!(out, "- `[{}] Event`: `{}`", entry.timestamp, entry.content)
                                 .unwrap();
@@ -389,4 +556,136 @@ pub fn write_export_file(
     std::fs::write(&resolved, &artifact.content)
         .map_err(|e| format!("Failed to write export: {e}"))?;
     Ok((resolved, artifact))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::AgentSessionRuntime;
+    use soteria_security::trust::TrustMode;
+    use soteria_storage::{
+        ComputerUseConfig, ComputerUseQualificationRecord, ComputerUseQualificationStatus,
+        ComputerUseRoleConfig, CoordinateConvention, StorageDb,
+    };
+
+    #[test]
+    fn export_preserves_per_turn_model_after_switch_and_tool_progress() {
+        let root = std::env::temp_dir().join(format!("soteria-export-{}", uuid::Uuid::new_v4()));
+        let ws = root.join("ws");
+        let cfg = root.join("cfg");
+        std::fs::create_dir_all(&ws).unwrap();
+        let db = StorageDb::open_in_dir(&cfg).unwrap();
+        let rt = AgentSessionRuntime::new(db);
+        let session = rt.create_session(&ws, TrustMode::ReadOnly, None).unwrap();
+        let storage = session.storage();
+
+        storage
+            .append_message_with_meta(
+                &session.session_id,
+                "m1",
+                "user",
+                "first prompt",
+                None,
+                Some("nvidia"),
+                Some("nvidia/nemotron-3-ultra-550b-a55b"),
+            )
+            .unwrap();
+        storage
+            .append_message_with_meta(
+                &session.session_id,
+                "m2",
+                "assistant",
+                "first answer",
+                None,
+                Some("nvidia"),
+                Some("nvidia/nemotron-3-ultra-550b-a55b"),
+            )
+            .unwrap();
+        storage
+            .append_message_with_meta(
+                &session.session_id,
+                "m3",
+                "assistant",
+                "second answer",
+                None,
+                Some("nvidia"),
+                Some("google/gemma-3-12b-it"),
+            )
+            .unwrap();
+        storage
+            .append_semantic_event(
+                &session.session_id,
+                &SemanticEvent::ToolProgress {
+                    tool_use_id: "cu-1".into(),
+                    summary: "Step 1: ground(click_at)".into(),
+                    detail_line: Some("target=(668, 344) [0..1000]".into()),
+                },
+            )
+            .unwrap();
+        session
+            .save_computer_use_config(&ComputerUseConfig {
+                worker: Some(ComputerUseRoleConfig {
+                    profile_id: Some("p-cu".into()),
+                    provider_kind: Some("nvidia".into()),
+                    endpoint: Some("https://integrate.api.nvidia.com/v1".into()),
+                    model: "moonshotai/kimi-k2.5".into(),
+                }),
+                grounding: Some(ComputerUseRoleConfig {
+                    profile_id: Some("p-cu".into()),
+                    provider_kind: Some("nvidia".into()),
+                    endpoint: Some("https://integrate.api.nvidia.com/v1".into()),
+                    model: "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning".into(),
+                }),
+                reflection: None,
+                code_agent: None,
+                grounding_width: 1440,
+                grounding_height: 936,
+                coordinate_convention: CoordinateConvention::Normalized1000,
+                max_steps: 15,
+                max_trajectory_length: 4,
+                enable_reflection: true,
+                enable_code_agent: false,
+                qualification: Some(ComputerUseQualificationRecord {
+                    status: ComputerUseQualificationStatus::Qualified,
+                    notes: vec!["1.2px mean error".into()],
+                    ..Default::default()
+                }),
+            })
+            .unwrap();
+        let forked = rt.create_session(&ws, TrustMode::ReadOnly, None).unwrap();
+        storage
+            .fork_session_messages(&session.session_id, &forked.session_id)
+            .unwrap();
+        let forked_msgs = storage.load_messages(&forked.session_id).unwrap();
+        assert_eq!(
+            forked_msgs[1].model.as_deref(),
+            Some("nvidia/nemotron-3-ultra-550b-a55b")
+        );
+
+        let md = export_session_transcript(&session, ExportFormat::Markdown).unwrap();
+        assert!(md.content.contains(
+            "**Model (Initial -> Latest)**: `nvidia/nemotron-3-ultra-550b-a55b` -> `google/gemma-3-12b-it`"
+        ));
+        assert!(
+            md.content
+                .contains("[nvidia / `nvidia/nemotron-3-ultra-550b-a55b`]")
+        );
+        assert!(md.content.contains("[nvidia / `google/gemma-3-12b-it`]"));
+        assert!(md.content.contains("Progress (cu-1)"));
+        assert!(md.content.contains("moonshotai/kimi-k2.5"));
+        assert!(md.content.contains("Normalized1000"));
+
+        let json = export_session_transcript(&session, ExportFormat::Json).unwrap();
+        let parsed: ExportDocument = serde_json::from_str(&json.content).unwrap();
+        assert_eq!(
+            parsed.initial_model.as_deref(),
+            Some("nvidia/nemotron-3-ultra-550b-a55b")
+        );
+        assert_eq!(
+            parsed.latest_model.as_deref(),
+            Some("google/gemma-3-12b-it")
+        );
+        assert!(parsed.computer_use_roles.is_some());
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

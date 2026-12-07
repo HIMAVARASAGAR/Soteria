@@ -6,8 +6,9 @@
 
 use async_trait::async_trait;
 use soteria_agent_s::{
-    AgentS3, AgentSConfig, BehaviorNarrator, ComparativeJudge, GroundedCommand, GroundingConfig,
-    MockComputerEnvironment, MouseButton, TrajectorySummary, TrustOnlyApprover,
+    AgentS3, AgentSConfig, BehaviorNarrator, ComparativeJudge, CoordinateConvention,
+    GroundedCommand, GroundingConfig, MockComputerEnvironment, MouseButton, TrajectorySummary,
+    TrustOnlyApprover,
 };
 use soteria_providers::{
     ProviderAdapter, ProviderChatRequest, ProviderError, ProviderKind, ProviderMessage, StreamChunk,
@@ -133,15 +134,18 @@ async fn agent_s3_executes_code_agent_reflection_grounding_and_format_retry() {
 
     let cfg = AgentSConfig {
         worker_model: "gpt-4o".into(),
+        reflection_model: None,
         grounding_cfg: GroundingConfig {
             width: 1000,
             height: 1000,
             model: "ui-tars-1.5-7b".into(),
+            convention: CoordinateConvention::Normalized1000,
         },
         max_steps: 6,
         max_trajectory_length: 8,
         enable_reflection: true,
         code_agent_budget: 5,
+        verify_outcome_with_llm: false,
     };
     let mut agent = AgentS3::new(cfg.clone(), &env);
     let report = agent
@@ -317,15 +321,18 @@ async fn agent_s3_rejects_premature_done_and_streams_progress() {
     };
     let cfg = AgentSConfig {
         worker_model: "gpt-4o".into(),
+        reflection_model: None,
         grounding_cfg: GroundingConfig {
             width: 0,
             height: 0,
             model: "gpt-4o".into(),
+            convention: CoordinateConvention::Auto,
         },
         max_steps: 5,
         max_trajectory_length: 4,
         enable_reflection: true,
         code_agent_budget: 5,
+        verify_outcome_with_llm: false,
     };
     let mut agent = AgentS3::new(cfg, &env);
     let (tx, mut rx) = mpsc::unbounded_channel();
@@ -359,4 +366,140 @@ async fn agent_s3_rejects_premature_done_and_streams_progress() {
             .any(|p| p.summary.contains("rejected premature Done")),
         "Expected premature Done progress notification: {progress:?}"
     );
+}
+
+#[tokio::test]
+async fn agent_s3_rejects_done_when_reflection_reports_deviation_and_propagates_cancel() {
+    struct DeviationThenCompleteProvider {
+        step: Mutex<usize>,
+    }
+    #[async_trait]
+    impl ProviderAdapter for DeviationThenCompleteProvider {
+        fn kind(&self) -> ProviderKind {
+            ProviderKind::OpenAiCompatible
+        }
+        fn model(&self) -> &str {
+            "worker-test"
+        }
+        async fn stream_chat(
+            &self,
+            req: ProviderChatRequest,
+            tx: mpsc::Sender<StreamChunk>,
+            _cancel: CancellationToken,
+        ) -> Result<(), ProviderError> {
+            let sys = req
+                .messages
+                .first()
+                .and_then(|m| match m {
+                    ProviderMessage::System { content } => Some(content.as_str()),
+                    _ => None,
+                })
+                .unwrap_or("");
+            let last_text = req
+                .messages
+                .last()
+                .map(|m| match m {
+                    ProviderMessage::User { content }
+                    | ProviderMessage::UserMultimodal { content, .. } => content.as_str(),
+                    _ => "",
+                })
+                .unwrap_or("");
+            let reply = {
+                let mut s = self.step.lock().unwrap();
+                if sys.contains("reflect on the trajectory") {
+                    if last_text.contains("agent.open") {
+                        "The agent landed on a GitHub page instead of Google search results. Not yet complete.".into()
+                    } else {
+                        "Task completed cleanly.".into()
+                    }
+                } else {
+                    *s += 1;
+                    match *s {
+                        1 => "```python\nagent.open(\"Google Chrome\")\n```".into(),
+                        2 => "```python\nagent.done()\n```".into(),
+                        3 => {
+                            assert!(
+                                last_text.contains("unresolved gaps")
+                                    || last_text.contains("RECOVERY GUIDANCE")
+                            );
+                            "```python\nagent.hotkey([\"command\", \"l\"])\n```".into()
+                        }
+                        _ => "```python\nagent.done()\n```".into(),
+                    }
+                }
+            };
+            let _ = tx.send(StreamChunk::TextDelta(reply)).await;
+            let _ = tx
+                .send(StreamChunk::Done {
+                    finish_reason: "stop".into(),
+                })
+                .await;
+            Ok(())
+        }
+    }
+
+    let env = MockComputerEnvironment::new("darwin", 1920, 1080, false);
+    let provider = DeviationThenCompleteProvider {
+        step: Mutex::new(0),
+    };
+    let approver = TrustOnlyApprover {
+        trust_mode: TrustMode::Trusted,
+    };
+    let cfg = AgentSConfig {
+        worker_model: "worker-test".into(),
+        reflection_model: Some("refl-test".into()),
+        grounding_cfg: GroundingConfig {
+            width: 0,
+            height: 0,
+            model: "grounder-test".into(),
+            convention: CoordinateConvention::Normalized1000,
+        },
+        max_steps: 6,
+        max_trajectory_length: 4,
+        enable_reflection: true,
+        code_agent_budget: 5,
+        verify_outcome_with_llm: false,
+    };
+    let mut agent = AgentS3::new(cfg, &env);
+    let report = agent
+        .run_task_with_roles(
+            "Search Google for Soteria",
+            &provider,
+            &provider,
+            &provider,
+            &env,
+            &approver,
+            CancellationToken::new(),
+            None,
+        )
+        .await
+        .expect("Should recover from deviated Done");
+    assert_eq!(report.completion_status, "DONE");
+    assert_eq!(report.telemetry.worker_model, "worker-test");
+    assert_eq!(report.telemetry.grounding_model, "grounder-test");
+    assert_eq!(report.telemetry.reflection_model, "refl-test");
+    assert_eq!(report.steps.len(), 3);
+
+    // Pre-cancelled grounding must return `Request cancelled` without `"Grounding retry failed"`.
+    let pre_cancel = CancellationToken::new();
+    pre_cancel.cancel();
+    let cancel_err = soteria_agent_s::ground_element_coords_with_telemetry(
+        &provider,
+        &GroundingConfig {
+            width: 0,
+            height: 0,
+            model: "grounder-test".into(),
+            convention: CoordinateConvention::Auto,
+        },
+        "The search bar",
+        &soteria_agent_s::Observation {
+            screenshot_png: vec![],
+            width: 1440,
+            height: 936,
+        },
+        pre_cancel,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(cancel_err, "Request cancelled");
 }

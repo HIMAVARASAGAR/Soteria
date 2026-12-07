@@ -12,8 +12,14 @@ pub mod memory;
 pub mod shadow_interface;
 pub mod worker;
 
-pub use aci::{AciAction, GroundedCommand, GroundingConfig, MouseButton, parse_action_call};
-pub use agent_s::{AgentS3, AgentSConfig, AgentSProgress, AgentSRunReport, AgentSStepRecord};
+pub use aci::{
+    AciAction, CoordinateConvention, GroundedCommand, GroundingConfig, GroundingTelemetry,
+    MouseButton, extract_grounding_coords_with_convention, ground_element_coords_with_telemetry,
+    parse_action_call,
+};
+pub use agent_s::{
+    AgentS3, AgentSConfig, AgentSProgress, AgentSRunReport, AgentSStepRecord, AgentSTelemetry,
+};
 pub use bbon::{BehaviorNarrator, ComparativeJudge, FactCaption, TrajectorySummary};
 pub use code_agent::{CodeAgent, CodeAgentResult};
 pub use desktop_env::{
@@ -27,4 +33,4 @@ pub use knowledge::{
 pub use shadow_interface::{
     ShadowInterfaceVariant, select_best_variant, validate_split_disjointness,
 };
-pub use worker::{Worker, WorkerStepInfo};
+pub use worker::{Worker, WorkerStepInfo, WorkerStepTelemetry};
