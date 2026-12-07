@@ -65,6 +65,30 @@ impl AnthropicAdapter {
                 ProviderMessage::User { content } => {
                     messages.push(json!({ "role": "user", "content": content }));
                 }
+                ProviderMessage::UserMultimodal {
+                    content,
+                    images,
+                    put_text_last,
+                } => {
+                    let mut blocks: Vec<Value> = Vec::new();
+                    if !*put_text_last {
+                        blocks.push(json!({ "type": "text", "text": content }));
+                    }
+                    for img in images {
+                        blocks.push(json!({
+                            "type": "image",
+                            "source": {
+                                "type": "base64",
+                                "media_type": img.media_type,
+                                "data": img.base64_data,
+                            }
+                        }));
+                    }
+                    if *put_text_last {
+                        blocks.push(json!({ "type": "text", "text": content }));
+                    }
+                    messages.push(json!({ "role": "user", "content": blocks }));
+                }
                 ProviderMessage::Assistant {
                     content,
                     tool_calls,

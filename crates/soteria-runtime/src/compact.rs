@@ -39,7 +39,8 @@ pub fn compact_conversation_history(
         let items: Vec<MemoryIngestItem> = older
             .iter()
             .filter_map(|m| match m {
-                ProviderMessage::User { content } => Some(MemoryIngestItem {
+                ProviderMessage::User { content }
+                | ProviderMessage::UserMultimodal { content, .. } => Some(MemoryIngestItem {
                     id: Uuid::new_v4().to_string(),
                     timestamp: now.clone(),
                     role: "user".into(),
@@ -71,7 +72,7 @@ pub fn compact_conversation_history(
     let mut summary_bullets: Vec<String> = Vec::new();
     for m in &older {
         match m {
-            ProviderMessage::User { content } => {
+            ProviderMessage::User { content } | ProviderMessage::UserMultimodal { content, .. } => {
                 let line: String = content
                     .lines()
                     .next()
@@ -129,6 +130,12 @@ pub fn estimate_message_tokens(msg: &ProviderMessage) -> u64 {
     match msg {
         ProviderMessage::System { content } | ProviderMessage::User { content } => {
             estimate_text_tokens(content) + 4
+        }
+        ProviderMessage::UserMultimodal {
+            content, images, ..
+        } => {
+            // 1105 image tokens heuristic per high-detail image + text estimate
+            estimate_text_tokens(content) + (images.len() as u64 * 1105) + 4
         }
         ProviderMessage::Assistant {
             content,

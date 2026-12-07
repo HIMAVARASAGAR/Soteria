@@ -18,7 +18,7 @@ pub use gemini::GeminiAdapter;
 pub use openai::OpenAiCompatibleAdapter;
 pub use sanitize::{ThinkTagFilter, normalize_tool_arguments};
 pub use types::{
-    ProviderAdapter, ProviderChatRequest, ProviderError, ProviderKind, ProviderMessage,
-    ProviderToolSpec, ResolvedProviderConfig, StreamChunk, TokenUsage, ToolCallItem,
-    build_provider_adapter, discover_models,
+    ProviderAdapter, ProviderChatRequest, ProviderError, ProviderImageInput, ProviderKind,
+    ProviderMessage, ProviderToolSpec, ResolvedProviderConfig, StreamChunk, TokenUsage,
+    ToolCallItem, build_provider_adapter, discover_models,
 };

@@ -68,6 +68,30 @@ impl OpenAiCompatibleAdapter {
                 ProviderMessage::User { content } => {
                     json!({ "role": "user", "content": content })
                 }
+                ProviderMessage::UserMultimodal {
+                    content,
+                    images,
+                    put_text_last,
+                } => {
+                    let mut parts: Vec<Value> = Vec::new();
+                    if !*put_text_last {
+                        parts.push(json!({ "type": "text", "text": content }));
+                    }
+                    for img in images {
+                        let detail = img.detail.as_deref().unwrap_or("high");
+                        parts.push(json!({
+                            "type": "image_url",
+                            "image_url": {
+                                "url": format!("data:{};base64,{}", img.media_type, img.base64_data),
+                                "detail": detail,
+                            }
+                        }));
+                    }
+                    if *put_text_last {
+                        parts.push(json!({ "type": "text", "text": content }));
+                    }
+                    json!({ "role": "user", "content": parts })
+                }
                 ProviderMessage::Assistant {
                     content,
                     tool_calls,

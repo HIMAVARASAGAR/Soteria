@@ -80,6 +80,13 @@ pub struct RuntimeSession {
     events_tx: broadcast::Sender<RuntimeEvent>,
 }
 
+fn which_exists(bin: &str) -> bool {
+    let Some(paths) = std::env::var_os("PATH") else {
+        return false;
+    };
+    std::env::split_paths(&paths).any(|dir| dir.join(bin).is_file())
+}
+
 pub(crate) fn route_key(provider: &dyn ProviderAdapter, profile: Option<&str>) -> String {
     use sha2::{Digest, Sha256};
     let endpoint = provider.endpoint().unwrap_or("").trim_end_matches('/');
@@ -389,8 +396,126 @@ impl RuntimeSession {
 
     pub fn all_tool_specs(&self) -> Vec<ProviderToolSpec> {
         let mut specs = self.tools.specs();
+        specs.push(ProviderToolSpec {
+            name: "ComputerUse".into(),
+            description: "Execute an Agent-S3 desktop GUI + CodeAgent computer-use task (requires Trusted mode and vision-capable provider).".into(),
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "instruction": { "type": "string", "description": "Task goal for the Agent-S3 computer-use agent." },
+                    "max_steps": { "type": "integer", "description": "Maximum GUI/code steps (1-25)." },
+                    "enable_code_agent": { "type": "boolean", "description": "Allow CodeAgent Python/Bash execution." }
+                },
+                "required": ["instruction"]
+            }),
+        });
         specs.extend(self.mcp.connected_tool_specs());
         specs
+    }
+
+    pub fn computer_use_status_report(&self) -> String {
+        let diag = self.diagnostics();
+        let cap_bin = if cfg!(target_os = "macos") {
+            "screencapture"
+        } else {
+            "scrot"
+        };
+        let has_capture = which_exists(cap_bin);
+        let has_tesseract = which_exists("tesseract");
+        let has_python3 = which_exists("python3");
+        let has_pyautogui = if has_python3 {
+            std::process::Command::new("python3")
+                .env_clear()
+                .envs(soteria_security::child_env::child_environment())
+                .args(["-c", "import pyautogui"])
+                .output()
+                .is_ok_and(|o| o.status.success())
+        } else {
+            false
+        };
+        format!(
+            "Agent-S Computer Use (Soteria Agent-S3)\nOS: {} | Trust: {:?}\nActive provider/model: {} / {}\nHost capture ({}): {} | OCR (tesseract): {} | Python3: {} | PyAutoGUI HID: {}\nNote: Requires Trusted workspace permission and a vision-capable provider or grounding endpoint.",
+            std::env::consts::OS,
+            self.trust_mode(),
+            self.provider_label().as_deref().unwrap_or("unconfigured"),
+            diag.model.as_deref().unwrap_or("unconfigured"),
+            if cfg!(target_os = "macos") {
+                "screencapture"
+            } else {
+                "scrot"
+            },
+            if has_capture { "available" } else { "missing" },
+            if has_tesseract {
+                "available"
+            } else {
+                "missing"
+            },
+            if has_python3 { "available" } else { "missing" },
+            if has_pyautogui {
+                "available"
+            } else {
+                "missing"
+            },
+        )
+    }
+
+    pub async fn run_computer_use_task(
+        &self,
+        instruction: &str,
+        max_steps: usize,
+        enable_code_agent: bool,
+        cancel: CancellationToken,
+    ) -> Result<soteria_agent_s::AgentSRunReport, String> {
+        let (provider, model) = {
+            let p = self
+                .provider
+                .lock()
+                .expect("provider mutex")
+                .as_ref()
+                .cloned()
+                .ok_or_else(|| ProviderError::Unconfigured.to_string())?;
+            let m = self
+                .inner
+                .lock()
+                .expect("session mutex")
+                .model
+                .clone()
+                .unwrap_or_else(|| p.model().to_string());
+            (p, m)
+        };
+        if self.trust_mode() != TrustMode::Trusted {
+            return Err(
+                "ComputerUse / Agent-S requires Trusted workspace permission (/security trust)."
+                    .into(),
+            );
+        }
+        let env = soteria_agent_s::HostDesktopEnvironment::probe(&self.cwd, enable_code_agent);
+        let cfg = soteria_agent_s::AgentSConfig {
+            worker_model: model.clone(),
+            grounding_cfg: soteria_agent_s::GroundingConfig {
+                width: 1920,
+                height: 1080,
+                model: std::env::var("SOTERIA_GROUNDING_MODEL").unwrap_or(model),
+            },
+            max_steps: max_steps.clamp(1, 25),
+            max_trajectory_length: 8,
+            enable_reflection: true,
+            code_agent_budget: 20,
+        };
+        let mut agent = soteria_agent_s::AgentS3::new(cfg, &env);
+        let approver = soteria_agent_s::TrustOnlyApprover {
+            trust_mode: self.trust_mode(),
+        };
+        agent
+            .run_task(
+                instruction,
+                provider.as_ref(),
+                provider.as_ref(),
+                &env,
+                &approver,
+                cancel,
+            )
+            .await
     }
 
     pub fn rename_current_session(&self, title: &str) -> Result<String, String> {
@@ -666,7 +791,8 @@ impl RuntimeSession {
                         preview: format!("{} bytes", content.len()),
                     });
                 }
-                ProviderMessage::User { content } => {
+                ProviderMessage::User { content }
+                | ProviderMessage::UserMultimodal { content, .. } => {
                     let t = estimate_text_tokens(content) + 4;
                     details.push(ContextContributorDetail {
                         label: format!("User message #{}", idx + 1),
@@ -773,7 +899,9 @@ impl RuntimeSession {
         let mut result_tokens = 0u64;
         for m in &g.messages {
             match m {
-                ProviderMessage::System { content } | ProviderMessage::User { content } => {
+                ProviderMessage::System { content }
+                | ProviderMessage::User { content }
+                | ProviderMessage::UserMultimodal { content, .. } => {
                     conv_tokens += estimate_text_tokens(content) + 4;
                 }
                 ProviderMessage::Assistant {
@@ -1463,6 +1591,75 @@ impl RuntimeSession {
                                     )
                                     .await;
                                 (res.output, res.is_error, res.summary)
+                            }
+                        }
+                    } else if tc.name.eq_ignore_ascii_case("ComputerUse") {
+                        let allowed = self
+                            .authorize_tool_call(
+                                "ComputerUse",
+                                false,
+                                None,
+                                &tc.id,
+                                &tc.arguments,
+                                &cancel,
+                            )
+                            .await?;
+                        match allowed {
+                            Err(msg) => {
+                                self.emit_semantic(SemanticEvent::ToolFailed {
+                                    tool_use_id: tc.id.clone(),
+                                    error: msg.clone(),
+                                });
+                                (msg, true, "Denied by policy".into())
+                            }
+                            Ok(()) => {
+                                let instr = tc
+                                    .arguments
+                                    .get("instruction")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("");
+                                let steps =
+                                    tc.arguments
+                                        .get("max_steps")
+                                        .and_then(|v| v.as_u64())
+                                        .unwrap_or(10) as usize;
+                                let enable_code = tc
+                                    .arguments
+                                    .get("enable_code_agent")
+                                    .and_then(|v| v.as_bool())
+                                    .unwrap_or(true);
+                                match self
+                                    .run_computer_use_task(
+                                        instr,
+                                        steps,
+                                        enable_code,
+                                        cancel.clone(),
+                                    )
+                                    .await
+                                {
+                                    Ok(rep) => {
+                                        let summary = format!(
+                                            "ComputerUse {} ({} step(s))",
+                                            rep.completion_status,
+                                            rep.steps.len()
+                                        );
+                                        let body = serde_json::to_string_pretty(&rep)
+                                            .unwrap_or_else(|_| summary.clone());
+                                        self.emit_semantic(SemanticEvent::ToolCompleted {
+                                            tool_use_id: tc.id.clone(),
+                                            tool_name: Some("ComputerUse".into()),
+                                            summary: Some(summary.clone()),
+                                        });
+                                        (body, false, summary)
+                                    }
+                                    Err(err) => {
+                                        self.emit_semantic(SemanticEvent::ToolFailed {
+                                            tool_use_id: tc.id.clone(),
+                                            error: err.clone(),
+                                        });
+                                        (err, true, "ComputerUse error".into())
+                                    }
+                                }
                             }
                         }
                     } else if let Some((server_name, mcp_tool, is_read_only)) =

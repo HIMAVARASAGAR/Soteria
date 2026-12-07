@@ -235,6 +235,14 @@ pub struct ToolCallItem {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProviderImageInput {
+    pub media_type: String,
+    pub base64_data: String,
+    #[serde(default)]
+    pub detail: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "role", rename_all = "snake_case")]
 pub enum ProviderMessage {
     System {
@@ -242,6 +250,12 @@ pub enum ProviderMessage {
     },
     User {
         content: String,
+    },
+    UserMultimodal {
+        content: String,
+        images: Vec<ProviderImageInput>,
+        #[serde(default)]
+        put_text_last: bool,
     },
     Assistant {
         content: Option<String>,

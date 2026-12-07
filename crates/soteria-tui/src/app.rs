@@ -228,7 +228,9 @@ fn conversation_transcript(session: &RuntimeSession) -> Vec<TranscriptItem> {
         .messages()
         .into_iter()
         .filter_map(|message| match message {
-            ProviderMessage::User { content } => Some(TranscriptItem::User { text: content }),
+            ProviderMessage::User { content } | ProviderMessage::UserMultimodal { content, .. } => {
+                Some(TranscriptItem::User { text: content })
+            }
             ProviderMessage::Assistant {
                 content: Some(text),
                 ..
@@ -1978,6 +1980,58 @@ fn handle_composer_submit(
             }
             CommandId::Connectors => {
                 handle_connectors_command(state, session, args);
+            }
+            CommandId::ComputerUse => {
+                let trimmed = args.trim();
+                if trimmed.is_empty() || trimmed == "status" {
+                    state.transcript.push(TranscriptItem::SystemNotice {
+                        text: session.computer_use_status_report(),
+                        is_error: false,
+                    });
+                } else {
+                    let instr = trimmed
+                        .strip_prefix("run ")
+                        .unwrap_or(trimmed)
+                        .trim()
+                        .to_string();
+                    if instr.is_empty() {
+                        state.transcript.push(TranscriptItem::SystemNotice {
+                            text: "Usage: /computer-use [status|run <instruction>]".into(),
+                            is_error: true,
+                        });
+                    } else {
+                        let s = session.clone();
+                        let notice_tx = state.notice_tx.clone();
+                        state.transcript.push(TranscriptItem::SystemNotice {
+                            text: format!("Starting Agent-S3 task: {instr}"),
+                            is_error: false,
+                        });
+                        tokio::spawn(async move {
+                            let res = s
+                                .run_computer_use_task(
+                                    &instr,
+                                    12,
+                                    true,
+                                    tokio_util::sync::CancellationToken::new(),
+                                )
+                                .await;
+                            let (msg, is_err) = match res {
+                                Ok(rep) => (
+                                    format!(
+                                        "Agent-S3 completed ({}) in {} step(s).",
+                                        rep.completion_status,
+                                        rep.steps.len()
+                                    ),
+                                    false,
+                                ),
+                                Err(e) => (format!("Agent-S3 failed: {e}"), true),
+                            };
+                            if let Some(tx) = notice_tx {
+                                let _ = tx.send((msg, is_err));
+                            }
+                        });
+                    }
+                }
             }
         }
         return false;

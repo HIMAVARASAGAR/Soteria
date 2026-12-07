@@ -1,0 +1,408 @@
+//! Multimodal GUI Worker with trajectory reflection, image/turn flushing,
+//! formatted retry validation, and CodeAgent result re-injection
+//! derived from `gui_agents/s3/agents/worker.py`.
+
+use crate::aci::{
+    AciAction, GroundedCommand, GroundingConfig, parse_action_call, resolve_grounded_command,
+};
+use crate::code_agent::{CodeAgent, CodeAgentResult};
+use crate::desktop_env::{ActionApprover, ComputerEnvironment, Observation};
+use crate::formatters::{
+    FormatChecker, call_llm_formatted, call_llm_once, parse_code_from_string, single_action_check,
+    split_thinking_response,
+};
+use crate::memory::{REFLECTION_ON_TRAJECTORY, construct_simple_worker_procedural_memory};
+use base64::Engine as _;
+use serde::{Deserialize, Serialize};
+use soteria_providers::{
+    ProviderAdapter, ProviderImageInput, ProviderKind, ProviderMessage, Reasoning,
+};
+use tokio_util::sync::CancellationToken;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkerStepInfo {
+    pub step_index: usize,
+    pub plan: String,
+    pub plan_code: String,
+    pub action: AciAction,
+    pub grounded: GroundedCommand,
+    pub reflection: Option<String>,
+    pub reflection_thoughts: Option<String>,
+    pub code_agent_output: Option<CodeAgentResult>,
+}
+
+/// Flushes message history respecting `max_trajectory_length` (`worker.py:flush_messages`).
+/// For long-context multimodal APIs (`OpenAiCompatible`, `Anthropic`, `Gemini`), keeps text turns and
+/// drops images beyond the `max_trajectory_length` most recent images; otherwise drops oldest pairs.
+pub fn flush_messages(
+    messages: &mut Vec<ProviderMessage>,
+    keep_images_only: bool,
+    max_trajectory_length: usize,
+) {
+    if max_trajectory_length == 0 {
+        return;
+    }
+    if keep_images_only {
+        let mut seen_images = 0usize;
+        for msg in messages.iter_mut().rev() {
+            if let ProviderMessage::UserMultimodal { images, .. } = msg
+                && !images.is_empty()
+            {
+                if seen_images >= max_trajectory_length {
+                    images.clear();
+                } else {
+                    seen_images += images.len();
+                }
+            }
+        }
+    } else {
+        while messages.len() > 2 * max_trajectory_length + 1 {
+            if messages.len() > 2 {
+                messages.remove(1);
+                messages.remove(1);
+            } else {
+                break;
+            }
+        }
+    }
+}
+
+pub struct Worker {
+    pub platform: String,
+    pub model: String,
+    pub grounding_cfg: GroundingConfig,
+    pub max_trajectory_length: usize,
+    pub enable_reflection: bool,
+    pub code_agent_budget: usize,
+    pub generator_messages: Vec<ProviderMessage>,
+    pub reflection_messages: Vec<ProviderMessage>,
+    pub worker_history: Vec<String>,
+    pub reflections: Vec<String>,
+    pub notes: Vec<String>,
+    pub last_code_agent_result: Option<CodeAgentResult>,
+    pub turn_count: usize,
+    base_worker_sys_prompt: String,
+}
+
+impl Worker {
+    pub fn new(
+        platform: impl Into<String>,
+        model: impl Into<String>,
+        grounding_cfg: GroundingConfig,
+        max_trajectory_length: usize,
+        enable_reflection: bool,
+        code_agent_budget: usize,
+        code_enabled: bool,
+    ) -> Self {
+        let platform = platform.into();
+        let mut skipped = Vec::new();
+        if platform != "linux" {
+            skipped.push("set_cell_values");
+        }
+        if !code_enabled {
+            skipped.push("call_code_agent");
+        }
+        let sys_prompt = construct_simple_worker_procedural_memory(&platform, &skipped);
+        let mut worker = Self {
+            platform,
+            model: model.into(),
+            grounding_cfg,
+            max_trajectory_length,
+            enable_reflection,
+            code_agent_budget,
+            generator_messages: Vec::new(),
+            reflection_messages: Vec::new(),
+            worker_history: Vec::new(),
+            reflections: Vec::new(),
+            notes: Vec::new(),
+            last_code_agent_result: None,
+            turn_count: 0,
+            base_worker_sys_prompt: sys_prompt,
+        };
+        worker.reset();
+        worker
+    }
+
+    pub fn reset(&mut self) {
+        self.generator_messages = vec![ProviderMessage::System {
+            content: self.base_worker_sys_prompt.clone(),
+        }];
+        self.reflection_messages = vec![ProviderMessage::System {
+            content: REFLECTION_ON_TRAJECTORY.into(),
+        }];
+        self.worker_history.clear();
+        self.reflections.clear();
+        self.notes.clear();
+        self.last_code_agent_result = None;
+        self.turn_count = 0;
+    }
+
+    async fn generate_reflection(
+        &mut self,
+        instruction: &str,
+        obs: &Observation,
+        provider: &dyn ProviderAdapter,
+        cancel: CancellationToken,
+    ) -> (Option<String>, Option<String>) {
+        if !self.enable_reflection {
+            return (None, None);
+        }
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&obs.screenshot_png);
+        if self.turn_count == 0 {
+            if let Some(ProviderMessage::System { content }) = self.reflection_messages.first_mut()
+            {
+                *content = format!(
+                    "{REFLECTION_ON_TRAJECTORY}\n\nTask Description: {instruction}\nCurrent Trajectory below:\n"
+                );
+            }
+            self.reflection_messages
+                .push(ProviderMessage::UserMultimodal {
+                    content: "The initial screen is provided. No action has been taken yet.".into(),
+                    images: vec![ProviderImageInput {
+                        media_type: "image/png".into(),
+                        base64_data: b64,
+                        detail: Some("high".into()),
+                    }],
+                    put_text_last: false,
+                });
+            (None, None)
+        } else {
+            let last_plan = self.worker_history.last().cloned().unwrap_or_default();
+            self.reflection_messages
+                .push(ProviderMessage::UserMultimodal {
+                    content: last_plan,
+                    images: vec![ProviderImageInput {
+                        media_type: "image/png".into(),
+                        base64_data: b64,
+                        detail: Some("high".into()),
+                    }],
+                    put_text_last: false,
+                });
+            match call_llm_once(
+                provider,
+                &self.model,
+                self.reflection_messages.clone(),
+                Some(1024),
+                Reasoning::Default,
+                cancel,
+            )
+            .await
+            {
+                Ok(full) => {
+                    let (refl, thoughts) = split_thinking_response(&full);
+                    self.reflections.push(refl.clone());
+                    (Some(refl), (!thoughts.is_empty()).then_some(thoughts))
+                }
+                Err(_) => (None, None),
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn generate_next_action(
+        &mut self,
+        instruction: &str,
+        obs: &Observation,
+        gen_provider: &dyn ProviderAdapter,
+        grounding_provider: &dyn ProviderAdapter,
+        env: &dyn ComputerEnvironment,
+        approver: &dyn ActionApprover,
+        cancel: CancellationToken,
+    ) -> Result<WorkerStepInfo, String> {
+        if self.turn_count == 0
+            && let Some(ProviderMessage::System { content }) = self.generator_messages.first_mut()
+        {
+            *content = self
+                .base_worker_sys_prompt
+                .replace("TASK_DESCRIPTION", instruction);
+        }
+
+        let mut generator_message = if self.turn_count > 0 {
+            String::new()
+        } else {
+            "The initial screen is provided. No action has been taken yet.\n".to_string()
+        };
+
+        let (reflection, reflection_thoughts) = self
+            .generate_reflection(instruction, obs, gen_provider, cancel.clone())
+            .await;
+        if let Some(ref refl) = reflection {
+            generator_message.push_str(&format!(
+                "REFLECTION: You may use this reflection on the previous action and overall trajectory:\n{refl}\n"
+            ));
+        }
+        generator_message.push_str(&format!(
+            "\nCurrent Text Buffer = [{}]\n",
+            self.notes.join(",")
+        ));
+
+        if let Some(code_res) = self.last_code_agent_result.take() {
+            generator_message.push_str("\nCODE AGENT RESULT:\n");
+            generator_message.push_str(&format!(
+                "Task/Subtask Instruction: {}\nSteps Completed: {}\nMax Steps: {}\nCompletion Reason: {}\nSummary: {}\n",
+                code_res.task_instruction,
+                code_res.steps_executed,
+                code_res.budget,
+                code_res.completion_reason,
+                code_res.summary
+            ));
+            if !code_res.execution_history.is_empty() {
+                generator_message.push_str("Execution History:\n");
+                for step in &code_res.execution_history {
+                    generator_message.push_str(&format!("Step {}:\n{}\n", step.step, step.action));
+                }
+            }
+            generator_message.push('\n');
+        }
+
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&obs.screenshot_png);
+        self.generator_messages
+            .push(ProviderMessage::UserMultimodal {
+                content: generator_message,
+                images: vec![ProviderImageInput {
+                    media_type: "image/png".into(),
+                    base64_data: b64,
+                    detail: Some("high".into()),
+                }],
+                put_text_last: false,
+            });
+
+        let plat = self.platform.clone();
+        let checkers: Vec<FormatChecker> = vec![
+            Box::new(|resp| {
+                let s = resp.to_string();
+                Box::pin(async move { single_action_check(&s).map_err(str::to_string) })
+            }),
+            Box::new(move |resp| {
+                let code = parse_code_from_string(resp);
+                let p = plat.clone();
+                Box::pin(async move {
+                    parse_action_call(&code, &p)
+                        .map(|_| ())
+                        .map_err(|e| format!("Invalid action signature: {e}"))
+                })
+            }),
+        ];
+
+        let plan = call_llm_formatted(
+            gen_provider,
+            &self.model,
+            self.generator_messages.clone(),
+            &checkers,
+            Reasoning::Default,
+            cancel.clone(),
+        )
+        .await
+        .map_err(|e| format!("Worker LLM error: {e}"))?;
+
+        self.worker_history.push(plan.clone());
+        self.generator_messages.push(ProviderMessage::Assistant {
+            content: Some(plan.clone()),
+            tool_calls: Vec::new(),
+        });
+
+        let plan_code = parse_code_from_string(&plan);
+        let action = match parse_action_call(&plan_code, &self.platform) {
+            Ok(a) => a,
+            Err(_) => AciAction::Wait { seconds: 1.333 },
+        };
+
+        let mut code_agent_output = None;
+        let grounded = match &action {
+            AciAction::SaveToKnowledge { text } => {
+                self.notes.extend(text.clone());
+                GroundedCommand::SaveNote {
+                    notes: text.clone(),
+                }
+            }
+            AciAction::CallCodeAgent { task } => {
+                let target_task = task.as_deref().unwrap_or(instruction);
+                let ca = CodeAgent::new(&self.model, self.code_agent_budget);
+                let res = ca
+                    .execute(
+                        target_task,
+                        obs,
+                        gen_provider,
+                        env,
+                        approver,
+                        cancel.clone(),
+                    )
+                    .await?;
+                self.last_code_agent_result = Some(res.clone());
+                code_agent_output = Some(res);
+                GroundedCommand::CallCodeAgent { task: task.clone() }
+            }
+            _ => {
+                resolve_grounded_command(
+                    &action,
+                    gen_provider,
+                    &self.model,
+                    grounding_provider,
+                    &self.grounding_cfg,
+                    obs,
+                    cancel,
+                )
+                .await?
+            }
+        };
+
+        let step_index = self.turn_count;
+        self.turn_count += 1;
+
+        let long_ctx = matches!(
+            gen_provider.kind(),
+            ProviderKind::Anthropic | ProviderKind::OpenAiCompatible | ProviderKind::Gemini
+        );
+        flush_messages(
+            &mut self.generator_messages,
+            long_ctx,
+            self.max_trajectory_length,
+        );
+        flush_messages(
+            &mut self.reflection_messages,
+            long_ctx,
+            self.max_trajectory_length,
+        );
+
+        Ok(WorkerStepInfo {
+            step_index,
+            plan,
+            plan_code,
+            action,
+            grounded,
+            reflection,
+            reflection_thoughts,
+            code_agent_output,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn flush_messages_keeps_only_latest_k_images_for_long_context() {
+        let mut msgs = vec![ProviderMessage::System {
+            content: "sys".into(),
+        }];
+        for i in 0..5 {
+            msgs.push(ProviderMessage::UserMultimodal {
+                content: format!("step {i}"),
+                images: vec![ProviderImageInput {
+                    media_type: "image/png".into(),
+                    base64_data: "AA==".into(),
+                    detail: None,
+                }],
+                put_text_last: false,
+            });
+        }
+        flush_messages(&mut msgs, true, 2);
+        let with_images = msgs
+            .iter()
+            .filter(|m| matches!(m, ProviderMessage::UserMultimodal { images, .. } if !images.is_empty()))
+            .count();
+        assert_eq!(with_images, 2);
+        assert_eq!(msgs.len(), 6);
+    }
+}

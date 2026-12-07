@@ -70,6 +70,7 @@ fn local_diagnostics_run_without_credentials_or_transcript_messages() {
         ("/tasks list", "No session tasks"),
         ("/memory", "FTS5 Virtual Memory"),
         ("/agents", "Built-in orchestration"),
+        ("/computer-use status", "Agent-S Computer Use"),
     ] {
         let result = run(command, Some(&record.id));
         let text = String::from_utf8_lossy(&result.stdout);

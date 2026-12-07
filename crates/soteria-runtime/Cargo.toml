@@ -17,6 +17,7 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
 similar = { workspace = true }
+soteria-agent-s = { workspace = true }
 soteria-core = { workspace = true }
 soteria-providers = { workspace = true }
 soteria-security = { workspace = true }

@@ -1,0 +1,246 @@
+//! Behavioral integration tests for the reengineered Agent-S subsystem:
+//! - AgentS3 Worker + Reflection + CodeAgent sub-loop + Visual Grounding + Format Retry
+//! - Trust/approval fail-closed gating
+//! - BehaviorNarrator + ComparativeJudge (bBoN)
+//! - Multimodal wire payload inspection
+
+use async_trait::async_trait;
+use soteria_agent_s::{
+    AgentS3, AgentSConfig, BehaviorNarrator, ComparativeJudge, GroundedCommand, GroundingConfig,
+    MockComputerEnvironment, MouseButton, TrajectorySummary, TrustOnlyApprover,
+};
+use soteria_providers::{
+    ProviderAdapter, ProviderChatRequest, ProviderError, ProviderKind, ProviderMessage, StreamChunk,
+};
+use soteria_security::trust::TrustMode;
+use std::sync::Mutex;
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+
+struct ScriptedVisionProvider {
+    model: String,
+    calls: Mutex<Vec<ProviderChatRequest>>,
+}
+
+impl ScriptedVisionProvider {
+    fn new(model: &str) -> Self {
+        Self {
+            model: model.into(),
+            calls: Mutex::new(Vec::new()),
+        }
+    }
+}
+
+#[async_trait]
+impl ProviderAdapter for ScriptedVisionProvider {
+    fn kind(&self) -> ProviderKind {
+        ProviderKind::OpenAiCompatible
+    }
+    fn model(&self) -> &str {
+        &self.model
+    }
+    async fn stream_chat(
+        &self,
+        req: ProviderChatRequest,
+        tx: mpsc::Sender<StreamChunk>,
+        _cancel: CancellationToken,
+    ) -> Result<(), ProviderError> {
+        let idx = {
+            let mut g = self.calls.lock().unwrap();
+            let c = g.len();
+            g.push(req.clone());
+            c
+        };
+        let sys = req
+            .messages
+            .first()
+            .and_then(|m| match m {
+                ProviderMessage::System { content } => Some(content.as_str()),
+                _ => None,
+            })
+            .unwrap_or("");
+        let last_text = req
+            .messages
+            .last()
+            .map(|m| match m {
+                ProviderMessage::User { content }
+                | ProviderMessage::UserMultimodal { content, .. } => content.as_str(),
+                _ => "",
+            })
+            .unwrap_or("");
+
+        let reply = if sys.contains("Output the unique word id") {
+            "2".to_string()
+        } else if last_text.starts_with("Query:") {
+            // Grounding model returns normalized coordinates [500, 500]
+            "(500, 500)".to_string()
+        } else if sys.contains("code execution agent") {
+            if last_text.contains("Step 1 Result:") {
+                "<thoughts>Script done.</thoughts>\n<answer>DONE</answer>".to_string()
+            } else {
+                "<thoughts>Inspect workspace files.</thoughts>\n<answer>```python\nprint('hello')\n```</answer>".to_string()
+            }
+        } else if sys.contains("code execution summarizer") {
+            "Executed Python script and printed hello.".to_string()
+        } else if sys.contains("reflect on the trajectory") {
+            "Case 2. Continue proceeding as planned.".to_string()
+        } else if sys.contains("BEFORE") && sys.contains("AFTER") {
+            "<thoughts>Observed red click circle and updated state.</thoughts>\n<answer>- Clicked target button</answer>".to_string()
+        } else if sys.contains("impartial evaluator") {
+            "<thoughts>Trajectory 2 completed the goal cleanly.</thoughts>\n<answer>2</answer>"
+                .to_string()
+        } else if last_text.contains("Your previous response was not formatted correctly") {
+            "Fixed formatting.\n```python\nagent.done()\n```".to_string()
+        } else {
+            // Main Worker turn progression
+            let user_turns = req
+                .messages
+                .iter()
+                .filter(|m| matches!(m, ProviderMessage::UserMultimodal { .. }))
+                .count();
+            match user_turns {
+                1 => "(Next Action) Delegate inspection to code agent.\n```python\nagent.call_code_agent()\n```".to_string(),
+                2 => {
+                    assert!(last_text.contains("REFLECTION:"), "expected reflection injected");
+                    assert!(last_text.contains("CODE AGENT RESULT:"), "expected code agent result injected");
+                    "(Next Action) Click Submit.\n```python\nagent.click(\"The Submit button\", 1, \"left\")\n```".to_string()
+                }
+                _ => {
+                    // Emit bad multi-action once to exercise formatter retry loop!
+                    "Bad response without code block.".to_string()
+                }
+            }
+        };
+
+        let _ = tx.send(StreamChunk::TextDelta(reply)).await;
+        let _ = tx
+            .send(StreamChunk::Done {
+                finish_reason: "stop".into(),
+            })
+            .await;
+        let _ = idx;
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn agent_s3_executes_code_agent_reflection_grounding_and_format_retry() {
+    let env = MockComputerEnvironment::new("darwin", 1920, 1080, true);
+    let provider = ScriptedVisionProvider::new("gpt-4o");
+    let approver = TrustOnlyApprover {
+        trust_mode: TrustMode::Trusted,
+    };
+
+    let cfg = AgentSConfig {
+        worker_model: "gpt-4o".into(),
+        grounding_cfg: GroundingConfig {
+            width: 1000,
+            height: 1000,
+            model: "ui-tars-1.5-7b".into(),
+        },
+        max_steps: 6,
+        max_trajectory_length: 8,
+        enable_reflection: true,
+        code_agent_budget: 5,
+    };
+    let mut agent = AgentS3::new(cfg.clone(), &env);
+    let report = agent
+        .run_task(
+            "Run Python check and click Submit",
+            &provider,
+            &provider,
+            &env,
+            &approver,
+            CancellationToken::new(),
+        )
+        .await
+        .expect("AgentS3 run should complete cleanly");
+
+    assert_eq!(report.completion_status, "DONE");
+    assert_eq!(report.steps.len(), 3);
+    assert!(matches!(
+        report.steps[0].grounded,
+        GroundedCommand::CallCodeAgent { .. }
+    ));
+    assert_eq!(
+        report.steps[1].grounded,
+        GroundedCommand::Click {
+            x: 960,
+            y: 540,
+            num_clicks: 1,
+            button: MouseButton::Left,
+            hold_keys: Vec::new(),
+        }
+    );
+    assert_eq!(env.recorded_commands().len(), 1);
+
+    // Ensure ReadOnly trust mode fails closed before running any CodeAgent or GUI mutation.
+    let deny_approver = TrustOnlyApprover {
+        trust_mode: TrustMode::ReadOnly,
+    };
+    let mut blocked_agent = AgentS3::new(cfg, &env);
+    let err = blocked_agent
+        .run_task(
+            "Attempt action while ReadOnly",
+            &provider,
+            &provider,
+            &env,
+            &deny_approver,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+    assert!(err.contains("Trusted"));
+}
+
+#[tokio::test]
+async fn bbon_behavior_narrator_and_comparative_judge_select_winner() {
+    let provider = ScriptedVisionProvider::new("gpt-4o");
+    let before = soteria_agent_s::RgbaCanvas::filled(640, 480, [20, 20, 20, 255]).encode_png();
+    let after = soteria_agent_s::RgbaCanvas::filled(640, 480, [40, 60, 80, 255]).encode_png();
+
+    let cap = BehaviorNarrator::judge_step(
+        1,
+        &before,
+        &after,
+        &GroundedCommand::Click {
+            x: 200,
+            y: 150,
+            num_clicks: 1,
+            button: MouseButton::Left,
+            hold_keys: Vec::new(),
+        },
+        &provider,
+        "gpt-4o",
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    assert!(cap.fact_answer.contains("Fact Caption from Screenshot 1"));
+
+    let trajectories = vec![
+        TrajectorySummary {
+            label: "rollout-1".into(),
+            initial_screenshot_png: before.clone(),
+            final_screenshot_png: before,
+            fact_captions: vec!["Clicked wrong area".into()],
+        },
+        TrajectorySummary {
+            label: "rollout-2".into(),
+            initial_screenshot_png: after.clone(),
+            final_screenshot_png: after,
+            fact_captions: vec![cap.fact_answer],
+        },
+    ];
+    let (idx, ans, _thoughts) = ComparativeJudge::select_best_trajectory(
+        "Click button",
+        &trajectories,
+        &provider,
+        "gpt-4o",
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(ans, "2");
+    assert_eq!(idx, Some(1));
+}

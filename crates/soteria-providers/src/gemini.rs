@@ -98,6 +98,31 @@ impl GeminiAdapter {
                         "parts": [{ "text": content }],
                     }));
                 }
+                ProviderMessage::UserMultimodal {
+                    content,
+                    images,
+                    put_text_last,
+                } => {
+                    let mut parts: Vec<Value> = Vec::new();
+                    if !*put_text_last {
+                        parts.push(json!({ "text": content }));
+                    }
+                    for img in images {
+                        parts.push(json!({
+                            "inlineData": {
+                                "mimeType": img.media_type,
+                                "data": img.base64_data,
+                            }
+                        }));
+                    }
+                    if *put_text_last {
+                        parts.push(json!({ "text": content }));
+                    }
+                    contents.push(json!({
+                        "role": "user",
+                        "parts": parts,
+                    }));
+                }
                 ProviderMessage::Assistant {
                     content,
                     tool_calls,

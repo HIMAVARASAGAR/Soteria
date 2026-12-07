@@ -1,0 +1,1138 @@
+//! Typed Agent-Computer Interface (ACI) primitives & safe AST action parser
+//! derived from `gui_agents/s3/agents/grounding.py` (with Python `eval`/`exec` removed).
+
+use crate::desktop_env::Observation;
+use crate::formatters::call_llm_once;
+use crate::memory::PHRASE_TO_WORD_COORDS_PROMPT;
+use base64::Engine as _;
+use regex::Regex;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use soteria_providers::{ProviderAdapter, ProviderImageInput, ProviderMessage, Reasoning};
+use std::collections::{BTreeMap, HashMap};
+use std::process::Command;
+use std::sync::LazyLock;
+use tokio_util::sync::CancellationToken;
+
+static DIGIT_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\d+").unwrap());
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MouseButton {
+    Left,
+    Middle,
+    Right,
+}
+
+impl MouseButton {
+    fn from_str(s: &str) -> Result<Self, String> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "left" | "" => Ok(Self::Left),
+            "middle" => Ok(Self::Middle),
+            "right" => Ok(Self::Right),
+            other => Err(format!("Invalid mouse button `{other}`")),
+        }
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Left => "left",
+            Self::Middle => "middle",
+            Self::Right => "right",
+        }
+    }
+}
+
+/// Strictly typed AST of `OSWorldACI` `@agent_action` calls (zero Python `eval`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum AciAction {
+    Click {
+        element_description: String,
+        num_clicks: u32,
+        button_type: MouseButton,
+        hold_keys: Vec<String>,
+    },
+    SwitchApplications {
+        app_code: String,
+    },
+    Open {
+        app_or_filename: String,
+    },
+    Type {
+        element_description: Option<String>,
+        text: String,
+        overwrite: bool,
+        enter: bool,
+    },
+    SaveToKnowledge {
+        text: Vec<String>,
+    },
+    DragAndDrop {
+        starting_description: String,
+        ending_description: String,
+        hold_keys: Vec<String>,
+    },
+    HighlightTextSpan {
+        starting_phrase: String,
+        ending_phrase: String,
+        button: MouseButton,
+    },
+    SetCellValues {
+        cell_values: BTreeMap<String, Value>,
+        app_name: String,
+        sheet_name: String,
+    },
+    CallCodeAgent {
+        task: Option<String>,
+    },
+    Scroll {
+        element_description: String,
+        clicks: i32,
+        shift: bool,
+    },
+    Hotkey {
+        keys: Vec<String>,
+    },
+    HoldAndPress {
+        hold_keys: Vec<String>,
+        press_keys: Vec<String>,
+    },
+    Wait {
+        seconds: f64,
+    },
+    Done,
+    Fail,
+}
+
+/// Grounded screen-coordinate action ready for policy check & execution.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum GroundedCommand {
+    Click {
+        x: i32,
+        y: i32,
+        num_clicks: u32,
+        button: MouseButton,
+        hold_keys: Vec<String>,
+    },
+    Type {
+        click_xy: Option<(i32, i32)>,
+        text: String,
+        overwrite: bool,
+        enter: bool,
+    },
+    DragAndDrop {
+        x1: i32,
+        y1: i32,
+        x2: i32,
+        y2: i32,
+        hold_keys: Vec<String>,
+    },
+    Scroll {
+        x: i32,
+        y: i32,
+        clicks: i32,
+        horizontal: bool,
+    },
+    Hotkey {
+        keys: Vec<String>,
+    },
+    HoldAndPress {
+        hold_keys: Vec<String>,
+        press_keys: Vec<String>,
+    },
+    SwitchApp {
+        app_code: String,
+    },
+    Open {
+        target: String,
+    },
+    SetCellValues {
+        cell_values: BTreeMap<String, Value>,
+        app_name: String,
+        sheet_name: String,
+    },
+    SaveNote {
+        notes: Vec<String>,
+    },
+    CallCodeAgent {
+        task: Option<String>,
+    },
+    Wait {
+        seconds: f64,
+    },
+    Done,
+    Fail,
+}
+
+impl GroundedCommand {
+    pub fn is_read_only(&self) -> bool {
+        matches!(
+            self,
+            Self::Wait { .. } | Self::SaveNote { .. } | Self::Done | Self::Fail
+        )
+    }
+
+    pub fn summary(&self) -> String {
+        match self {
+            Self::Click {
+                x,
+                y,
+                num_clicks,
+                button,
+                ..
+            } => {
+                format!("Click ({x}, {y}) {} x{num_clicks}", button.as_str())
+            }
+            Self::Type {
+                click_xy,
+                text,
+                overwrite,
+                enter,
+            } => {
+                format!(
+                    "Type {} chars{} (overwrite={overwrite}, enter={enter})",
+                    text.chars().count(),
+                    click_xy
+                        .map(|(x, y)| format!(" at ({x},{y})"))
+                        .unwrap_or_default()
+                )
+            }
+            Self::DragAndDrop { x1, y1, x2, y2, .. } => {
+                format!("Drag ({x1},{y1}) -> ({x2},{y2})")
+            }
+            Self::Scroll {
+                x,
+                y,
+                clicks,
+                horizontal,
+            } => {
+                format!(
+                    "Scroll clicks={clicks} {} at ({x},{y})",
+                    if *horizontal { "H" } else { "V" }
+                )
+            }
+            Self::Hotkey { keys } => format!("Hotkey [{}]", keys.join("+")),
+            Self::HoldAndPress {
+                hold_keys,
+                press_keys,
+            } => {
+                format!(
+                    "Hold [{}] + press [{}]",
+                    hold_keys.join("+"),
+                    press_keys.join(",")
+                )
+            }
+            Self::SwitchApp { app_code } => format!("Switch app `{app_code}`"),
+            Self::Open { target } => format!("Open `{target}`"),
+            Self::SetCellValues {
+                app_name,
+                sheet_name,
+                cell_values,
+            } => {
+                format!(
+                    "Set {} cell(s) in {app_name}:{sheet_name}",
+                    cell_values.len()
+                )
+            }
+            Self::SaveNote { notes } => format!("Save {} note(s) to knowledge buffer", notes.len()),
+            Self::CallCodeAgent { task } => {
+                format!("Run CodeAgent ({})", task.as_deref().unwrap_or("full task"))
+            }
+            Self::Wait { seconds } => format!("Wait {seconds:.2}s"),
+            Self::Done => "Mark task DONE".into(),
+            Self::Fail => "Mark task FAIL".into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct GroundingConfig {
+    pub width: u32,
+    pub height: u32,
+    pub model: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct OcrElement {
+    pub id: usize,
+    pub text: String,
+    pub left: i32,
+    pub top: i32,
+    pub width: i32,
+    pub height: i32,
+}
+
+pub fn resize_coordinates(
+    coords: [i32; 2],
+    screen_w: u32,
+    screen_h: u32,
+    grounding_w: u32,
+    grounding_h: u32,
+) -> (i32, i32) {
+    let gw = grounding_w.max(1) as f64;
+    let gh = grounding_h.max(1) as f64;
+    let x = ((coords[0] as f64) * (screen_w as f64) / gw).round() as i32;
+    let y = ((coords[1] as f64) * (screen_h as f64) / gh).round() as i32;
+    (x.max(0), y.max(0))
+}
+
+/// Calls grounding VLM (`Query:{ref_expr}\nOutput only the coordinate of one point in your response.`)
+/// and extracts the `[x, y]` coordinate pair (`grounding.py:generate_coords`).
+pub async fn ground_element_coords(
+    grounding_provider: &dyn ProviderAdapter,
+    grounding_cfg: &GroundingConfig,
+    ref_expr: &str,
+    obs: &Observation,
+    cancel: CancellationToken,
+) -> Result<(i32, i32), String> {
+    let b64 = base64::engine::general_purpose::STANDARD.encode(&obs.screenshot_png);
+    let msg = ProviderMessage::UserMultimodal {
+        content: format!(
+            "Query:{ref_expr}\nOutput only the coordinate of one point in your response.\n"
+        ),
+        images: vec![ProviderImageInput {
+            media_type: "image/png".into(),
+            base64_data: b64,
+            detail: Some("high".into()),
+        }],
+        put_text_last: true,
+    };
+    let resp = call_llm_once(
+        grounding_provider,
+        &grounding_cfg.model,
+        vec![msg],
+        Some(128),
+        Reasoning::Default,
+        cancel,
+    )
+    .await
+    .map_err(|e| format!("Grounding model failed: {e}"))?;
+
+    let nums: Vec<i32> = DIGIT_RE
+        .find_iter(&resp)
+        .filter_map(|m| m.as_str().parse::<i32>().ok())
+        .collect();
+    if nums.len() < 2 {
+        return Err(format!(
+            "Grounding model returned non-coordinate response: `{}`",
+            resp.trim()
+        ));
+    }
+    Ok(resize_coordinates(
+        [nums[0], nums[1]],
+        obs.width,
+        obs.height,
+        grounding_cfg.width,
+        grounding_cfg.height,
+    ))
+}
+
+/// Runs `tesseract` TSV OCR when installed (`grounding.py:get_ocr_elements`).
+pub fn extract_ocr_elements_with_tesseract(
+    png_bytes: &[u8],
+) -> Result<(String, Vec<OcrElement>), String> {
+    let tmp = std::env::temp_dir().join(format!("soteria-ocr-{}.png", uuid::Uuid::new_v4()));
+    std::fs::write(&tmp, png_bytes).map_err(|e| format!("write ocr temp: {e}"))?;
+    let output = Command::new("tesseract")
+        .env_clear()
+        .envs(soteria_security::child_env::child_environment())
+        .arg(&tmp)
+        .arg("stdout")
+        .arg("tsv")
+        .output();
+    let _ = std::fs::remove_file(&tmp);
+    let output = output.map_err(|e| format!("tesseract unavailable: {e}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "tesseract failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    let tsv = String::from_utf8_lossy(&output.stdout);
+    let mut table = String::from("Text Table:\nWord id\tText\n");
+    let mut elements = Vec::new();
+    for (idx, line) in tsv.lines().enumerate() {
+        if idx == 0 {
+            continue;
+        }
+        let cols: Vec<&str> = line.split('\t').collect();
+        if cols.len() < 12 {
+            continue;
+        }
+        let text = cols[11].trim();
+        if text.is_empty() {
+            continue;
+        }
+        let left = cols[6].parse::<i32>().unwrap_or(0);
+        let top = cols[7].parse::<i32>().unwrap_or(0);
+        let width = cols[8].parse::<i32>().unwrap_or(0);
+        let height = cols[9].parse::<i32>().unwrap_or(0);
+        let id = elements.len();
+        table.push_str(&format!("{id}\t{text}\n"));
+        elements.push(OcrElement {
+            id,
+            text: text.to_string(),
+            left,
+            top,
+            width,
+            height,
+        });
+    }
+    Ok((table, elements))
+}
+
+pub async fn ground_text_span_coords(
+    gen_provider: &dyn ProviderAdapter,
+    gen_model: &str,
+    phrase: &str,
+    obs: &Observation,
+    alignment: &str,
+    cancel: CancellationToken,
+) -> Result<(i32, i32), String> {
+    let (ocr_table, elements) = extract_ocr_elements_with_tesseract(&obs.screenshot_png)?;
+    if elements.is_empty() {
+        return Err("OCR returned no text elements on screen.".into());
+    }
+    let align_prompt = match alignment {
+        "start" => "**Important**: Output the word id of the FIRST word in the provided phrase.\n",
+        "end" => "**Important**: Output the word id of the LAST word in the provided phrase.\n",
+        _ => "",
+    };
+    let b64 = base64::engine::general_purpose::STANDARD.encode(&obs.screenshot_png);
+    let resp = call_llm_once(
+        gen_provider,
+        gen_model,
+        vec![
+            ProviderMessage::System {
+                content: PHRASE_TO_WORD_COORDS_PROMPT.into(),
+            },
+            ProviderMessage::UserMultimodal {
+                content: format!("{align_prompt}Phrase: {phrase}\n{ocr_table}"),
+                images: vec![ProviderImageInput {
+                    media_type: "image/png".into(),
+                    base64_data: b64,
+                    detail: Some("high".into()),
+                }],
+                put_text_last: false,
+            },
+        ],
+        Some(128),
+        Reasoning::Default,
+        cancel,
+    )
+    .await
+    .map_err(|e| format!("Text span grounding failed: {e}"))?;
+
+    let word_id = DIGIT_RE
+        .find_iter(&resp)
+        .filter_map(|m| m.as_str().parse::<usize>().ok())
+        .last()
+        .unwrap_or(0);
+    let elem = elements.get(word_id).ok_or_else(|| {
+        format!(
+            "OCR word_id {word_id} out of range ({} elements)",
+            elements.len()
+        )
+    })?;
+    Ok(match alignment {
+        "start" => (elem.left, elem.top + (elem.height / 2)),
+        "end" => (elem.left + elem.width, elem.top + (elem.height / 2)),
+        _ => (elem.left + (elem.width / 2), elem.top + (elem.height / 2)),
+    })
+}
+
+/// Resolves an `AciAction` into a `GroundedCommand`, invoking grounding or OCR only when needed.
+pub async fn resolve_grounded_command(
+    action: &AciAction,
+    gen_provider: &dyn ProviderAdapter,
+    gen_model: &str,
+    grounding_provider: &dyn ProviderAdapter,
+    grounding_cfg: &GroundingConfig,
+    obs: &Observation,
+    cancel: CancellationToken,
+) -> Result<GroundedCommand, String> {
+    Ok(match action {
+        AciAction::Click {
+            element_description,
+            num_clicks,
+            button_type,
+            hold_keys,
+        } => {
+            let (x, y) = ground_element_coords(
+                grounding_provider,
+                grounding_cfg,
+                element_description,
+                obs,
+                cancel,
+            )
+            .await?;
+            GroundedCommand::Click {
+                x,
+                y,
+                num_clicks: *num_clicks,
+                button: button_type.clone(),
+                hold_keys: hold_keys.clone(),
+            }
+        }
+        AciAction::Type {
+            element_description,
+            text,
+            overwrite,
+            enter,
+        } => {
+            let click_xy = match element_description {
+                Some(desc) => Some(
+                    ground_element_coords(grounding_provider, grounding_cfg, desc, obs, cancel)
+                        .await?,
+                ),
+                None => None,
+            };
+            GroundedCommand::Type {
+                click_xy,
+                text: text.clone(),
+                overwrite: *overwrite,
+                enter: *enter,
+            }
+        }
+        AciAction::DragAndDrop {
+            starting_description,
+            ending_description,
+            hold_keys,
+        } => {
+            let (x1, y1) = ground_element_coords(
+                grounding_provider,
+                grounding_cfg,
+                starting_description,
+                obs,
+                cancel.clone(),
+            )
+            .await?;
+            let (x2, y2) = ground_element_coords(
+                grounding_provider,
+                grounding_cfg,
+                ending_description,
+                obs,
+                cancel,
+            )
+            .await?;
+            GroundedCommand::DragAndDrop {
+                x1,
+                y1,
+                x2,
+                y2,
+                hold_keys: hold_keys.clone(),
+            }
+        }
+        AciAction::HighlightTextSpan {
+            starting_phrase,
+            ending_phrase,
+            ..
+        } => {
+            let (x1, y1) = ground_text_span_coords(
+                gen_provider,
+                gen_model,
+                starting_phrase,
+                obs,
+                "start",
+                cancel.clone(),
+            )
+            .await?;
+            let (x2, y2) =
+                ground_text_span_coords(gen_provider, gen_model, ending_phrase, obs, "end", cancel)
+                    .await?;
+            GroundedCommand::DragAndDrop {
+                x1,
+                y1,
+                x2,
+                y2,
+                hold_keys: Vec::new(),
+            }
+        }
+        AciAction::Scroll {
+            element_description,
+            clicks,
+            shift,
+        } => {
+            let (x, y) = ground_element_coords(
+                grounding_provider,
+                grounding_cfg,
+                element_description,
+                obs,
+                cancel,
+            )
+            .await?;
+            GroundedCommand::Scroll {
+                x,
+                y,
+                clicks: *clicks,
+                horizontal: *shift,
+            }
+        }
+        AciAction::Hotkey { keys } => GroundedCommand::Hotkey { keys: keys.clone() },
+        AciAction::HoldAndPress {
+            hold_keys,
+            press_keys,
+        } => GroundedCommand::HoldAndPress {
+            hold_keys: hold_keys.clone(),
+            press_keys: press_keys.clone(),
+        },
+        AciAction::SwitchApplications { app_code } => GroundedCommand::SwitchApp {
+            app_code: app_code.clone(),
+        },
+        AciAction::Open { app_or_filename } => GroundedCommand::Open {
+            target: app_or_filename.clone(),
+        },
+        AciAction::SetCellValues {
+            cell_values,
+            app_name,
+            sheet_name,
+        } => GroundedCommand::SetCellValues {
+            cell_values: cell_values.clone(),
+            app_name: app_name.clone(),
+            sheet_name: sheet_name.clone(),
+        },
+        AciAction::SaveToKnowledge { text } => GroundedCommand::SaveNote {
+            notes: text.clone(),
+        },
+        AciAction::CallCodeAgent { task } => GroundedCommand::CallCodeAgent { task: task.clone() },
+        AciAction::Wait { seconds } => GroundedCommand::Wait { seconds: *seconds },
+        AciAction::Done => GroundedCommand::Done,
+        AciAction::Fail => GroundedCommand::Fail,
+    })
+}
+
+// ─── Safe Rust AST Parser for `agent.<method>(...)` (Zero eval/exec) ───────
+
+#[derive(Debug, Clone, PartialEq)]
+enum PyExpr {
+    Str(String),
+    Int(i64),
+    Float(f64),
+    Bool(bool),
+    None,
+    List(Vec<PyExpr>),
+    Dict(Vec<(String, PyExpr)>),
+}
+
+impl PyExpr {
+    fn as_str(&self) -> Result<String, String> {
+        match self {
+            Self::Str(s) => Ok(s.clone()),
+            _ => Err("Expected string argument".into()),
+        }
+    }
+    fn as_opt_str(&self) -> Result<Option<String>, String> {
+        match self {
+            Self::None => Ok(None),
+            Self::Str(s) => Ok(Some(s.clone())),
+            _ => Err("Expected string or None".into()),
+        }
+    }
+    fn as_int(&self) -> Result<i64, String> {
+        match self {
+            Self::Int(n) => Ok(*n),
+            Self::Float(f) => Ok(*f as i64),
+            _ => Err("Expected integer argument".into()),
+        }
+    }
+    fn as_f64(&self) -> Result<f64, String> {
+        match self {
+            Self::Float(f) => Ok(*f),
+            Self::Int(n) => Ok(*n as f64),
+            _ => Err("Expected number argument".into()),
+        }
+    }
+    fn as_bool(&self) -> Result<bool, String> {
+        match self {
+            Self::Bool(b) => Ok(*b),
+            _ => Err("Expected boolean argument".into()),
+        }
+    }
+    fn as_str_list(&self) -> Result<Vec<String>, String> {
+        match self {
+            Self::List(items) => items.iter().map(|i| i.as_str()).collect(),
+            Self::Str(s) => Ok(vec![s.clone()]),
+            _ => Err("Expected list[str] argument".into()),
+        }
+    }
+    fn to_json(&self) -> Value {
+        match self {
+            Self::Str(s) => json!(s),
+            Self::Int(n) => json!(n),
+            Self::Float(f) => json!(f),
+            Self::Bool(b) => json!(b),
+            Self::None => Value::Null,
+            Self::List(l) => Value::Array(l.iter().map(Self::to_json).collect()),
+            Self::Dict(d) => {
+                let mut m = serde_json::Map::new();
+                for (k, v) in d {
+                    m.insert(k.clone(), v.to_json());
+                }
+                Value::Object(m)
+            }
+        }
+    }
+}
+
+struct Parser<'a> {
+    src: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> Parser<'a> {
+    fn new(s: &'a str) -> Self {
+        Self {
+            src: s.as_bytes(),
+            pos: 0,
+        }
+    }
+
+    fn skip_ws(&mut self) {
+        while self.pos < self.src.len() && self.src[self.pos].is_ascii_whitespace() {
+            self.pos += 1;
+        }
+    }
+
+    fn peek(&self) -> Option<u8> {
+        self.src.get(self.pos).copied()
+    }
+
+    fn starts_with(&self, prefix: &str) -> bool {
+        self.src[self.pos..].starts_with(prefix.as_bytes())
+    }
+
+    fn parse_ident(&mut self) -> Result<String, String> {
+        self.skip_ws();
+        let start = self.pos;
+        while self.pos < self.src.len()
+            && (self.src[self.pos].is_ascii_alphanumeric() || self.src[self.pos] == b'_')
+        {
+            self.pos += 1;
+        }
+        if self.pos == start {
+            return Err(format!("Expected identifier at offset {}", self.pos));
+        }
+        Ok(String::from_utf8_lossy(&self.src[start..self.pos]).to_string())
+    }
+
+    fn parse_string(&mut self) -> Result<String, String> {
+        self.skip_ws();
+        let quote = self.peek().ok_or("Unexpected EOF in string")?;
+        if quote != b'"' && quote != b'\'' {
+            return Err("Expected string literal".into());
+        }
+        let triple = self.src[self.pos..].starts_with(&[quote, quote, quote]);
+        self.pos += if triple { 3 } else { 1 };
+        let mut out = String::new();
+        while self.pos < self.src.len() {
+            if triple && self.src[self.pos..].starts_with(&[quote, quote, quote]) {
+                self.pos += 3;
+                return Ok(out);
+            }
+            let c = self.src[self.pos];
+            if !triple && c == quote {
+                self.pos += 1;
+                return Ok(out);
+            }
+            if c == b'\\' && self.pos + 1 < self.src.len() {
+                self.pos += 1;
+                let esc = self.src[self.pos];
+                self.pos += 1;
+                match esc {
+                    b'n' => out.push('\n'),
+                    b't' => out.push('\t'),
+                    b'r' => out.push('\r'),
+                    b'\\' => out.push('\\'),
+                    b'\'' => out.push('\''),
+                    b'"' => out.push('"'),
+                    other => {
+                        out.push('\\');
+                        out.push(other as char);
+                    }
+                }
+            } else {
+                // Consume valid UTF-8 char cleanly.
+                let s = std::str::from_utf8(&self.src[self.pos..])
+                    .map_err(|_| "Invalid UTF-8 inside string literal")?;
+                let ch = s.chars().next().ok_or("EOF")?;
+                out.push(ch);
+                self.pos += ch.len_utf8();
+            }
+        }
+        Err("Unterminated string literal".into())
+    }
+
+    fn parse_expr(&mut self) -> Result<PyExpr, String> {
+        self.skip_ws();
+        match self.peek() {
+            Some(b'"') | Some(b'\'') => Ok(PyExpr::Str(self.parse_string()?)),
+            Some(b'[') => {
+                self.pos += 1;
+                let mut items = Vec::new();
+                loop {
+                    self.skip_ws();
+                    if self.peek() == Some(b']') {
+                        self.pos += 1;
+                        return Ok(PyExpr::List(items));
+                    }
+                    items.push(self.parse_expr()?);
+                    self.skip_ws();
+                    if self.peek() == Some(b',') {
+                        self.pos += 1;
+                    } else if self.peek() != Some(b']') {
+                        return Err("Expected ',' or ']' in list".into());
+                    }
+                }
+            }
+            Some(b'{') => {
+                self.pos += 1;
+                let mut pairs = Vec::new();
+                loop {
+                    self.skip_ws();
+                    if self.peek() == Some(b'}') {
+                        self.pos += 1;
+                        return Ok(PyExpr::Dict(pairs));
+                    }
+                    let k = self.parse_string()?;
+                    self.skip_ws();
+                    if self.peek() != Some(b':') {
+                        return Err("Expected ':' in dict".into());
+                    }
+                    self.pos += 1;
+                    let v = self.parse_expr()?;
+                    pairs.push((k, v));
+                    self.skip_ws();
+                    if self.peek() == Some(b',') {
+                        self.pos += 1;
+                    } else if self.peek() != Some(b'}') {
+                        return Err("Expected ',' or '}' in dict".into());
+                    }
+                }
+            }
+            Some(c) if c == b'-' || c.is_ascii_digit() => {
+                let start = self.pos;
+                if c == b'-' {
+                    self.pos += 1;
+                }
+                let mut is_float = false;
+                while self.pos < self.src.len()
+                    && (self.src[self.pos].is_ascii_digit() || self.src[self.pos] == b'.')
+                {
+                    if self.src[self.pos] == b'.' {
+                        is_float = true;
+                    }
+                    self.pos += 1;
+                }
+                let slice = std::str::from_utf8(&self.src[start..self.pos]).unwrap();
+                if is_float {
+                    Ok(PyExpr::Float(slice.parse().map_err(|_| "Bad float")?))
+                } else {
+                    Ok(PyExpr::Int(slice.parse().map_err(|_| "Bad int")?))
+                }
+            }
+            _ => {
+                let ident = self.parse_ident()?;
+                match ident.as_str() {
+                    "True" | "true" => Ok(PyExpr::Bool(true)),
+                    "False" | "false" => Ok(PyExpr::Bool(false)),
+                    "None" | "null" => Ok(PyExpr::None),
+                    other => Err(format!("Unsupported identifier `{other}` in agent action")),
+                }
+            }
+        }
+    }
+
+    fn parse_call(&mut self) -> Result<ParsedCall, String> {
+        self.skip_ws();
+        if !self.starts_with("agent.") {
+            return Err("Action must start with `agent.`".into());
+        }
+        self.pos += 6;
+        let method = self.parse_ident()?;
+        self.skip_ws();
+        if self.peek() != Some(b'(') {
+            return Err("Expected `(` after method name".into());
+        }
+        self.pos += 1;
+        let mut positional = Vec::new();
+        let mut kwargs = HashMap::new();
+        loop {
+            self.skip_ws();
+            if self.peek() == Some(b')') {
+                self.pos += 1;
+                break;
+            }
+            // Check keyword argument `ident = expr`
+            let saved = self.pos;
+            if let Ok(key) = self.parse_ident() {
+                self.skip_ws();
+                if self.peek() == Some(b'=') {
+                    self.pos += 1;
+                    let val = self.parse_expr()?;
+                    kwargs.insert(key, val);
+                } else {
+                    self.pos = saved;
+                    positional.push(self.parse_expr()?);
+                }
+            } else {
+                self.pos = saved;
+                positional.push(self.parse_expr()?);
+            }
+            self.skip_ws();
+            if self.peek() == Some(b',') {
+                self.pos += 1;
+            } else if self.peek() != Some(b')') {
+                return Err("Expected `,` or `)` in call arguments".into());
+            }
+        }
+        self.skip_ws();
+        if self.peek() == Some(b';') {
+            self.pos += 1;
+            self.skip_ws();
+        }
+        if self.pos < self.src.len() {
+            return Err("Unexpected trailing tokens after agent call".into());
+        }
+        Ok(ParsedCall {
+            method,
+            positional,
+            kwargs,
+        })
+    }
+}
+
+struct ParsedCall {
+    method: String,
+    positional: Vec<PyExpr>,
+    kwargs: HashMap<String, PyExpr>,
+}
+
+pub fn parse_action_call(code: &str, platform: &str) -> Result<AciAction, String> {
+    let trimmed = code.trim();
+    let mut parser = Parser::new(trimmed);
+    let ParsedCall {
+        method,
+        positional: pos,
+        kwargs: mut kw,
+    } = parser.parse_call()?;
+
+    let take = |idx: usize, key: &str, kw: &mut HashMap<String, PyExpr>| -> Option<PyExpr> {
+        kw.remove(key).or_else(|| pos.get(idx).cloned())
+    };
+
+    let action = match method.as_str() {
+        "click" => {
+            let desc = take(0, "element_description", &mut kw)
+                .ok_or("click requires element_description")?
+                .as_str()?;
+            let num_clicks = take(1, "num_clicks", &mut kw)
+                .map(|v| v.as_int())
+                .transpose()?
+                .unwrap_or(1)
+                .clamp(1, 5) as u32;
+            let button = take(2, "button_type", &mut kw)
+                .map(|v| v.as_str())
+                .transpose()?
+                .map(|s| MouseButton::from_str(&s))
+                .transpose()?
+                .unwrap_or(MouseButton::Left);
+            let hold_keys = take(3, "hold_keys", &mut kw)
+                .map(|v| v.as_str_list())
+                .transpose()?
+                .unwrap_or_default();
+            AciAction::Click {
+                element_description: desc,
+                num_clicks,
+                button_type: button,
+                hold_keys,
+            }
+        }
+        "switch_applications" => AciAction::SwitchApplications {
+            app_code: take(0, "app_code", &mut kw)
+                .ok_or("switch_applications requires app_code")?
+                .as_str()?,
+        },
+        "open" => AciAction::Open {
+            app_or_filename: take(0, "app_or_filename", &mut kw)
+                .ok_or("open requires app_or_filename")?
+                .as_str()?,
+        },
+        "type" => {
+            let element_description = take(0, "element_description", &mut kw)
+                .map(|v| v.as_opt_str())
+                .transpose()?
+                .flatten();
+            let text = take(1, "text", &mut kw)
+                .map(|v| v.as_str())
+                .transpose()?
+                .unwrap_or_default();
+            let overwrite = take(2, "overwrite", &mut kw)
+                .map(|v| v.as_bool())
+                .transpose()?
+                .unwrap_or(false);
+            let enter = take(3, "enter", &mut kw)
+                .map(|v| v.as_bool())
+                .transpose()?
+                .unwrap_or(false);
+            AciAction::Type {
+                element_description,
+                text,
+                overwrite,
+                enter,
+            }
+        }
+        "save_to_knowledge" => AciAction::SaveToKnowledge {
+            text: take(0, "text", &mut kw)
+                .ok_or("save_to_knowledge requires text")?
+                .as_str_list()?,
+        },
+        "drag_and_drop" => AciAction::DragAndDrop {
+            starting_description: take(0, "starting_description", &mut kw)
+                .ok_or("drag_and_drop requires starting_description")?
+                .as_str()?,
+            ending_description: take(1, "ending_description", &mut kw)
+                .ok_or("drag_and_drop requires ending_description")?
+                .as_str()?,
+            hold_keys: take(2, "hold_keys", &mut kw)
+                .map(|v| v.as_str_list())
+                .transpose()?
+                .unwrap_or_default(),
+        },
+        "highlight_text_span" => {
+            let starting_phrase = take(0, "starting_phrase", &mut kw)
+                .ok_or("highlight_text_span requires starting_phrase")?
+                .as_str()?;
+            let ending_phrase = take(1, "ending_phrase", &mut kw)
+                .ok_or("highlight_text_span requires ending_phrase")?
+                .as_str()?;
+            let button = take(2, "button", &mut kw)
+                .map(|v| v.as_str())
+                .transpose()?
+                .map(|s| MouseButton::from_str(&s))
+                .transpose()?
+                .unwrap_or(MouseButton::Left);
+            AciAction::HighlightTextSpan {
+                starting_phrase,
+                ending_phrase,
+                button,
+            }
+        }
+        "set_cell_values" => {
+            if platform != "linux" {
+                return Err("set_cell_values is restricted to Linux LibreOffice".into());
+            }
+            let raw_cells =
+                take(0, "cell_values", &mut kw).ok_or("set_cell_values requires cell_values")?;
+            let PyExpr::Dict(pairs) = raw_cells else {
+                return Err("cell_values must be a dict".into());
+            };
+            let cell_values = pairs.into_iter().map(|(k, v)| (k, v.to_json())).collect();
+            let app_name = take(1, "app_name", &mut kw)
+                .ok_or("set_cell_values requires app_name")?
+                .as_str()?;
+            let sheet_name = take(2, "sheet_name", &mut kw)
+                .ok_or("set_cell_values requires sheet_name")?
+                .as_str()?;
+            AciAction::SetCellValues {
+                cell_values,
+                app_name,
+                sheet_name,
+            }
+        }
+        "call_code_agent" => AciAction::CallCodeAgent {
+            task: take(0, "task", &mut kw)
+                .map(|v| v.as_opt_str())
+                .transpose()?
+                .flatten(),
+        },
+        "scroll" => AciAction::Scroll {
+            element_description: take(0, "element_description", &mut kw)
+                .ok_or("scroll requires element_description")?
+                .as_str()?,
+            clicks: take(1, "clicks", &mut kw)
+                .ok_or("scroll requires clicks")?
+                .as_int()? as i32,
+            shift: take(2, "shift", &mut kw)
+                .map(|v| v.as_bool())
+                .transpose()?
+                .unwrap_or(false),
+        },
+        "hotkey" => AciAction::Hotkey {
+            keys: take(0, "keys", &mut kw)
+                .ok_or("hotkey requires keys")?
+                .as_str_list()?,
+        },
+        "hold_and_press" => AciAction::HoldAndPress {
+            hold_keys: take(0, "hold_keys", &mut kw)
+                .ok_or("hold_and_press requires hold_keys")?
+                .as_str_list()?,
+            press_keys: take(1, "press_keys", &mut kw)
+                .ok_or("hold_and_press requires press_keys")?
+                .as_str_list()?,
+        },
+        "wait" => AciAction::Wait {
+            seconds: take(0, "time", &mut kw)
+                .or_else(|| take(0, "seconds", &mut kw))
+                .ok_or("wait requires time")?
+                .as_f64()?
+                .clamp(0.05, 30.0),
+        },
+        "done" => AciAction::Done,
+        "fail" => AciAction::Fail,
+        other => return Err(format!("Unknown agent method `{other}`")),
+    };
+
+    if !kw.is_empty() {
+        return Err(format!(
+            "Unexpected keyword argument(s): {}",
+            kw.keys().cloned().collect::<Vec<_>>().join(", ")
+        ));
+    }
+    Ok(action)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_all_typed_agent_actions_without_eval() {
+        let a = parse_action_call(
+            r#"agent.click("The blue Submit button", 2, button_type="left", hold_keys=["shift"])"#,
+            "darwin",
+        )
+        .unwrap();
+        assert_eq!(
+            a,
+            AciAction::Click {
+                element_description: "The blue Submit button".into(),
+                num_clicks: 2,
+                button_type: MouseButton::Left,
+                hold_keys: vec!["shift".into()],
+            }
+        );
+
+        let b = parse_action_call(
+            r#"agent.type(element_description=None, text="hello", overwrite=True, enter=False)"#,
+            "darwin",
+        )
+        .unwrap();
+        assert_eq!(
+            b,
+            AciAction::Type {
+                element_description: None,
+                text: "hello".into(),
+                overwrite: true,
+                enter: false,
+            }
+        );
+
+        assert!(parse_action_call("os.system('rm -rf /')", "darwin").is_err());
+        assert_eq!(
+            resize_coordinates([500, 500], 1920, 1080, 1000, 1000),
+            (960, 540)
+        );
+    }
+}

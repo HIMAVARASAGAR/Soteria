@@ -41,6 +41,7 @@ pub enum CommandId {
     Version,
     Tasks,
     Agents,
+    ComputerUse,
     Clear,
     Exit,
 }
@@ -363,6 +364,14 @@ pub const COMMANDS: &[CommandSpec] = &[
         category: "Orchestration",
     },
     CommandSpec {
+        id: CommandId::ComputerUse,
+        slash: "/computer-use",
+        aliases: &["/agent-s"],
+        arguments: "[status|run <instruction>]",
+        label: "Inspect computer-use readiness or run Agent-S3 GUI/code task",
+        category: "Orchestration",
+    },
+    CommandSpec {
         id: CommandId::Clear,
         slash: "/clear",
         aliases: &["/reset", "/new"],
@@ -599,6 +608,9 @@ Output reservation: {}
             } else {
                 Ok(plugin_agents.join("\n"))
             }
+        }
+        CommandId::ComputerUse if args.is_empty() || args == "status" => {
+            Ok(session.computer_use_status_report())
         }
         _ => Err(format!("{} requires an interactive session.", spec.slash)),
     }

@@ -1,0 +1,17 @@
+Soteria Agent-S Subsystem (soteria-agent-s)
+Licensed under the Apache License, Version 2.0.
+
+This crate is a native Rust reengineering derived from:
+  Simular AI — Agent-S (https://github.com/simular-ai/Agent-S)
+  Original Copyright (c) Simular AI & Agent-S Contributors
+  Original License: Apache License, Version 2.0
+
+Key modifications in Soteria:
+1. Translated Python S2/S3/S4 algorithms (Worker reflection, procedural memory,
+   OSWorldACI grounding, CodeAgent execution loop, bBoN BehaviorNarrator &
+   ComparativeJudge, S2 DAG/Episodic+Narrative memory, S4 ShadowInterface evolution)
+   into memory-safe native Rust.
+2. Eliminated Python `eval()` and `exec()` on model-generated code; all GUI actions
+   are parsed into a typed `AciAction` AST and validated prior to execution.
+3. Gated all desktop mouse/keyboard actions and CodeAgent execution behind Soteria's
+   WorkspaceTrustPolicy, sanitized child environment, and structured user approvals.

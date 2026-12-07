@@ -2660,6 +2660,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "soteria-agent-s"
+version = "0.19.0"
+dependencies = [
+ "async-trait",
+ "base64 0.22.1",
+ "chrono",
+ "crc32fast",
+ "flate2",
+ "regex",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "soteria-core",
+ "soteria-providers",
+ "soteria-security",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
 name = "soteria-cli"
 version = "0.19.0"
 dependencies = [
@@ -2729,6 +2752,7 @@ dependencies = [
  "serde_json",
  "sha2 0.11.3",
  "similar",
+ "soteria-agent-s",
  "soteria-core",
  "soteria-providers",
  "soteria-security",

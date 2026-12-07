@@ -1,0 +1,29 @@
+//! Soteria Computer-Use & GUI Agent Subsystem (`soteria-agent-s`),
+//! natively reengineered in Rust from Simular AI's `Agent-S` (`S2`/`S3`/`S4`, Apache-2.0).
+
+pub mod aci;
+pub mod agent_s;
+pub mod bbon;
+pub mod code_agent;
+pub mod desktop_env;
+pub mod formatters;
+pub mod knowledge;
+pub mod memory;
+pub mod shadow_interface;
+pub mod worker;
+
+pub use aci::{AciAction, GroundedCommand, GroundingConfig, MouseButton, parse_action_call};
+pub use agent_s::{AgentS3, AgentSConfig, AgentSRunReport, AgentSStepRecord};
+pub use bbon::{BehaviorNarrator, ComparativeJudge, FactCaption, TrajectorySummary};
+pub use code_agent::{CodeAgent, CodeAgentResult};
+pub use desktop_env::{
+    ActionApprover, ComputerEnvironment, HostDesktopEnvironment, MockComputerEnvironment,
+    Observation, RgbaCanvas, ScriptExecResult, TrustOnlyApprover,
+};
+pub use knowledge::{
+    ExperienceMemoryStore, SubtaskDag, SubtaskNode, parse_dag, topological_subtasks,
+};
+pub use shadow_interface::{
+    ShadowInterfaceVariant, select_best_variant, validate_split_disjointness,
+};
+pub use worker::{Worker, WorkerStepInfo};
