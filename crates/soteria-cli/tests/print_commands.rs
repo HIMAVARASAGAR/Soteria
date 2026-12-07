@@ -53,6 +53,32 @@ fn local_diagnostics_run_without_credentials_or_transcript_messages() {
             !result.status.success() && String::from_utf8_lossy(&result.stderr).contains(detail)
         );
     }
+
+    for (command, expected) in [
+        ("/status", "Workspace:"),
+        ("/cost", "Usage summary"),
+        ("/version", "soteria "),
+        ("/doctor", "Soteria Doctor"),
+        ("/permissions", "Trust mode:"),
+        ("/rename Incident Review", "Session renamed"),
+        ("/tag sec-audit", "Session tagged"),
+        ("/connectors", "Exa Hosted Web Search"),
+        ("/mcp list", "No MCP servers"),
+        ("/plugin list", "No plugins installed"),
+        ("/hooks list", "No hooks registered"),
+        ("/skills list", "No skills discovered"),
+        ("/tasks list", "No session tasks"),
+        ("/memory", "FTS5 Virtual Memory"),
+        ("/agents", "Built-in orchestration"),
+    ] {
+        let result = run(command, Some(&record.id));
+        let text = String::from_utf8_lossy(&result.stdout);
+        assert!(
+            result.status.success() && text.contains(expected),
+            "{command} failed: stdout=`{text}` stderr=`{}`",
+            String::from_utf8_lossy(&result.stderr)
+        );
+    }
     assert_eq!(db.load_messages(&record.id).unwrap().len(), 1);
     drop(db);
     fs::remove_dir_all(Path::new(&root)).unwrap();

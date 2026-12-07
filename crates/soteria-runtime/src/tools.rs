@@ -1,5 +1,6 @@
 //! Typed built-in tools with strict containment, read-only tagging, and safe execution.
 
+use crate::web_search::{WebFetchTool, WebSearchTool};
 use async_trait::async_trait;
 use globset::GlobBuilder;
 use ignore::WalkBuilder;
@@ -127,6 +128,8 @@ impl ToolRegistry {
                 Box::new(EditFileTool),
                 Box::new(WriteFileTool),
                 Box::new(BashTool),
+                Box::new(WebSearchTool),
+                Box::new(WebFetchTool),
             ],
         }
     }

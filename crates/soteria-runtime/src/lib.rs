@@ -2,27 +2,41 @@
 
 pub mod commands;
 pub mod compact;
+pub mod connectors;
 pub mod export;
+pub mod hooks;
 pub mod loop_guard;
 pub mod mcp;
 pub mod orchestrator;
+pub mod plugins;
 pub mod profiles;
 pub mod scheduler;
 pub mod session;
 pub mod skills;
 pub mod tasks;
 pub mod tools;
+pub mod web_search;
 pub mod worktree;
 
 pub use compact::{CompactionOutcome, compact_conversation_history};
+pub use connectors::{ConnectorAuthState, ConnectorDescriptor, ConnectorRegistry, ConnectorStatus};
+pub use hooks::{HookEvent, HookExecutionOutcome, HookRegistry, HookRule, HookSourceKind};
 pub use loop_guard::{LoopGuardDecision, LoopGuardKind, ToolFailureLoopGuard};
-pub use mcp::{McpToolInfo, StdioMcpClient, expand_env_vars};
+pub use mcp::{
+    McpClient, McpConnectionStatus, McpError, McpErrorKind, McpManager, McpPromptInfo,
+    McpResourceContent, McpResourceInfo, McpServerConfig, McpServerEntryState, McpToolAnnotations,
+    McpToolInfo, StdioMcpClient, StreamableHttpMcpClient, expand_env_vars,
+};
 pub use orchestrator::{
     EffectiveSubagentPermissions, PermissionBoundary, SubagentOrchestrator, SubagentResult,
     enforce_subagent_permission_boundary,
+};
+pub use plugins::{
+    LoadedPlugin, PluginAgentDef, PluginCommandDef, PluginManager, PluginManifest, PluginScope,
 };
 pub use scheduler::{ExecutionScheduler, SchedulerConfig, SchedulerDiagnostics, SchedulerError};
 pub use session::{AgentSessionRuntime, RuntimeSession};
 pub use skills::{ActiveSkillRegistry, SkillDefinition, discover_skills_in_dir};
 pub use tasks::{TaskItem, TaskStatus, TaskStore};
+pub use web_search::{EXA_HOSTED_MCP_URL, WebFetchTool, WebSearchTool};
 pub use worktree::{WorktreeHandle, create_worktree, remove_worktree, validate_worktree_slug};

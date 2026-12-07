@@ -213,11 +213,13 @@ pub struct AppStateSnapshot {
     pub modal: ModalState,
     pub last_tokens: Option<(u64, u64)>,
     pub modal_tx: Option<tokio::sync::mpsc::UnboundedSender<ModalState>>,
+    pub notice_tx: Option<tokio::sync::mpsc::UnboundedSender<(String, bool)>>,
 }
 
 pub enum ConversationChange {
     Fresh,
     Resume(String),
+    Branch,
 }
 
 fn conversation_transcript(session: &RuntimeSession) -> Vec<TranscriptItem> {
@@ -265,6 +267,7 @@ pub async fn run_interactive_tui(
         .unwrap_or_else(|| cwd_str.clone());
     let branch = detect_git_branch(&session.cwd);
     let (modal_tx, mut modal_rx) = tokio::sync::mpsc::unbounded_channel::<ModalState>();
+    let (notice_tx, mut notice_rx) = tokio::sync::mpsc::unbounded_channel::<(String, bool)>();
     let diag = session.diagnostics();
     let provider_label = session.provider_label();
 
@@ -299,6 +302,7 @@ pub async fn run_interactive_tui(
         },
         last_tokens: None,
         modal_tx: Some(modal_tx),
+        notice_tx: Some(notice_tx),
     };
 
     if let Some(text) = opts.startup_notice {
@@ -407,6 +411,12 @@ pub async fn run_interactive_tui(
                     state.modal = new_modal;
                 }
             }
+            Some((msg, is_error)) = notice_rx.recv() => {
+                state.transcript.push(TranscriptItem::SystemNotice {
+                    text: msg,
+                    is_error,
+                });
+            }
             term_ev = reader.next() => {
                 match term_ev {
                     Some(Ok(Event::Key(key))) if key.kind != KeyEventKind::Release => {
@@ -432,11 +442,14 @@ pub async fn run_interactive_tui(
             job.abort();
         }
         if let Some(change) = state.conversation_change.take() {
-            let id = match &change {
-                ConversationChange::Fresh => None,
-                ConversationChange::Resume(id) => Some(id.as_str()),
+            let switch_res = match &change {
+                ConversationChange::Fresh => runtime.switch_conversation(&session, None),
+                ConversationChange::Resume(id) => {
+                    runtime.switch_conversation(&session, Some(id.as_str()))
+                }
+                ConversationChange::Branch => runtime.branch_session(&session),
             };
-            match runtime.switch_conversation(&session, id) {
+            match switch_res {
                 Ok(next) => {
                     session = next;
                     rx = session.subscribe();
@@ -1704,6 +1717,268 @@ fn handle_composer_submit(
                 });
             }
             CommandId::Help => state.modal = ModalState::HelpDrawer { scroll: 0 },
+            CommandId::Status => state.transcript.push(TranscriptItem::SystemNotice {
+                text: session.status_report(),
+                is_error: false,
+            }),
+            CommandId::Cost => state.transcript.push(TranscriptItem::SystemNotice {
+                text: session.cost_report(),
+                is_error: false,
+            }),
+            CommandId::Doctor => state.transcript.push(TranscriptItem::SystemNotice {
+                text: session.doctor_report(),
+                is_error: false,
+            }),
+            CommandId::Version => state.transcript.push(TranscriptItem::SystemNotice {
+                text: format!(
+                    "soteria {} ({}-{})",
+                    env!("CARGO_PKG_VERSION"),
+                    std::env::consts::OS,
+                    std::env::consts::ARCH
+                ),
+                is_error: false,
+            }),
+            CommandId::Rename => {
+                let res = session.rename_current_session(args);
+                let (text, is_error) = match res {
+                    Ok(msg) => (msg, false),
+                    Err(e) => (e, true),
+                };
+                state.transcript.push(TranscriptItem::SystemNotice { text, is_error });
+            }
+            CommandId::Tag => {
+                let res = session.tag_current_session(args);
+                let (text, is_error) = match res {
+                    Ok(msg) => (msg, false),
+                    Err(e) => (e, true),
+                };
+                state.transcript.push(TranscriptItem::SystemNotice { text, is_error });
+            }
+            CommandId::Branch => {
+                if session.is_turn_active() {
+                    state.transcript.push(TranscriptItem::SystemNotice {
+                        text: "Finish or interrupt the active turn before /branch.".into(),
+                        is_error: true,
+                    });
+                } else {
+                    state.conversation_change = Some(ConversationChange::Branch);
+                }
+            }
+            CommandId::Memory => state.transcript.push(TranscriptItem::SystemNotice {
+                text: session.memory_report(args),
+                is_error: false,
+            }),
+            CommandId::Permissions => match args.trim().to_ascii_lowercase().as_str() {
+                "" | "status" => {
+                    state.transcript.push(TranscriptItem::SystemNotice {
+                        text: format!(
+                            "Permission trust mode: {:?}\nUse `/permissions read-only` or `/permissions trusted` (workspace changes also persist via `/security trust`).",
+                            session.trust_mode()
+                        ),
+                        is_error: false,
+                    });
+                }
+                "read-only" | "readonly" => {
+                    session.set_trust_mode(TrustMode::ReadOnly);
+                    state.trust_mode = session.trust_mode();
+                    state.transcript.push(TranscriptItem::SystemNotice {
+                        text: "Session permissions set to ReadOnly.".into(),
+                        is_error: false,
+                    });
+                }
+                "trusted" => {
+                    if state.force_read_only {
+                        state.transcript.push(TranscriptItem::SystemNotice {
+                            text: "Cannot enable Trusted mode when --trust-read-only was specified at launch.".into(),
+                            is_error: true,
+                        });
+                    } else {
+                        session.set_trust_mode(TrustMode::Trusted);
+                        state.trust_mode = session.trust_mode();
+                        state.transcript.push(TranscriptItem::SystemNotice {
+                            text: "Session permissions set to Trusted.".into(),
+                            is_error: false,
+                        });
+                    }
+                }
+                _ => state.transcript.push(TranscriptItem::SystemNotice {
+                    text: "Usage: /permissions [read-only|trusted]".into(),
+                    is_error: true,
+                }),
+            },
+            CommandId::Copy => {
+                let latest = state.transcript.iter().rev().find_map(|item| match item {
+                    TranscriptItem::Assistant { text, .. } if !text.trim().is_empty() => {
+                        Some(text.clone())
+                    }
+                    _ => None,
+                });
+                match latest {
+                    None => state.transcript.push(TranscriptItem::SystemNotice {
+                        text: "No assistant response available to copy.".into(),
+                        is_error: true,
+                    }),
+                    Some(content) => {
+                        let copied_os = copy_text_to_clipboard(&content);
+                        let msg = match copied_os {
+                            Ok(method) => format!(
+                                "Copied {} chars to system clipboard via {method}.",
+                                content.chars().count()
+                            ),
+                            Err(err) => format!(
+                                "Clipboard helper unavailable ({err}). Latest response is {} chars.",
+                                content.chars().count()
+                            ),
+                        };
+                        state.transcript.push(TranscriptItem::SystemNotice {
+                            text: msg,
+                            is_error: false,
+                        });
+                    }
+                }
+            }
+            CommandId::Hooks => match args.trim() {
+                "reload" => {
+                    session.reload_extensions();
+                    let n = session.hooks().list().len();
+                    state.transcript.push(TranscriptItem::SystemNotice {
+                        text: format!("Reloaded extensions; {n} hook rule(s) active."),
+                        is_error: false,
+                    });
+                }
+                _ => {
+                    let rules = session.hooks().list();
+                    let msg = if rules.is_empty() {
+                        "No hooks loaded. Configure hooks in ~/.config/soteria/hooks.json, .soteria/hooks.json, or an enabled plugin.".into()
+                    } else {
+                        rules
+                            .into_iter()
+                            .map(|r| {
+                                format!(
+                                    "- {} [{}] ({}) -> {} ({}s)",
+                                    r.event.as_str(),
+                                    r.matcher.as_deref().unwrap_or("*"),
+                                    r.source,
+                                    r.command,
+                                    r.timeout_secs
+                                )
+                            })
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    };
+                    state.transcript.push(TranscriptItem::SystemNotice {
+                        text: msg,
+                        is_error: false,
+                    });
+                }
+            },
+            CommandId::Skills => {
+                let mut parts = args.splitn(2, char::is_whitespace);
+                let sub = parts.next().unwrap_or("").trim();
+                let rest = parts.next().unwrap_or("").trim();
+                if sub == "activate" && !rest.is_empty() {
+                    let found = session
+                        .discovered_skills()
+                        .into_iter()
+                        .find(|s| s.name.eq_ignore_ascii_case(rest));
+                    match found {
+                        Some(skill) => {
+                            let res = session
+                                .active_skills()
+                                .lock()
+                                .expect("skills")
+                                .activate(skill.clone());
+                            let (text, is_error) = match res {
+                                Ok(()) => (
+                                    format!("Activated skill `{}` (~{} tok).", skill.name, skill.tokens),
+                                    false,
+                                ),
+                                Err(e) => (e, true),
+                            };
+                            state.transcript.push(TranscriptItem::SystemNotice { text, is_error });
+                        }
+                        None => state.transcript.push(TranscriptItem::SystemNotice {
+                            text: format!("Skill `{rest}` not found."),
+                            is_error: true,
+                        }),
+                    }
+                } else {
+                    let skills = session.discovered_skills();
+                    let msg = if skills.is_empty() {
+                        "No skills found in ~/.config/soteria/skills, .soteria/skills, or plugins.".into()
+                    } else {
+                        skills
+                            .into_iter()
+                            .map(|s| format!("- {} (~{} tok): {}", s.name, s.tokens, s.description))
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    };
+                    state.transcript.push(TranscriptItem::SystemNotice {
+                        text: msg,
+                        is_error: false,
+                    });
+                }
+            }
+            CommandId::Tasks => {
+                let mut parts = args.splitn(2, char::is_whitespace);
+                let sub = parts.next().unwrap_or("").trim();
+                let rest = parts.next().unwrap_or("").trim();
+                if sub == "create" && !rest.is_empty() {
+                    let task = session
+                        .tasks()
+                        .lock()
+                        .expect("tasks")
+                        .create(rest, "", None);
+                    state.transcript.push(TranscriptItem::SystemNotice {
+                        text: format!("Created task {} ({}).", task.id, task.subject),
+                        is_error: false,
+                    });
+                } else {
+                    let tasks = session.tasks().lock().expect("tasks").list();
+                    let msg = if tasks.is_empty() {
+                        "No session tasks. Use `/tasks create <title>`.".into()
+                    } else {
+                        tasks
+                            .into_iter()
+                            .map(|t| format!("- {} [{:?}] {}", t.id, t.status, t.subject))
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    };
+                    state.transcript.push(TranscriptItem::SystemNotice {
+                        text: msg,
+                        is_error: false,
+                    });
+                }
+            }
+            CommandId::Agents => {
+                let agents: Vec<String> = session
+                    .plugins()
+                    .list()
+                    .into_iter()
+                    .filter(|p| p.enabled)
+                    .flat_map(|p| p.agents)
+                    .map(|a| format!("- {}:{} — {}", a.plugin_name, a.agent_name, a.description))
+                    .collect();
+                let msg = if agents.is_empty() {
+                    "Built-in orchestration runtime ready (depth-capped subagents + monotonic permission inheritance). Add custom agents via plugin `agents/*.md`."
+                        .into()
+                } else {
+                    agents.join("\n")
+                };
+                state.transcript.push(TranscriptItem::SystemNotice {
+                    text: msg,
+                    is_error: false,
+                });
+            }
+            CommandId::Mcp => {
+                handle_mcp_command(state, session, args);
+            }
+            CommandId::Plugin => {
+                handle_plugin_command(state, session, args);
+            }
+            CommandId::Connectors => {
+                handle_connectors_command(state, session, args);
+            }
         }
         return false;
     }
@@ -1786,4 +2061,437 @@ fn detect_git_branch(cwd: &std::path::Path) -> Option<String> {
     }
     let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
     if s.is_empty() { None } else { Some(s) }
+}
+
+fn copy_text_to_clipboard(text: &str) -> Result<&'static str, String> {
+    use std::io::Write;
+    let candidates: &[(&str, &[&str])] = if cfg!(target_os = "macos") {
+        &[("pbcopy", &[])]
+    } else if cfg!(windows) {
+        &[("clip", &[])]
+    } else {
+        &[
+            ("wl-copy", &[]),
+            ("xclip", &["-selection", "clipboard"]),
+            ("xsel", &["--clipboard", "--input"]),
+        ]
+    };
+    for (bin, args) in candidates {
+        if let Ok(mut child) = std::process::Command::new(bin)
+            .args(*args)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+        {
+            if let Some(mut stdin) = child.stdin.take() {
+                let _ = stdin.write_all(text.as_bytes());
+            }
+            if let Ok(status) = child.wait()
+                && status.success()
+            {
+                return Ok(*bin);
+            }
+        }
+    }
+    Err("no supported OS clipboard command succeeded".into())
+}
+
+fn handle_mcp_command(state: &mut AppStateSnapshot, session: &RuntimeSession, args: &str) {
+    use soteria_runtime::{McpConnectionStatus, McpServerConfig, mcp::StoredOAuthToken};
+    let tokens: Vec<&str> = args.split_whitespace().collect();
+    let sub = tokens.first().copied().unwrap_or("list");
+    match sub {
+        "" | "list" => {
+            let entries = session.mcp().list();
+            let text = if entries.is_empty() {
+                "No MCP servers configured. Use `/mcp add <name> <url-or-command> [args...]`."
+                    .into()
+            } else {
+                entries
+                    .into_iter()
+                    .map(|e| {
+                        let status = match e.status {
+                            McpConnectionStatus::Connected => "connected",
+                            McpConnectionStatus::Configured => "configured",
+                            McpConnectionStatus::NeedsAuth => "needs-auth",
+                            McpConnectionStatus::Disabled => "disabled",
+                            McpConnectionStatus::Failed => "failed",
+                        };
+                        format!(
+                            "- {} [{}] ({}) · {} · {} tool(s){}",
+                            e.name,
+                            status,
+                            e.source,
+                            e.config.summary_label(),
+                            e.tools.len(),
+                            e.last_error
+                                .as_deref()
+                                .map(|err| format!(" · err: {err}"))
+                                .unwrap_or_default()
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            };
+            state
+                .transcript
+                .push(TranscriptItem::SystemNotice { text, is_error: false });
+        }
+        "tools" => {
+            let specs = session.mcp().connected_tool_specs();
+            let text = if specs.is_empty() {
+                "No connected MCP tools. Run `/mcp connect <name>` first.".into()
+            } else {
+                specs
+                    .into_iter()
+                    .map(|s| format!("- {} — {}", s.name, s.description))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            };
+            state
+                .transcript
+                .push(TranscriptItem::SystemNotice { text, is_error: false });
+        }
+        "add" if tokens.len() >= 3 => {
+            let name = tokens[1];
+            let target = tokens[2];
+            let cfg = if target.starts_with("http://") || target.starts_with("https://") {
+                McpServerConfig::Http {
+                    url: target.to_string(),
+                    headers: Default::default(),
+                    oauth: None,
+                    disabled: false,
+                }
+            } else {
+                McpServerConfig::Stdio {
+                    command: target.to_string(),
+                    args: tokens[3..].iter().map(|s| (*s).to_string()).collect(),
+                    env: Default::default(),
+                    disabled: false,
+                }
+            };
+            match session.mcp().add_user_server(name, cfg) {
+                Ok(()) => state.transcript.push(TranscriptItem::SystemNotice {
+                    text: format!("Added MCP server `{name}`. Run `/mcp connect {name}`."),
+                    is_error: false,
+                }),
+                Err(e) => state.transcript.push(TranscriptItem::SystemNotice {
+                    text: e,
+                    is_error: true,
+                }),
+            }
+        }
+        "remove" if tokens.len() >= 2 => {
+            let name = tokens[1];
+            match session.mcp().remove_user_server(name) {
+                Ok(true) => state.transcript.push(TranscriptItem::SystemNotice {
+                    text: format!("Removed MCP server `{name}`."),
+                    is_error: false,
+                }),
+                Ok(false) => state.transcript.push(TranscriptItem::SystemNotice {
+                    text: format!("MCP server `{name}` not found in user config."),
+                    is_error: true,
+                }),
+                Err(e) => state.transcript.push(TranscriptItem::SystemNotice {
+                    text: e,
+                    is_error: true,
+                }),
+            }
+        }
+        "enable" | "disable" if tokens.len() >= 2 => {
+            let disable = sub == "disable";
+            let name = tokens[1];
+            match session.mcp().set_disabled(name, disable) {
+                Ok(()) => state.transcript.push(TranscriptItem::SystemNotice {
+                    text: format!(
+                        "MCP server `{name}` {}.",
+                        if disable { "disabled" } else { "enabled" }
+                    ),
+                    is_error: false,
+                }),
+                Err(e) => state.transcript.push(TranscriptItem::SystemNotice {
+                    text: e,
+                    is_error: true,
+                }),
+            }
+        }
+        "revoke" if tokens.len() >= 2 => {
+            let name = tokens[1];
+            session.mcp().revoke_token(name);
+            state.transcript.push(TranscriptItem::SystemNotice {
+                text: format!("Revoked token/session for MCP server `{name}`."),
+                is_error: false,
+            });
+        }
+        "connect" | "resources" | "prompts" if tokens.len() >= 2 => {
+            let name = tokens[1].to_string();
+            let token = tokens.get(2).map(|s| (*s).to_string());
+            let mcp = session.mcp().clone();
+            let notice_tx = state.notice_tx.clone();
+            let op = sub.to_string();
+            state.transcript.push(TranscriptItem::SystemNotice {
+                text: format!("Running `/mcp {op} {name}`..."),
+                is_error: false,
+            });
+            tokio::spawn(async move {
+                if let Some(tok) = token {
+                    mcp.set_token(
+                        &name,
+                        StoredOAuthToken {
+                            access_token: tok,
+                            token_type: Some("Bearer".into()),
+                            refresh_token: None,
+                            expires_at_unix: None,
+                        },
+                    );
+                }
+                let cancel = tokio_util::sync::CancellationToken::new();
+                let (msg, is_error) = match op.as_str() {
+                    "connect" => match mcp.connect(&name, cancel).await {
+                        Ok(tools) => (
+                            format!("Connected MCP `{name}` ({} tool(s)).", tools.len()),
+                            false,
+                        ),
+                        Err(e) => (format!("MCP `{name}` connect failed: {e}"), true),
+                    },
+                    "resources" => match mcp.list_server_resources(&name, cancel).await {
+                        Ok(res) if res.is_empty() => {
+                            (format!("MCP `{name}` exposes no resources."), false)
+                        }
+                        Ok(res) => (
+                            res.into_iter()
+                                .map(|r| format!("- {} ({})", r.uri, r.name))
+                                .collect::<Vec<_>>()
+                                .join("\n"),
+                            false,
+                        ),
+                        Err(e) => (format!("MCP `{name}` resources failed: {e}"), true),
+                    },
+                    _ => match mcp.list_server_prompts(&name, cancel).await {
+                        Ok(prompts) if prompts.is_empty() => {
+                            (format!("MCP `{name}` exposes no prompts."), false)
+                        }
+                        Ok(prompts) => (
+                            prompts
+                                .into_iter()
+                                .map(|p| {
+                                    format!(
+                                        "- {} — {}",
+                                        p.name,
+                                        p.description.as_deref().unwrap_or("")
+                                    )
+                                })
+                                .collect::<Vec<_>>()
+                                .join("\n"),
+                            false,
+                        ),
+                        Err(e) => (format!("MCP `{name}` prompts failed: {e}"), true),
+                    },
+                };
+                if let Some(tx) = notice_tx {
+                    let _ = tx.send((msg, is_error));
+                }
+            });
+        }
+        _ => state.transcript.push(TranscriptItem::SystemNotice {
+            text: "Usage: /mcp [list|add <name> <url-or-cmd>|remove <name>|connect <name> [token]|enable <name>|disable <name>|tools|resources <name>|prompts <name>|revoke <name>]".into(),
+            is_error: true,
+        }),
+    }
+}
+
+fn handle_plugin_command(state: &mut AppStateSnapshot, session: &RuntimeSession, args: &str) {
+    let tokens: Vec<&str> = args.split_whitespace().collect();
+    let sub = tokens.first().copied().unwrap_or("list");
+    let trust = session.trust_mode();
+    match sub {
+        "" | "list" => {
+            let list = session.plugins().list();
+            let text = if list.is_empty() {
+                "No plugins installed. Use `/plugin install <local-path-or-git-url>`.".into()
+            } else {
+                list.into_iter()
+                    .map(|p| {
+                        format!(
+                            "- {} [{}] ({:?}, trusted={}) · {} cmds, {} skills, {} agents, {} hooks, {} MCP",
+                            p.name,
+                            if p.enabled { "enabled" } else { "disabled" },
+                            p.scope,
+                            p.trusted,
+                            p.commands.len(),
+                            p.skills.len(),
+                            p.agents.len(),
+                            p.hooks.len(),
+                            p.mcp_servers.len()
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            };
+            state
+                .transcript
+                .push(TranscriptItem::SystemNotice { text, is_error: false });
+        }
+        "install" if tokens.len() >= 2 => {
+            let target = tokens[1];
+            let res = if target.starts_with("https://")
+                || target.starts_with("http://")
+                || target.starts_with("file://")
+            {
+                session.plugins().install_git(target, trust)
+            } else {
+                session
+                    .plugins()
+                    .install_local(std::path::Path::new(target), trust)
+            };
+            match res {
+                Ok(p) => {
+                    session.reload_extensions();
+                    state.transcript.push(TranscriptItem::SystemNotice {
+                        text: format!(
+                            "Installed plugin `{}` ({} cmds, {} skills, {} hooks, {} MCP).",
+                            p.name,
+                            p.commands.len(),
+                            p.skills.len(),
+                            p.hooks.len(),
+                            p.mcp_servers.len()
+                        ),
+                        is_error: false,
+                    });
+                }
+                Err(e) => state.transcript.push(TranscriptItem::SystemNotice {
+                    text: e,
+                    is_error: true,
+                }),
+            }
+        }
+        "enable" | "disable" if tokens.len() >= 2 => {
+            let enable = sub == "enable";
+            let name = tokens[1];
+            match session.plugins().set_enabled(name, enable, trust) {
+                Ok(()) => {
+                    session.reload_extensions();
+                    state.transcript.push(TranscriptItem::SystemNotice {
+                        text: format!(
+                            "Plugin `{name}` {}.",
+                            if enable { "enabled" } else { "disabled" }
+                        ),
+                        is_error: false,
+                    });
+                }
+                Err(e) => state.transcript.push(TranscriptItem::SystemNotice {
+                    text: e,
+                    is_error: true,
+                }),
+            }
+        }
+        "remove" if tokens.len() >= 2 => {
+            let name = tokens[1];
+            match session.plugins().remove(name, trust) {
+                Ok(true) => {
+                    session.reload_extensions();
+                    state.transcript.push(TranscriptItem::SystemNotice {
+                        text: format!("Removed plugin `{name}`."),
+                        is_error: false,
+                    });
+                }
+                Ok(false) => state.transcript.push(TranscriptItem::SystemNotice {
+                    text: format!("Plugin `{name}` not found."),
+                    is_error: true,
+                }),
+                Err(e) => state.transcript.push(TranscriptItem::SystemNotice {
+                    text: e,
+                    is_error: true,
+                }),
+            }
+        }
+        _ => state.transcript.push(TranscriptItem::SystemNotice {
+            text: "Usage: /plugin [list|install <path-or-url>|enable <name>|disable <name>|remove <name>]".into(),
+            is_error: true,
+        }),
+    }
+}
+
+fn handle_connectors_command(state: &mut AppStateSnapshot, session: &RuntimeSession, args: &str) {
+    let tokens: Vec<&str> = args.split_whitespace().collect();
+    let sub = tokens.first().copied().unwrap_or("list");
+    match sub {
+        "" | "list" => {
+            let text = session
+                .connectors()
+                .list()
+                .into_iter()
+                .map(|c| {
+                    format!(
+                        "- {} (`{}`) [{:?}, auth={:?}] · {} · R:[{}] W:[{}]",
+                        c.display_name,
+                        c.id,
+                        c.status,
+                        c.auth_state,
+                        c.endpoint_or_command,
+                        c.read_tools.join(", "),
+                        c.write_tools.join(", "),
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            state.transcript.push(TranscriptItem::SystemNotice {
+                text,
+                is_error: false,
+            });
+        }
+        "connect" if tokens.len() >= 2 => {
+            let id = tokens[1].to_string();
+            let token = tokens.get(2).map(|s| (*s).to_string());
+            let connectors = session.connectors().clone();
+            let notice_tx = state.notice_tx.clone();
+            state.transcript.push(TranscriptItem::SystemNotice {
+                text: format!("Connecting connector `{id}`..."),
+                is_error: false,
+            });
+            tokio::spawn(async move {
+                let res = connectors
+                    .connect_catalog(
+                        &id,
+                        token.as_deref(),
+                        tokio_util::sync::CancellationToken::new(),
+                    )
+                    .await;
+                let (msg, is_err) = match res {
+                    Ok(desc) => (
+                        format!(
+                            "Connector `{}` connected ({} read, {} write, {} unannotated tools).",
+                            desc.display_name,
+                            desc.read_tools.len(),
+                            desc.write_tools.len(),
+                            desc.unannotated_tools.len()
+                        ),
+                        false,
+                    ),
+                    Err(e) => (e, true),
+                };
+                if let Some(tx) = notice_tx {
+                    let _ = tx.send((msg, is_err));
+                }
+            });
+        }
+        "disconnect" if tokens.len() >= 2 => {
+            let id = tokens[1];
+            match session.connectors().disconnect(id) {
+                Ok(()) => state.transcript.push(TranscriptItem::SystemNotice {
+                    text: format!("Disconnected and revoked token for connector `{id}`."),
+                    is_error: false,
+                }),
+                Err(e) => state.transcript.push(TranscriptItem::SystemNotice {
+                    text: e,
+                    is_error: true,
+                }),
+            }
+        }
+        _ => state.transcript.push(TranscriptItem::SystemNotice {
+            text: "Usage: /connectors [list|connect <id> [bearer-token]|disconnect <id>]".into(),
+            is_error: true,
+        }),
+    }
 }

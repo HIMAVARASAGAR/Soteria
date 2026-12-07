@@ -1,8 +1,14 @@
 //! Authoritative AgentSessionRuntime coordinating scheduler, trust policy, provider streaming, tools, approvals, and SQLite semantic persistence.
 
 use crate::compact::{compact_conversation_history, estimate_message_tokens};
+use crate::connectors::ConnectorRegistry;
+use crate::hooks::{HookEvent, HookRegistry};
 use crate::loop_guard::{LoopGuardDecision, StepToolOutcome, ToolFailureLoopGuard};
+use crate::mcp::McpManager;
+use crate::plugins::PluginManager;
 use crate::scheduler::{ExecutionScheduler, SchedulerConfig, SchedulerDiagnostics};
+use crate::skills::{ActiveSkillRegistry, SkillDefinition, discover_skills_in_dir};
+use crate::tasks::TaskStore;
 use crate::tools::ToolRegistry;
 use chrono::Utc;
 use soteria_core::events::{
@@ -11,7 +17,8 @@ use soteria_core::events::{
 };
 use soteria_core::workbench::{ApprovalChoice, ExecutionTier, FileChangeRecord, WorkbenchState};
 use soteria_providers::{
-    ProviderAdapter, ProviderChatRequest, ProviderError, ProviderMessage, StreamChunk, TokenUsage,
+    ProviderAdapter, ProviderChatRequest, ProviderError, ProviderMessage, ProviderToolSpec,
+    StreamChunk, TokenUsage,
 };
 use soteria_security::approval::build_structured_approval_request;
 use soteria_security::trust::{ToolAuthorization, TrustMode, WorkspaceTrustPolicy};
@@ -62,6 +69,12 @@ pub struct RuntimeSession {
     repo_index: Arc<Mutex<RepositoryIndex>>,
     scheduler: ExecutionScheduler,
     tools: Arc<ToolRegistry>,
+    mcp: McpManager,
+    plugins: PluginManager,
+    hooks: HookRegistry,
+    connectors: ConnectorRegistry,
+    active_skills: Arc<Mutex<ActiveSkillRegistry>>,
+    tasks: Arc<Mutex<TaskStore>>,
     provider: Arc<Mutex<Option<Arc<dyn ProviderAdapter>>>>,
     inner: Arc<Mutex<SessionStateInner>>,
     events_tx: broadcast::Sender<RuntimeEvent>,
@@ -299,25 +312,234 @@ impl RuntimeSession {
     }
 
     pub fn set_trust_mode(&self, mode: TrustMode) {
-        let mut g = self.inner.lock().expect("session mutex");
-        if mode != TrustMode::Trusted {
-            g.trust_policy.session_allowed_tools.clear();
-            if let Some(cancel) = &g.active_turn_cancel {
-                cancel.cancel();
+        {
+            let mut g = self.inner.lock().expect("session mutex");
+            if mode != TrustMode::Trusted {
+                g.trust_policy.session_allowed_tools.clear();
+                if let Some(cancel) = &g.active_turn_cancel {
+                    cancel.cancel();
+                }
+            }
+            g.trust_policy.trust_mode = mode;
+            let now = Utc::now().to_rfc3339();
+            let _ = self.storage.upsert_session(&SessionRecord {
+                id: self.session_id.clone(),
+                cwd: self.cwd.display().to_string(),
+                model: g.model.clone(),
+                provider: g.provider_label.clone(),
+                trust_mode: format!("{mode:?}"),
+                status: "idle".into(),
+                created_at: now.clone(),
+                updated_at: now,
+                title: None,
+                tag: None,
+            });
+        }
+        self.reload_extensions();
+    }
+
+    pub fn mcp(&self) -> &McpManager {
+        &self.mcp
+    }
+
+    pub fn plugins(&self) -> &PluginManager {
+        &self.plugins
+    }
+
+    pub fn hooks(&self) -> &HookRegistry {
+        &self.hooks
+    }
+
+    pub fn connectors(&self) -> &ConnectorRegistry {
+        &self.connectors
+    }
+
+    pub fn active_skills(&self) -> &Arc<Mutex<ActiveSkillRegistry>> {
+        &self.active_skills
+    }
+
+    pub fn tasks(&self) -> &Arc<Mutex<TaskStore>> {
+        &self.tasks
+    }
+
+    pub fn reload_extensions(&self) {
+        let trust = self.trust_mode();
+        self.plugins.reload(trust);
+        self.mcp.reload_configs();
+        for (name, servers) in self.plugins.active_mcp_servers() {
+            self.mcp.register_plugin_servers(&name, servers);
+        }
+        self.hooks.reload(
+            self.storage.config_dir(),
+            &self.cwd,
+            &self.plugins.active_hooks(),
+        );
+    }
+
+    pub fn discovered_skills(&self) -> Vec<SkillDefinition> {
+        let mut all = discover_skills_in_dir(&self.storage.config_dir().join("skills"));
+        if self.trust_mode() == TrustMode::Trusted {
+            all.extend(discover_skills_in_dir(
+                &self.cwd.join(".soteria").join("skills"),
+            ));
+        }
+        all.extend(self.plugins.active_skills());
+        all
+    }
+
+    pub fn all_tool_specs(&self) -> Vec<ProviderToolSpec> {
+        let mut specs = self.tools.specs();
+        specs.extend(self.mcp.connected_tool_specs());
+        specs
+    }
+
+    pub fn rename_current_session(&self, title: &str) -> Result<String, String> {
+        let clean = title.trim();
+        if clean.is_empty() {
+            return Err("Session title cannot be empty. Usage: /rename <title>".into());
+        }
+        self.storage
+            .rename_session(&self.session_id, clean)
+            .map_err(|e| e.to_string())?;
+        Ok(format!("Session renamed to \"{clean}\""))
+    }
+
+    pub fn tag_current_session(&self, tag: &str) -> Result<String, String> {
+        let clean = tag.trim();
+        let opt = (!clean.is_empty() && clean != "clear").then_some(clean);
+        self.storage
+            .tag_session(&self.session_id, opt)
+            .map_err(|e| e.to_string())?;
+        Ok(match opt {
+            Some(t) => format!("Session tagged `{t}`"),
+            None => "Cleared session tag.".into(),
+        })
+    }
+
+    pub fn status_report(&self) -> String {
+        let diag = self.diagnostics();
+        let rec = self.storage.session(&self.session_id).ok().flatten();
+        let mcp_list = self.mcp.list();
+        let mcp_connected = mcp_list
+            .iter()
+            .filter(|e| e.status == crate::mcp::McpConnectionStatus::Connected)
+            .count();
+        let plugins_enabled = self
+            .plugins
+            .list()
+            .into_iter()
+            .filter(|p| p.enabled)
+            .count();
+        let hooks_count = self.hooks.list().into_iter().filter(|h| h.enabled).count();
+        let title_str = rec
+            .as_ref()
+            .and_then(|r| r.title.as_deref())
+            .unwrap_or("(untitled)");
+        let tag_str = rec
+            .as_ref()
+            .and_then(|r| r.tag.as_deref())
+            .unwrap_or("(none)");
+        format!(
+            "Soteria v{}\nSession: {} | Title: {} | Tag: {}\nWorkspace: {}\nTrust: {:?} | Phase: {:?} | Turns: {} | Messages: {}\nProvider: {} | Model: {}\nMCP: {}/{} connected | Plugins active: {} | Hooks active: {} | Active skills: {}",
+            env!("CARGO_PKG_VERSION"),
+            self.session_id,
+            title_str,
+            tag_str,
+            diag.cwd,
+            self.trust_mode(),
+            diag.phase,
+            diag.turn_count,
+            diag.message_count,
+            self.provider_label().as_deref().unwrap_or("unconfigured"),
+            diag.model.as_deref().unwrap_or("unconfigured"),
+            mcp_connected,
+            mcp_list.len(),
+            plugins_enabled,
+            hooks_count,
+            self.active_skills.lock().expect("skills").total_tokens(),
+        )
+    }
+
+    pub fn cost_report(&self) -> String {
+        let ctx = self.context_usage();
+        let (in_toks, out_toks, cache_read, cache_create) = match self.last_usage() {
+            Some(u) => (
+                u.input_tokens,
+                u.output_tokens,
+                u.cache_read_input_tokens,
+                u.cache_creation_input_tokens,
+            ),
+            None => (0, 0, 0, 0),
+        };
+        format!(
+            "Usage summary (current turn & estimate)\nLast turn input: {} tok | output: {} tok | cache read: {} tok | cache write: {} tok\nEstimated active context: {} / {} tok\nNote: USD pricing varies by provider route and is not guessed when rate cards are absent.",
+            in_toks,
+            out_toks,
+            cache_read,
+            cache_create,
+            ctx.estimated_total_tokens,
+            ctx.budget.context_window,
+        )
+    }
+
+    pub fn memory_report(&self, query: &str) -> String {
+        let q = query.trim();
+        let stats = self.memory.stats();
+        if q.is_empty() {
+            return format!(
+                "FTS5 Virtual Memory: {} entry/entries ({} durable), {} artifact blob(s).\nUse /memory <search query> to query archived conversation memory.",
+                stats.total_entries, stats.durable_entries, stats.artifact_count
+            );
+        }
+        match self.memory.search(q, Some(&self.session_id), 8, false) {
+            Ok(hits) if hits.is_empty() => {
+                format!(
+                    "No memory matches for `{q}` ({} total entries indexed).",
+                    stats.total_entries
+                )
+            }
+            Ok(hits) => hits
+                .into_iter()
+                .map(|h| {
+                    let preview: String = h.content.chars().take(160).collect();
+                    format!("- [{} seq={}] {}", h.category.as_str(), h.seq, preview)
+                })
+                .collect::<Vec<_>>()
+                .join("\n"),
+            Err(err) => format!("Memory search failed: {err}"),
+        }
+    }
+
+    pub fn doctor_report(&self) -> String {
+        let report = soteria_workbench::probe_host_capabilities();
+        let git_repo = self.cwd.join(".git").exists();
+        let mcp_list = self.mcp.list();
+        let sandbox_detail = report
+            .execution_environments
+            .first()
+            .map(|e| format!("{} (verified={})", e.detail, e.verified))
+            .unwrap_or_else(|| "unknown".into());
+        let verified_builtin = report.built_in.iter().filter(|c| c.verified).count();
+        let mut out = format!(
+            "Soteria Doctor v{}\nOS: {} | Arch: {}\nConfig dir: {}\nWorkspace: {} (git={})\nSandbox probe: {}\nBuilt-in capabilities verified: {}\nRegistered MCP servers: {} | Plugins: {} | Hooks: {}",
+            env!("CARGO_PKG_VERSION"),
+            std::env::consts::OS,
+            std::env::consts::ARCH,
+            self.storage.config_dir().display(),
+            self.cwd.display(),
+            git_repo,
+            sandbox_detail,
+            verified_builtin,
+            mcp_list.len(),
+            self.plugins.list().len(),
+            self.hooks.list().len(),
+        );
+        for e in &mcp_list {
+            if let Some(err) = &e.last_error {
+                out.push_str(&format!("\n- MCP `{}` issue: {}", e.name, err));
             }
         }
-        g.trust_policy.trust_mode = mode;
-        let now = Utc::now().to_rfc3339();
-        let _ = self.storage.upsert_session(&SessionRecord {
-            id: self.session_id.clone(),
-            cwd: self.cwd.display().to_string(),
-            model: g.model.clone(),
-            provider: g.provider_label.clone(),
-            trust_mode: format!("{mode:?}"),
-            status: "idle".into(),
-            created_at: now.clone(),
-            updated_at: now,
-        });
+        out
     }
 
     pub(crate) fn install_profile(
@@ -377,10 +599,20 @@ impl RuntimeSession {
     }
 
     fn system_prompt(&self) -> String {
-        format!(
+        let mut base = format!(
             "You are Soteria, an engineering and cybersecurity workbench operating in {}. Be concise, accurate, and cite only observed files/tool outputs.",
             self.cwd.display()
-        )
+        );
+        let skills_prompt = self
+            .active_skills
+            .lock()
+            .expect("skills mutex")
+            .format_prompt();
+        if !skills_prompt.is_empty() {
+            base.push_str("\n\n");
+            base.push_str(&skills_prompt);
+        }
+        base
     }
 
     pub fn request_size(&self) -> soteria_workbench::RequestSizeReport {
@@ -398,7 +630,7 @@ impl RuntimeSession {
                 preview: "Workspace policy & instructions".into(),
             });
         }
-        let tool_specs = self.tools.specs();
+        let tool_specs = self.all_tool_specs();
         let tool_toks: u64 = tool_specs
             .iter()
             .map(|s| {
@@ -527,8 +759,7 @@ impl RuntimeSession {
         let model = g.model.as_deref().unwrap_or("gpt-4o");
         let system_prompt_tokens = estimate_text_tokens(&self.system_prompt());
         let tool_schema_tokens: u64 = self
-            .tools
-            .specs()
+            .all_tool_specs()
             .iter()
             .map(|s| {
                 estimate_text_tokens(&s.name)
@@ -776,6 +1007,23 @@ impl RuntimeSession {
 
     /// Executes one full interactive turn (provider stream -> tool calls with policy/approval -> follow-up stream).
     pub async fn submit_user_turn(&self, user_text: &str) -> Result<String, String> {
+        let trust_mode = self.trust_mode();
+        let prompt_hook = self
+            .hooks
+            .run_hooks(
+                HookEvent::UserPromptSubmit,
+                "UserPromptSubmit",
+                serde_json::json!({ "prompt": user_text }),
+                &self.cwd,
+                trust_mode,
+            )
+            .await;
+        if prompt_hook.blocked {
+            return Err(prompt_hook
+                .reason
+                .unwrap_or_else(|| "Prompt blocked by UserPromptSubmit hook.".into()));
+        }
+
         let turn_id = Uuid::new_v4().to_string();
         let cancel = CancellationToken::new();
         let started = std::time::Instant::now();
@@ -957,7 +1205,7 @@ impl RuntimeSession {
             let req = ProviderChatRequest {
                 model: model.to_owned(),
                 messages: messages_snapshot,
-                tools: self.tools.specs(),
+                tools: self.all_tool_specs(),
                 max_tokens: Some(4096),
                 reasoning,
             };
@@ -1121,125 +1369,184 @@ impl RuntimeSession {
                     tool_use_id: tc.id.clone(),
                 });
 
-                let (tool_output, is_error, summary) = if let Some(tool) = self.tools.get(&tc.name)
-                {
-                    let target = tool.target_path(&tc.arguments);
-                    let auth = {
-                        let g = self.inner.lock().expect("session mutex");
-                        g.trust_policy.evaluate_tool(
-                            tool.name(),
-                            tool.is_read_only(),
-                            target.as_deref(),
+                let (tool_output, is_error, summary) = {
+                    let pre_hook = self
+                        .hooks
+                        .run_hooks(
+                            HookEvent::PreToolUse,
+                            &tc.name,
+                            serde_json::json!({
+                                "tool_use_id": tc.id,
+                                "arguments": tc.arguments,
+                            }),
+                            &self.cwd,
+                            self.trust_mode(),
                         )
-                    };
-
-                    let allowed = match auth {
-                        ToolAuthorization::Allow => Ok(()),
-                        ToolAuthorization::Deny(reason) => Err(reason.to_string()),
-                        ToolAuthorization::NeedsApproval => {
-                            self.set_phase(ExecutionPhase::Approval, Some(tc.name.clone()));
-                            let req_id = Uuid::new_v4().to_string();
-                            let approval = build_structured_approval_request(
-                                req_id.clone(),
-                                &self.session_id,
+                        .await;
+                    if pre_hook.blocked {
+                        let reason = pre_hook.reason.unwrap_or_else(|| {
+                            format!("Blocked by PreToolUse hook for `{}`", tc.name)
+                        });
+                        self.emit_semantic(SemanticEvent::ToolFailed {
+                            tool_use_id: tc.id.clone(),
+                            error: reason.clone(),
+                        });
+                        (reason, true, "Blocked by PreToolUse hook".into())
+                    } else if let Some(tool) = self.tools.get(&tc.name) {
+                        let target = tool.target_path(&tc.arguments);
+                        let allowed = self
+                            .authorize_tool_call(
                                 tool.name(),
+                                tool.is_read_only(),
+                                target.as_deref(),
                                 &tc.id,
                                 &tc.arguments,
-                                Some(&self.cwd.display().to_string()),
-                                ExecutionTier::Host,
-                                Some("session-policy"),
-                            );
-                            let (tx, rx) = oneshot::channel();
-                            {
-                                let mut g = self.inner.lock().expect("session mutex");
-                                g.status = RuntimeSessionStatus::AwaitingPermission;
-                                g.pending_approvals.insert(
-                                    req_id.clone(),
-                                    PendingApprovalEntry {
-                                        tool_name: tool.name().to_string(),
-                                        tool_use_id: tc.id.clone(),
-                                        tx,
-                                    },
-                                );
-                            }
-                            self.emit_semantic(SemanticEvent::ApprovalRequested {
-                                approval: approval.clone(),
-                            });
-                            let _ = self.events_tx.send(RuntimeEvent::PermissionRequested {
-                                session_id: self.session_id.clone(),
-                                request_id: req_id.clone(),
-                                approval: Box::new(approval),
-                            });
-
-                            let choice = tokio::select! {
-                                _ = cancel.cancelled() => {
-                                    self.resolve_permission(&req_id, ApprovalChoice::Deny);
-                                    return Err(ProviderError::Cancelled);
-                                }
-                                c = rx => c.unwrap_or(ApprovalChoice::Deny),
-                            };
-                            self.set_phase(ExecutionPhase::Tool, None);
-                            if matches!(choice, ApprovalChoice::Deny) {
-                                Err(format!("Permission denied for tool {}", tc.name))
-                            } else {
-                                Ok(())
-                            }
-                        }
-                    };
-
-                    match allowed {
-                        Err(msg) => {
-                            self.emit_semantic(SemanticEvent::ToolFailed {
-                                tool_use_id: tc.id.clone(),
-                                error: msg.clone(),
-                            });
-                            (msg, true, "Denied by policy".into())
-                        }
-                        Ok(()) => {
-                            let res = tool.execute(&self.cwd, &tc.arguments, cancel.clone()).await;
-                            if res.is_error {
+                                &cancel,
+                            )
+                            .await?;
+                        match allowed {
+                            Err(msg) => {
                                 self.emit_semantic(SemanticEvent::ToolFailed {
                                     tool_use_id: tc.id.clone(),
-                                    error: res.summary.clone(),
+                                    error: msg.clone(),
                                 });
-                            } else {
-                                self.emit_semantic(SemanticEvent::ToolCompleted {
-                                    tool_use_id: tc.id.clone(),
-                                    tool_name: Some(tool.name().to_string()),
-                                    summary: Some(res.summary.clone()),
-                                });
-                                if let Some(diff) = res.file_diff
-                                    && let Some(p) = target
-                                {
-                                    let rel_or_disp = p
-                                        .strip_prefix(&self.cwd)
-                                        .unwrap_or(&p)
-                                        .display()
-                                        .to_string();
-                                    self.emit_semantic(SemanticEvent::FileChanged {
-                                        change: FileChangeRecord {
-                                            path: rel_or_disp,
-                                            operation: diff.operation,
-                                            insertions: Some(diff.insertions),
-                                            deletions: Some(diff.deletions),
-                                            tool_use_id: Some(tc.id.clone()),
-                                            timestamp: Utc::now().to_rfc3339(),
-                                            diff_text: Some(diff.unified_diff),
-                                            summary: Some(res.summary.clone()),
-                                        },
+                                (msg, true, "Denied by policy".into())
+                            }
+                            Ok(()) => {
+                                let res =
+                                    tool.execute(&self.cwd, &tc.arguments, cancel.clone()).await;
+                                if res.is_error {
+                                    self.emit_semantic(SemanticEvent::ToolFailed {
+                                        tool_use_id: tc.id.clone(),
+                                        error: res.summary.clone(),
                                     });
+                                } else {
+                                    self.emit_semantic(SemanticEvent::ToolCompleted {
+                                        tool_use_id: tc.id.clone(),
+                                        tool_name: Some(tool.name().to_string()),
+                                        summary: Some(res.summary.clone()),
+                                    });
+                                    if let Some(diff) = res.file_diff
+                                        && let Some(p) = target
+                                    {
+                                        let rel_or_disp = p
+                                            .strip_prefix(&self.cwd)
+                                            .unwrap_or(&p)
+                                            .display()
+                                            .to_string();
+                                        self.emit_semantic(SemanticEvent::FileChanged {
+                                            change: FileChangeRecord {
+                                                path: rel_or_disp,
+                                                operation: diff.operation,
+                                                insertions: Some(diff.insertions),
+                                                deletions: Some(diff.deletions),
+                                                tool_use_id: Some(tc.id.clone()),
+                                                timestamp: Utc::now().to_rfc3339(),
+                                                diff_text: Some(diff.unified_diff),
+                                                summary: Some(res.summary.clone()),
+                                            },
+                                        });
+                                    }
+                                }
+                                let _ = self
+                                    .hooks
+                                    .run_hooks(
+                                        HookEvent::PostToolUse,
+                                        tool.name(),
+                                        serde_json::json!({
+                                            "tool_use_id": tc.id,
+                                            "is_error": res.is_error,
+                                            "summary": res.summary,
+                                        }),
+                                        &self.cwd,
+                                        self.trust_mode(),
+                                    )
+                                    .await;
+                                (res.output, res.is_error, res.summary)
+                            }
+                        }
+                    } else if let Some((server_name, mcp_tool, is_read_only)) =
+                        self.mcp.resolve_qualified_tool(&tc.name)
+                    {
+                        let allowed = self
+                            .authorize_tool_call(
+                                &tc.name,
+                                is_read_only,
+                                None,
+                                &tc.id,
+                                &tc.arguments,
+                                &cancel,
+                            )
+                            .await?;
+                        match allowed {
+                            Err(msg) => {
+                                self.emit_semantic(SemanticEvent::ToolFailed {
+                                    tool_use_id: tc.id.clone(),
+                                    error: msg.clone(),
+                                });
+                                (msg, true, "Denied by policy".into())
+                            }
+                            Ok(()) => {
+                                match self
+                                    .mcp
+                                    .call_server_tool(
+                                        &server_name,
+                                        &mcp_tool,
+                                        tc.arguments.clone(),
+                                        cancel.clone(),
+                                    )
+                                    .await
+                                {
+                                    Ok(res) => {
+                                        let summary = format!("MCP {server_name}/{mcp_tool}");
+                                        if res.is_error {
+                                            self.emit_semantic(SemanticEvent::ToolFailed {
+                                                tool_use_id: tc.id.clone(),
+                                                error: summary.clone(),
+                                            });
+                                        } else {
+                                            self.emit_semantic(SemanticEvent::ToolCompleted {
+                                                tool_use_id: tc.id.clone(),
+                                                tool_name: Some(tc.name.clone()),
+                                                summary: Some(summary.clone()),
+                                            });
+                                        }
+                                        let _ = self
+                                            .hooks
+                                            .run_hooks(
+                                                HookEvent::PostToolUse,
+                                                &tc.name,
+                                                serde_json::json!({
+                                                    "tool_use_id": tc.id,
+                                                    "is_error": res.is_error,
+                                                    "summary": summary,
+                                                }),
+                                                &self.cwd,
+                                                self.trust_mode(),
+                                            )
+                                            .await;
+                                        (res.content_text, res.is_error, summary)
+                                    }
+                                    Err(err) => {
+                                        let msg =
+                                            format!("MCP `{server_name}/{mcp_tool}` failed: {err}");
+                                        self.emit_semantic(SemanticEvent::ToolFailed {
+                                            tool_use_id: tc.id.clone(),
+                                            error: msg.clone(),
+                                        });
+                                        (msg, true, "MCP error".into())
+                                    }
                                 }
                             }
-                            (res.output, res.is_error, res.summary)
                         }
+                    } else {
+                        let msg = format!("Unknown tool `{}`", tc.name);
+                        self.emit_semantic(SemanticEvent::ToolFailed {
+                            tool_use_id: tc.id.clone(),
+                            error: msg.clone(),
+                        });
+                        (msg, true, "Unknown tool".into())
                     }
-                } else {
-                    let msg = format!("Unknown tool `{}`", tc.name);
-                    self.emit_semantic(SemanticEvent::ToolFailed {
-                        tool_use_id: tc.id.clone(),
-                        error: msg.clone(),
-                    });
-                    (msg, true, "Unknown tool".into())
                 };
 
                 let tool_output = soteria_core::redaction::redact_secrets(&tool_output);
@@ -1314,6 +1621,75 @@ impl RuntimeSession {
         Ok(final_text)
     }
 
+    async fn authorize_tool_call(
+        &self,
+        tool_name: &str,
+        is_read_only: bool,
+        target: Option<&std::path::Path>,
+        tool_use_id: &str,
+        arguments: &serde_json::Value,
+        cancel: &CancellationToken,
+    ) -> Result<Result<(), String>, ProviderError> {
+        let auth = {
+            let g = self.inner.lock().expect("session mutex");
+            g.trust_policy
+                .evaluate_tool(tool_name, is_read_only, target)
+        };
+        match auth {
+            ToolAuthorization::Allow => Ok(Ok(())),
+            ToolAuthorization::Deny(reason) => Ok(Err(reason.to_string())),
+            ToolAuthorization::NeedsApproval => {
+                self.set_phase(ExecutionPhase::Approval, Some(tool_name.to_string()));
+                let req_id = Uuid::new_v4().to_string();
+                let approval = build_structured_approval_request(
+                    req_id.clone(),
+                    &self.session_id,
+                    tool_name,
+                    tool_use_id,
+                    arguments,
+                    Some(&self.cwd.display().to_string()),
+                    ExecutionTier::Host,
+                    Some("session-policy"),
+                );
+                let (tx, rx) = oneshot::channel();
+                {
+                    let mut g = self.inner.lock().expect("session mutex");
+                    g.status = RuntimeSessionStatus::AwaitingPermission;
+                    g.pending_approvals.insert(
+                        req_id.clone(),
+                        PendingApprovalEntry {
+                            tool_name: tool_name.to_string(),
+                            tool_use_id: tool_use_id.to_string(),
+                            tx,
+                        },
+                    );
+                }
+                self.emit_semantic(SemanticEvent::ApprovalRequested {
+                    approval: approval.clone(),
+                });
+                let _ = self.events_tx.send(RuntimeEvent::PermissionRequested {
+                    session_id: self.session_id.clone(),
+                    request_id: req_id.clone(),
+                    approval: Box::new(approval),
+                });
+
+                let choice = tokio::select! {
+                    _ = cancel.cancelled() => {
+                        self.resolve_permission(&req_id, ApprovalChoice::Deny);
+                        return Err(ProviderError::Cancelled);
+                    }
+                    c = rx => c.unwrap_or(ApprovalChoice::Deny),
+                };
+                self.set_phase(ExecutionPhase::Tool, None);
+                if matches!(choice, ApprovalChoice::Deny) {
+                    Ok(Err(format!("Permission denied for tool {tool_name}")))
+                } else {
+                    Ok(Ok(()))
+                }
+            }
+        }
+    }
+
     fn set_phase(&self, phase: ExecutionPhase, detail: Option<String>) {
         let mut g = self.inner.lock().expect("session mutex");
         g.phase = phase;
@@ -1334,6 +1710,15 @@ impl RuntimeSession {
     }
 }
 
+struct SessionExtensions {
+    mcp: McpManager,
+    plugins: PluginManager,
+    hooks: HookRegistry,
+    connectors: ConnectorRegistry,
+    active_skills: Arc<Mutex<ActiveSkillRegistry>>,
+    tasks: Arc<Mutex<TaskStore>>,
+}
+
 pub struct AgentSessionRuntime {
     storage: StorageDb,
     sessions: Mutex<HashMap<String, RuntimeSession>>,
@@ -1349,6 +1734,27 @@ impl AgentSessionRuntime {
 
     pub fn storage(&self) -> &StorageDb {
         &self.storage
+    }
+
+    fn build_extensions(&self, cwd: &std::path::Path, trust_mode: TrustMode) -> SessionExtensions {
+        let plugins = PluginManager::load(self.storage.config_dir(), cwd, trust_mode);
+        let mcp = McpManager::load(self.storage.config_dir(), cwd);
+        for (name, servers) in plugins.active_mcp_servers() {
+            mcp.register_plugin_servers(&name, servers);
+        }
+        let hooks = HookRegistry::load(self.storage.config_dir(), cwd);
+        hooks.set_plugin_rules(plugins.active_hooks());
+        let connectors = ConnectorRegistry::new(mcp.clone());
+        let active_skills = Arc::new(Mutex::new(ActiveSkillRegistry::with_budget(16_000)));
+        let tasks = Arc::new(Mutex::new(TaskStore::default()));
+        SessionExtensions {
+            mcp,
+            plugins,
+            hooks,
+            connectors,
+            active_skills,
+            tasks,
+        }
     }
 
     fn model_for_session(
@@ -1414,6 +1820,8 @@ impl AgentSessionRuntime {
                 status: "idle".into(),
                 created_at: now.clone(),
                 updated_at: now,
+                title: None,
+                tag: None,
             })
             .map_err(|e| e.to_string())?;
 
@@ -1451,6 +1859,7 @@ impl AgentSessionRuntime {
         ));
         let repo_index = Arc::new(Mutex::new(RepositoryIndex::new(&cwd_path, None)));
         let (events_tx, _) = broadcast::channel(256);
+        let ext = self.build_extensions(&cwd_path, trust_mode);
         let session = RuntimeSession {
             session_id: session_id.clone(),
             cwd: cwd_path.clone(),
@@ -1459,6 +1868,12 @@ impl AgentSessionRuntime {
             repo_index,
             scheduler: ExecutionScheduler::new(SchedulerConfig::default()),
             tools: Arc::new(ToolRegistry::default_cp1()),
+            mcp: ext.mcp,
+            plugins: ext.plugins,
+            hooks: ext.hooks,
+            connectors: ext.connectors,
+            active_skills: ext.active_skills,
+            tasks: ext.tasks,
             provider: Arc::new(Mutex::new(provider)),
             inner: Arc::new(Mutex::new(SessionStateInner {
                 status: RuntimeSessionStatus::Idle,
@@ -1527,6 +1942,50 @@ impl AgentSessionRuntime {
                 &current.session_id,
             )?
         };
+        self.sessions
+            .lock()
+            .expect("sessions mutex")
+            .remove(&current.session_id);
+        Ok(next)
+    }
+
+    /// Forks/branches the current session's persisted history into a fresh branched conversation.
+    pub fn branch_session(&self, current: &RuntimeSession) -> Result<RuntimeSession, String> {
+        if current.diagnostics().active_turn_id.is_some() {
+            return Err("Finish or interrupt the active turn before branching.".into());
+        }
+        let provider = current.provider.lock().expect("provider mutex").clone();
+        let next = self.new_conversation(
+            current.cwd.clone(),
+            current.trust_mode(),
+            provider,
+            &current.session_id,
+        )?;
+        self.storage
+            .fork_session_messages(&current.session_id, &next.session_id)
+            .map_err(|e| e.to_string())?;
+        let restored: Vec<ProviderMessage> = self
+            .storage
+            .load_messages(&next.session_id)
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .filter_map(|m| match m.role.as_str() {
+                "user" => Some(ProviderMessage::User { content: m.content }),
+                "assistant" => Some(ProviderMessage::Assistant {
+                    content: Some(m.content),
+                    tool_calls: Vec::new(),
+                }),
+                _ => None,
+            })
+            .collect();
+        next.inner.lock().expect("session mutex").messages = restored;
+        let _ = self.storage.rename_session(
+            &next.session_id,
+            &format!(
+                "Branch of {}",
+                &current.session_id[..8.min(current.session_id.len())]
+            ),
+        );
         self.sessions
             .lock()
             .expect("sessions mutex")
@@ -1608,6 +2067,7 @@ impl AgentSessionRuntime {
         ));
         let repo_index = Arc::new(Mutex::new(RepositoryIndex::new(&cwd_path, None)));
         let (events_tx, _) = broadcast::channel(256);
+        let ext = self.build_extensions(&cwd_path, trust_mode);
         let session = RuntimeSession {
             session_id: session_id.to_string(),
             cwd: cwd_path.clone(),
@@ -1616,6 +2076,12 @@ impl AgentSessionRuntime {
             repo_index,
             scheduler: ExecutionScheduler::new(SchedulerConfig::default()),
             tools: Arc::new(ToolRegistry::default_cp1()),
+            mcp: ext.mcp,
+            plugins: ext.plugins,
+            hooks: ext.hooks,
+            connectors: ext.connectors,
+            active_skills: ext.active_skills,
+            tasks: ext.tasks,
             provider: Arc::new(Mutex::new(provider)),
             inner: Arc::new(Mutex::new(SessionStateInner {
                 status: RuntimeSessionStatus::Idle,

@@ -43,6 +43,10 @@ pub struct SessionRecord {
     pub status: String,
     pub created_at: String,
     pub updated_at: String,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub tag: Option<String>,
 }
 
 fn session_record(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionRecord> {
@@ -55,6 +59,8 @@ fn session_record(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionRecord> {
         status: row.get(5)?,
         created_at: row.get(6)?,
         updated_at: row.get(7)?,
+        title: row.get(8).ok().flatten(),
+        tag: row.get(9).ok().flatten(),
     })
 }
 
@@ -183,7 +189,9 @@ impl StorageDb {
                 trust_mode TEXT NOT NULL,
                 status TEXT NOT NULL,
                 created_at TEXT NOT NULL,
-                updated_at TEXT NOT NULL
+                updated_at TEXT NOT NULL,
+                title TEXT,
+                tag TEXT
             );
 
             CREATE TABLE IF NOT EXISTS messages (
@@ -208,6 +216,8 @@ impl StorageDb {
             );
             ",
         )?;
+        let _ = conn.execute("ALTER TABLE sessions ADD COLUMN title TEXT", []);
+        let _ = conn.execute("ALTER TABLE sessions ADD COLUMN tag TEXT", []);
         Ok(())
     }
 
@@ -236,14 +246,16 @@ impl StorageDb {
     pub fn upsert_session(&self, rec: &SessionRecord) -> Result<(), StorageError> {
         let conn = self.conn.lock().expect("db mutex poisoned");
         conn.execute(
-            "INSERT INTO sessions (id, cwd, model, provider, trust_mode, status, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+            "INSERT INTO sessions (id, cwd, model, provider, trust_mode, status, created_at, updated_at, title, tag)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
              ON CONFLICT(id) DO UPDATE SET
                model = excluded.model,
                provider = excluded.provider,
                trust_mode = excluded.trust_mode,
                status = excluded.status,
-               updated_at = excluded.updated_at",
+               updated_at = excluded.updated_at,
+               title = COALESCE(excluded.title, sessions.title),
+               tag = COALESCE(excluded.tag, sessions.tag)",
             params![
                 rec.id,
                 rec.cwd,
@@ -252,10 +264,67 @@ impl StorageDb {
                 rec.trust_mode,
                 rec.status,
                 rec.created_at,
-                rec.updated_at
+                rec.updated_at,
+                rec.title,
+                rec.tag
             ],
         )?;
         Ok(())
+    }
+
+    pub fn rename_session(&self, id: &str, title: &str) -> Result<(), StorageError> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        conn.execute(
+            "UPDATE sessions SET title = ?2, updated_at = ?3 WHERE id = ?1",
+            params![id, title, Utc::now().to_rfc3339()],
+        )?;
+        Ok(())
+    }
+
+    pub fn tag_session(&self, id: &str, tag: Option<&str>) -> Result<(), StorageError> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        conn.execute(
+            "UPDATE sessions SET tag = ?2, updated_at = ?3 WHERE id = ?1",
+            params![id, tag, Utc::now().to_rfc3339()],
+        )?;
+        Ok(())
+    }
+
+    pub fn fork_session_messages(
+        &self,
+        source_id: &str,
+        target_id: &str,
+    ) -> Result<usize, StorageError> {
+        let mut conn = self.conn.lock().expect("db mutex poisoned");
+        let tx = conn.transaction()?;
+        let mut copied = 0usize;
+        {
+            let mut stmt = tx.prepare(
+                "SELECT seq, role, content, token_usage_json, created_at FROM messages WHERE session_id = ?1 ORDER BY seq ASC",
+            )?;
+            let rows: Vec<(i64, String, String, Option<String>, String)> = stmt
+                .query_map(params![source_id], |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                    ))
+                })?
+                .collect::<Result<_, _>>()?;
+            for (seq, role, content, usage, created_at) in rows {
+                let msg_id = uuid::Uuid::new_v4().to_string();
+                tx.execute(
+                    "INSERT INTO messages (id, session_id, seq, role, content, token_usage_json, created_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                    params![msg_id, target_id, seq, role, content, usage, created_at],
+                )?;
+                copied += 1;
+            }
+        }
+        tx.commit()?;
+        Ok(copied)
     }
 
     pub fn reasoning_preference(
@@ -324,7 +393,7 @@ impl StorageDb {
 
     pub fn session(&self, id: &str) -> Result<Option<SessionRecord>, StorageError> {
         let conn = self.conn.lock().expect("db mutex poisoned");
-        Ok(conn.query_row("SELECT id, cwd, model, provider, trust_mode, status, created_at, updated_at FROM sessions WHERE id = ?1", [id], session_record).optional()?)
+        Ok(conn.query_row("SELECT id, cwd, model, provider, trust_mode, status, created_at, updated_at, title, tag FROM sessions WHERE id = ?1", [id], session_record).optional()?)
     }
 
     pub fn workspace_sessions(
@@ -333,7 +402,7 @@ impl StorageDb {
         excluding: &str,
     ) -> Result<Vec<SessionRecord>, StorageError> {
         let conn = self.conn.lock().expect("db mutex poisoned");
-        let mut stmt = conn.prepare("SELECT id, cwd, model, provider, trust_mode, status, created_at, updated_at FROM sessions WHERE cwd = ?1 AND id <> ?2 ORDER BY updated_at DESC, id")?;
+        let mut stmt = conn.prepare("SELECT id, cwd, model, provider, trust_mode, status, created_at, updated_at, title, tag FROM sessions WHERE cwd = ?1 AND id <> ?2 ORDER BY updated_at DESC, id")?;
         Ok(stmt
             .query_map(params![cwd.to_string_lossy(), excluding], session_record)?
             .collect::<Result<_, _>>()?)
@@ -342,7 +411,7 @@ impl StorageDb {
     pub fn list_recent_sessions(&self, limit: usize) -> Result<Vec<SessionRecord>, StorageError> {
         let conn = self.conn.lock().expect("db mutex poisoned");
         let mut stmt = conn.prepare(
-            "SELECT id, cwd, model, provider, trust_mode, status, created_at, updated_at
+            "SELECT id, cwd, model, provider, trust_mode, status, created_at, updated_at, title, tag
              FROM sessions ORDER BY updated_at DESC LIMIT ?1",
         )?;
         let rows = stmt
@@ -498,6 +567,8 @@ mod tests {
             status: "idle".into(),
             created_at: now.clone(),
             updated_at: now,
+            title: None,
+            tag: None,
         })
         .unwrap();
 
@@ -540,5 +611,31 @@ mod tests {
         assert_eq!(replayed.cwd.as_deref(), Some("/tmp/repo"));
         let tc = replayed.tool_calls.get("tu-1").unwrap();
         assert_eq!(tc.state, ToolCallState::Succeeded);
+
+        db.rename_session("sess-1", "Security review").unwrap();
+        db.tag_session("sess-1", Some("audit")).unwrap();
+        let rec = db.session("sess-1").unwrap().unwrap();
+        assert_eq!(rec.title.as_deref(), Some("Security review"));
+        assert_eq!(rec.tag.as_deref(), Some("audit"));
+
+        db.upsert_session(&SessionRecord {
+            id: "sess-2".into(),
+            cwd: "/tmp/repo".into(),
+            model: Some("gpt-4o".into()),
+            provider: Some("openai".into()),
+            trust_mode: "trusted".into(),
+            status: "idle".into(),
+            created_at: Utc::now().to_rfc3339(),
+            updated_at: Utc::now().to_rfc3339(),
+            title: Some("Branch".into()),
+            tag: None,
+        })
+        .unwrap();
+        let copied = db.fork_session_messages("sess-1", "sess-2").unwrap();
+        assert_eq!(copied, 1);
+        assert_eq!(
+            db.load_messages("sess-2").unwrap()[0].content,
+            "check src/app.ts"
+        );
     }
 }

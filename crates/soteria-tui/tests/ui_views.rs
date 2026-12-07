@@ -43,6 +43,7 @@ fn base_state(palette: SoteriaPaletteId) -> AppStateSnapshot {
         modal: ModalState::None,
         last_tokens: Some((1200, 145)),
         modal_tx: None,
+        notice_tx: None,
     }
 }
 

@@ -24,6 +24,23 @@ pub enum CommandId {
     Details,
     Export,
     Queue,
+    Mcp,
+    Plugin,
+    Connectors,
+    Hooks,
+    Skills,
+    Permissions,
+    Status,
+    Cost,
+    Copy,
+    Rename,
+    Tag,
+    Branch,
+    Memory,
+    Doctor,
+    Version,
+    Tasks,
+    Agents,
     Clear,
     Exit,
 }
@@ -210,6 +227,142 @@ pub const COMMANDS: &[CommandSpec] = &[
         category: "Sessions",
     },
     CommandSpec {
+        id: CommandId::Mcp,
+        slash: "/mcp",
+        aliases: &[],
+        arguments: "[list|add|remove|connect|enable|disable|tools|resources|prompts]",
+        label: "Inspect, configure, authenticate, and manage MCP servers",
+        category: "Extensions",
+    },
+    CommandSpec {
+        id: CommandId::Plugin,
+        slash: "/plugin",
+        aliases: &["/plugins"],
+        arguments: "[list|install|enable|disable|remove]",
+        label: "Install, enable, disable, or inspect Soteria plugins",
+        category: "Extensions",
+    },
+    CommandSpec {
+        id: CommandId::Connectors,
+        slash: "/connectors",
+        aliases: &["/integrations"],
+        arguments: "[list|connect|disconnect]",
+        label: "Inspect available vs connected external integrations & auth state",
+        category: "Extensions",
+    },
+    CommandSpec {
+        id: CommandId::Hooks,
+        slash: "/hooks",
+        aliases: &[],
+        arguments: "[list|reload]",
+        label: "Inspect active PreToolUse / PostToolUse / UserPromptSubmit hooks",
+        category: "Extensions",
+    },
+    CommandSpec {
+        id: CommandId::Skills,
+        slash: "/skills",
+        aliases: &[],
+        arguments: "[list|activate <name>]",
+        label: "Discover and activate workspace or plugin skills",
+        category: "Extensions",
+    },
+    CommandSpec {
+        id: CommandId::Permissions,
+        slash: "/permissions",
+        aliases: &["/perms"],
+        arguments: "[read-only|trusted]",
+        label: "Inspect or change session permission & trust policy",
+        category: "Security",
+    },
+    CommandSpec {
+        id: CommandId::Status,
+        slash: "/status",
+        aliases: &[],
+        arguments: "",
+        label: "Show session, workspace, provider, MCP, and trust summary",
+        category: "Telemetry",
+    },
+    CommandSpec {
+        id: CommandId::Cost,
+        slash: "/cost",
+        aliases: &["/usage"],
+        arguments: "",
+        label: "Show token consumption and active context breakdown",
+        category: "Telemetry",
+    },
+    CommandSpec {
+        id: CommandId::Copy,
+        slash: "/copy",
+        aliases: &[],
+        arguments: "",
+        label: "Copy the latest assistant response to the system clipboard",
+        category: "Sessions",
+    },
+    CommandSpec {
+        id: CommandId::Rename,
+        slash: "/rename",
+        aliases: &[],
+        arguments: "<title>",
+        label: "Rename the current conversation",
+        category: "Sessions",
+    },
+    CommandSpec {
+        id: CommandId::Tag,
+        slash: "/tag",
+        aliases: &[],
+        arguments: "[label|clear]",
+        label: "Set or clear a tag on the current conversation",
+        category: "Sessions",
+    },
+    CommandSpec {
+        id: CommandId::Branch,
+        slash: "/branch",
+        aliases: &["/fork"],
+        arguments: "",
+        label: "Fork the current conversation history into a new session branch",
+        category: "Sessions",
+    },
+    CommandSpec {
+        id: CommandId::Memory,
+        slash: "/memory",
+        aliases: &[],
+        arguments: "[query]",
+        label: "Search or inspect archived FTS5 conversation memory",
+        category: "Telemetry",
+    },
+    CommandSpec {
+        id: CommandId::Doctor,
+        slash: "/doctor",
+        aliases: &[],
+        arguments: "",
+        label: "Run local runtime, sandbox, capability, and extension diagnostics",
+        category: "Telemetry",
+    },
+    CommandSpec {
+        id: CommandId::Version,
+        slash: "/version",
+        aliases: &[],
+        arguments: "",
+        label: "Show Soteria version and build information",
+        category: "Help",
+    },
+    CommandSpec {
+        id: CommandId::Tasks,
+        slash: "/tasks",
+        aliases: &[],
+        arguments: "[list|create <title>]",
+        label: "Inspect or manage background & DAG session tasks",
+        category: "Orchestration",
+    },
+    CommandSpec {
+        id: CommandId::Agents,
+        slash: "/agents",
+        aliases: &[],
+        arguments: "[list]",
+        label: "List built-in and plugin agent definitions",
+        category: "Orchestration",
+    },
+    CommandSpec {
         id: CommandId::Clear,
         slash: "/clear",
         aliases: &["/reset", "/new"],
@@ -301,6 +454,151 @@ Output reservation: {}
                 writeln!(output, "{}: {} tokens", row.name, row.tokens).unwrap();
             }
             Ok(output)
+        }
+        CommandId::Status => Ok(session.status_report()),
+        CommandId::Cost => Ok(session.cost_report()),
+        CommandId::Doctor => Ok(session.doctor_report()),
+        CommandId::Version => Ok(format!(
+            "soteria {} ({}-{})",
+            env!("CARGO_PKG_VERSION"),
+            std::env::consts::OS,
+            std::env::consts::ARCH
+        )),
+        CommandId::Rename => session.rename_current_session(args),
+        CommandId::Tag => session.tag_current_session(args),
+        CommandId::Memory => Ok(session.memory_report(args)),
+        CommandId::Permissions => {
+            if args.is_empty() {
+                Ok(format!(
+                    "Trust mode: {:?}\nWorkspace: {}",
+                    session.trust_mode(),
+                    session.cwd.display()
+                ))
+            } else {
+                Err("/permissions changes require interactive confirmation in the TUI.".into())
+            }
+        }
+        CommandId::Mcp if args.is_empty() || args == "list" => {
+            let entries = session.mcp().list();
+            if entries.is_empty() {
+                Ok("No MCP servers configured. Add one in ~/.config/soteria/mcp.json, .mcp.json, or /mcp add <name> <url-or-cmd>.".into())
+            } else {
+                Ok(entries
+                    .into_iter()
+                    .map(|e| {
+                        format!(
+                            "- {} [{:?}] ({}) · {} · {} tool(s)",
+                            e.name,
+                            e.status,
+                            e.source,
+                            e.config.summary_label(),
+                            e.tools.len()
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n"))
+            }
+        }
+        CommandId::Plugin if args.is_empty() || args == "list" => {
+            let list = session.plugins().list();
+            if list.is_empty() {
+                Ok("No plugins installed. Use /plugin install <path-or-git-url>.".into())
+            } else {
+                Ok(list
+                    .into_iter()
+                    .map(|p| {
+                        format!(
+                            "- {} [{}] ({:?}, trusted={}) · {} cmds, {} skills, {} hooks, {} MCP",
+                            p.name,
+                            if p.enabled { "enabled" } else { "disabled" },
+                            p.scope,
+                            p.trusted,
+                            p.commands.len(),
+                            p.skills.len(),
+                            p.hooks.len(),
+                            p.mcp_servers.len()
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n"))
+            }
+        }
+        CommandId::Connectors if args.is_empty() || args == "list" => Ok(session
+            .connectors()
+            .list()
+            .into_iter()
+            .map(|c| {
+                format!(
+                    "- {} ({}) [{:?}, auth={:?}] · {} · R:[{}] W:[{}]",
+                    c.display_name,
+                    c.id,
+                    c.status,
+                    c.auth_state,
+                    c.endpoint_or_command,
+                    c.read_tools.join(", "),
+                    c.write_tools.join(", "),
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n")),
+        CommandId::Hooks if args.is_empty() || args == "list" => {
+            let rules = session.hooks().list();
+            if rules.is_empty() {
+                Ok("No hooks registered.".into())
+            } else {
+                Ok(rules
+                    .into_iter()
+                    .map(|h| {
+                        format!(
+                            "- {} matcher={} ({}) -> {} ({}s)",
+                            h.event.as_str(),
+                            h.matcher.as_deref().unwrap_or("*"),
+                            h.source,
+                            h.command,
+                            h.timeout_secs
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n"))
+            }
+        }
+        CommandId::Skills if args.is_empty() || args == "list" => {
+            let skills = session.discovered_skills();
+            if skills.is_empty() {
+                Ok("No skills discovered in ~/.config/soteria/skills, .soteria/skills, or active plugins.".into())
+            } else {
+                Ok(skills
+                    .into_iter()
+                    .map(|s| format!("- {} (~{} tok): {}", s.name, s.tokens, s.description))
+                    .collect::<Vec<_>>()
+                    .join("\n"))
+            }
+        }
+        CommandId::Tasks if args.is_empty() || args == "list" => {
+            let tasks = session.tasks().lock().expect("tasks").list();
+            if tasks.is_empty() {
+                Ok("No session tasks tracked.".into())
+            } else {
+                Ok(tasks
+                    .into_iter()
+                    .map(|t| format!("- {} [{:?}] {}", t.id, t.status, t.subject))
+                    .collect::<Vec<_>>()
+                    .join("\n"))
+            }
+        }
+        CommandId::Agents => {
+            let agents = session.plugins().list();
+            let plugin_agents: Vec<String> = agents
+                .into_iter()
+                .filter(|p| p.enabled)
+                .flat_map(|p| p.agents)
+                .map(|a| format!("- {}:{} — {}", a.plugin_name, a.agent_name, a.description))
+                .collect();
+            if plugin_agents.is_empty() {
+                Ok("Built-in orchestration agents active (depth-guarded subagents). No plugin agent markdown definitions loaded.".into())
+            } else {
+                Ok(plugin_agents.join("\n"))
+            }
         }
         _ => Err(format!("{} requires an interactive session.", spec.slash)),
     }
