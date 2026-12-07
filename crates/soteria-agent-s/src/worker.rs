@@ -3,14 +3,14 @@
 //! derived from `gui_agents/s3/agents/worker.py`.
 
 use crate::aci::{
-    AciAction, GroundedCommand, GroundingConfig, GroundingTelemetry, parse_action_call,
+    AciAction, GroundedCommand, GroundingConfig, GroundingTelemetry, parse_action_sequence,
     resolve_grounded_command_with_telemetry,
 };
 use crate::code_agent::{CodeAgent, CodeAgentResult};
 use crate::desktop_env::{ActionApprover, ComputerEnvironment, Observation};
 use crate::formatters::{
-    FormatChecker, call_llm_formatted_with_outcome, call_llm_once_with_outcome,
-    parse_code_from_string, single_action_check, split_thinking_response,
+    FormatChecker, bounded_action_sequence_check, call_llm_formatted_with_outcome,
+    call_llm_once_with_outcome, parse_code_from_string, split_thinking_response,
 };
 use crate::memory::{REFLECTION_ON_TRAJECTORY, construct_simple_worker_procedural_memory};
 use base64::Engine as _;
@@ -43,6 +43,8 @@ pub struct WorkerStepInfo {
     pub plan_code: String,
     pub action: AciAction,
     pub grounded: GroundedCommand,
+    #[serde(default)]
+    pub batched_actions: Vec<AciAction>,
     pub reflection: Option<String>,
     pub reflection_thoughts: Option<String>,
     pub code_agent_output: Option<CodeAgentResult>,
@@ -113,6 +115,8 @@ pub struct Worker {
     pub notes: Vec<String>,
     pub last_code_agent_result: Option<CodeAgentResult>,
     pub pending_recovery_feedback: Option<String>,
+    pub execution_delta: Option<String>,
+    pub skip_next_reflection: bool,
     pub turn_count: usize,
     base_worker_sys_prompt: String,
 }
@@ -175,6 +179,8 @@ impl Worker {
             notes: Vec::new(),
             last_code_agent_result: None,
             pending_recovery_feedback: None,
+            execution_delta: None,
+            skip_next_reflection: false,
             turn_count: 0,
             base_worker_sys_prompt: sys_prompt,
         };
@@ -184,6 +190,12 @@ impl Worker {
 
     pub fn note_recovery_feedback(&mut self, feedback: impl Into<String>) {
         self.pending_recovery_feedback = Some(feedback.into());
+        self.skip_next_reflection = false;
+    }
+
+    pub fn note_execution_delta(&mut self, delta: impl Into<String>, skip_reflection: bool) {
+        self.execution_delta = Some(delta.into());
+        self.skip_next_reflection = skip_reflection;
     }
 
     pub fn reset(&mut self) {
@@ -198,6 +210,8 @@ impl Worker {
         self.notes.clear();
         self.last_code_agent_result = None;
         self.pending_recovery_feedback = None;
+        self.execution_delta = None;
+        self.skip_next_reflection = false;
         self.turn_count = 0;
     }
 
@@ -227,24 +241,27 @@ impl Worker {
             }
             self.reflection_messages
                 .push(ProviderMessage::UserMultimodal {
-                    content: "The initial screen is provided. No action has been taken yet.".into(),
-                    images: vec![ProviderImageInput {
-                        media_type: "image/png".into(),
-                        base64_data: b64,
-                        detail: Some("high".into()),
-                    }],
+                    content: "Initial screen state recorded.".into(),
+                    images: Vec::new(),
                     put_text_last: false,
                 });
             (None, None, 0, 0, None)
+        } else if self.skip_next_reflection && self.pending_recovery_feedback.is_none() {
+            (None, None, 0, 0, None)
         } else {
             let last_plan = self.worker_history.last().cloned().unwrap_or_default();
+            let delta_note = self
+                .execution_delta
+                .as_deref()
+                .map(|d| format!("\nExecution delta: {d}"))
+                .unwrap_or_default();
             self.reflection_messages
                 .push(ProviderMessage::UserMultimodal {
-                    content: last_plan,
+                    content: format!("{last_plan}{delta_note}"),
                     images: vec![ProviderImageInput {
                         media_type: "image/png".into(),
                         base64_data: b64,
-                        detail: Some("high".into()),
+                        detail: Some("low".into()),
                     }],
                     put_text_last: false,
                 });
@@ -252,11 +269,8 @@ impl Worker {
                 provider.kind(),
                 ProviderKind::Anthropic | ProviderKind::OpenAiCompatible | ProviderKind::Gemini
             );
-            flush_messages(
-                &mut self.reflection_messages,
-                long_ctx,
-                self.max_trajectory_length,
-            );
+            // Keep only the single newest screenshot in reflection to minimize multimodal context burn.
+            flush_messages(&mut self.reflection_messages, long_ctx, 1);
             match call_llm_once_with_outcome(
                 provider,
                 &self.reflection_model,
@@ -339,10 +353,14 @@ impl Worker {
             .frontmost_app()
             .await
             .unwrap_or_else(|| "unknown".to_string());
+        let mode = env.mode_summary();
         generator_message.push_str(&format!(
-            "Observation context: screenshot={}x{}px, frontmost_application={frontmost}.\n",
+            "Observation context: screenshot={}x{}px, mode={mode}, frontmost_application={frontmost}.\n",
             obs.width, obs.height
         ));
+        if let Some(delta) = self.execution_delta.take() {
+            generator_message.push_str(&format!("Last step delta: {delta}\n"));
+        }
         if let Some(feedback) = self.pending_recovery_feedback.take() {
             generator_message.push_str(&format!(
                 "RECOVERY GUIDANCE (from previous turn verification):\n{feedback}\n"
@@ -352,6 +370,7 @@ impl Worker {
         let (reflection, reflection_thoughts, refl_ms, refl_bytes, refl_usage) = self
             .generate_reflection(instruction, obs, reflection_provider, cancel.clone())
             .await;
+        self.skip_next_reflection = false;
         if cancel.is_cancelled() {
             return Err("Request cancelled".into());
         }
@@ -409,13 +428,13 @@ impl Worker {
         let checkers: Vec<FormatChecker> = vec![
             Box::new(|resp| {
                 let s = resp.to_string();
-                Box::pin(async move { single_action_check(&s).map_err(str::to_string) })
+                Box::pin(async move { bounded_action_sequence_check(&s).map_err(str::to_string) })
             }),
             Box::new(move |resp| {
                 let code = parse_code_from_string(resp);
                 let p = plat.clone();
                 Box::pin(async move {
-                    parse_action_call(&code, &p)
+                    parse_action_sequence(&code, &p)
                         .map(|_| ())
                         .map_err(|e| format!("Invalid action signature: {e}"))
                 })
@@ -457,10 +476,12 @@ impl Worker {
         });
 
         let plan_code = parse_code_from_string(&plan);
-        let action = match parse_action_call(&plan_code, &self.platform) {
-            Ok(a) => a,
-            Err(_) => AciAction::Wait { seconds: 1.333 },
+        let mut actions = match parse_action_sequence(&plan_code, &self.platform) {
+            Ok(seq) if !seq.is_empty() => seq,
+            _ => vec![AciAction::Wait { seconds: 1.333 }],
         };
+        let action = actions.remove(0);
+        let batched_actions = actions;
 
         let mut code_agent_output = None;
         let mut grounding_tel = GroundingTelemetry::default();
@@ -528,6 +549,7 @@ impl Worker {
             plan_code,
             action,
             grounded,
+            batched_actions,
             reflection,
             reflection_thoughts,
             code_agent_output,

@@ -126,6 +126,180 @@ pub(crate) fn validate_model(model: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn edit_distance(a: &str, b: &str) -> usize {
+    let a: Vec<char> = a.chars().collect();
+    let b: Vec<char> = b.chars().collect();
+    let mut dp = vec![vec![0usize; b.len() + 1]; a.len() + 1];
+    for (i, row) in dp.iter_mut().enumerate() {
+        row[0] = i;
+    }
+    for (j, cell) in dp[0].iter_mut().enumerate() {
+        *cell = j;
+    }
+    for i in 1..=a.len() {
+        for j in 1..=b.len() {
+            let cost = usize::from(a[i - 1] != b[j - 1]);
+            dp[i][j] = (dp[i - 1][j] + 1)
+                .min(dp[i][j - 1] + 1)
+                .min(dp[i - 1][j - 1] + cost);
+        }
+    }
+    dp[a.len()][b.len()]
+}
+
+pub fn validate_tool_call_arguments(
+    specs: &[ProviderToolSpec],
+    tool_name: &str,
+    args: &serde_json::Value,
+) -> Result<(), String> {
+    let Some(spec) = specs
+        .iter()
+        .find(|s| s.name.eq_ignore_ascii_case(tool_name))
+    else {
+        return Ok(());
+    };
+    let Some(obj) = args.as_object() else {
+        return Err(format!(
+            "Tool `{}` requires a JSON object of named arguments matching schema {}.",
+            spec.name, spec.parameters
+        ));
+    };
+    let props = spec
+        .parameters
+        .get("properties")
+        .and_then(|p| p.as_object());
+    let required: Vec<&str> = spec
+        .parameters
+        .get("required")
+        .and_then(|r| r.as_array())
+        .map(|arr| arr.iter().filter_map(|v| v.as_str()).collect())
+        .unwrap_or_default();
+
+    // Reject misspelled/unknown keys on built-in tools before hooks or user approval dialogs.
+    let strict_builtin = matches!(
+        spec.name.as_str(),
+        "ComputerUse"
+            | "RuntimeStatus"
+            | "Read"
+            | "Glob"
+            | "Grep"
+            | "Edit"
+            | "Write"
+            | "Bash"
+            | "WebSearch"
+            | "WebFetch"
+    );
+    let supports_path_alias = matches!(spec.name.as_str(), "Read" | "Edit" | "Write");
+    if strict_builtin && let Some(prop_map) = props {
+        let valid_keys: Vec<&str> = prop_map.keys().map(String::as_str).collect();
+        for key in obj.keys() {
+            if !(prop_map.contains_key(key) || (supports_path_alias && key == "path")) {
+                let suggestion = valid_keys
+                    .iter()
+                    .map(|k| (edit_distance(&key.to_ascii_lowercase(), k), *k))
+                    .filter(|(d, _)| *d <= 4)
+                    .min_by_key(|(d, _)| *d)
+                    .map(|(_, k)| format!(" (did you mean `{k}`?)"))
+                    .unwrap_or_default();
+                return Err(format!(
+                    "Invalid argument key `{key}` for `{}`{suggestion}. Valid keys: {:?}.",
+                    spec.name, valid_keys
+                ));
+            }
+        }
+    }
+
+    for req_key in &required {
+        let val = obj.get(*req_key).or_else(|| {
+            if supports_path_alias && *req_key == "file_path" {
+                obj.get("path")
+            } else {
+                None
+            }
+        });
+        let Some(val) = val else {
+            return Err(format!(
+                "Missing required argument `{req_key}` for `{}`. Required: {:?}.",
+                spec.name, required
+            ));
+        };
+        if val.is_null() {
+            return Err(format!(
+                "Required argument `{req_key}` for `{}` cannot be null.",
+                spec.name
+            ));
+        }
+        let expected_type = props
+            .and_then(|m| m.get(*req_key))
+            .and_then(|p| p.get("type"))
+            .and_then(|t| t.as_str());
+        if expected_type == Some("string") {
+            let Some(s) = val.as_str() else {
+                return Err(format!(
+                    "Argument `{req_key}` for `{}` must be a string.",
+                    spec.name
+                ));
+            };
+            let must_be_non_empty = matches!(
+                *req_key,
+                "instruction"
+                    | "command"
+                    | "file_path"
+                    | "path"
+                    | "pattern"
+                    | "action"
+                    | "query"
+                    | "url"
+            );
+            if must_be_non_empty && s.trim().is_empty() {
+                return Err(format!(
+                    "Required argument `{req_key}` for `{}` cannot be empty.",
+                    spec.name
+                ));
+            }
+        }
+    }
+
+    if let Some(prop_map) = props {
+        for (key, val) in obj {
+            let Some(schema) = prop_map.get(key) else {
+                continue;
+            };
+            match schema.get("type").and_then(|t| t.as_str()) {
+                Some("string") if !val.is_null() && !val.is_string() => {
+                    return Err(format!(
+                        "Argument `{key}` for `{}` must be a string.",
+                        spec.name
+                    ));
+                }
+                Some("integer") if !val.is_null() && val.as_i64().is_none() => {
+                    return Err(format!(
+                        "Argument `{key}` for `{}` must be an integer.",
+                        spec.name
+                    ));
+                }
+                Some("boolean") if !val.is_null() && !val.is_boolean() => {
+                    return Err(format!(
+                        "Argument `{key}` for `{}` must be a boolean.",
+                        spec.name
+                    ));
+                }
+                _ => {}
+            }
+            if let Some(allowed) = schema.get("enum").and_then(|e| e.as_array())
+                && !allowed.contains(val)
+            {
+                return Err(format!(
+                    "Argument `{key}` for `{}` has invalid value `{val}`; allowed: {allowed:?}.",
+                    spec.name
+                ));
+            }
+        }
+    }
+
+    Ok(())
+}
+
 impl RuntimeSession {
     pub fn reasoning_wire_override(&self) -> soteria_providers::ReasoningWireOverride {
         let binding = self.provider.lock().expect("provider mutex");
@@ -644,13 +818,15 @@ impl RuntimeSession {
         });
         specs.push(ProviderToolSpec {
             name: "ComputerUse".into(),
-            description: "Execute an Agent-S3 desktop GUI + CodeAgent task on the live host display (requires Trusted workspace mode, vision-capable model, and OS Screen Recording/Accessibility permissions; NOT workspace-confined on GUI). Do NOT call merely to answer capability questions.".into(),
+            description: "Execute an Agent-S3 desktop GUI + CodeAgent task. Prefers isolated background AgentBrowser or window-scoped AX/PID interaction with live preview and FocusGuard when targeting an application; requires non-empty `instruction`, Trusted workspace mode, vision-capable model, and OS Screen Recording/Accessibility permissions. Do NOT call merely to answer capability questions.".into(),
             parameters: serde_json::json!({
                 "type": "object",
                 "properties": {
-                    "instruction": { "type": "string", "description": "Task goal for the Agent-S3 computer-use agent." },
+                    "instruction": { "type": "string", "description": "Non-empty task goal for the Agent-S3 computer-use agent." },
                     "max_steps": { "type": "integer", "description": "Maximum GUI/code steps (1-25)." },
-                    "enable_code_agent": { "type": "boolean", "description": "Allow CodeAgent Python/Bash execution." }
+                    "enable_code_agent": { "type": "boolean", "description": "Allow CodeAgent Python/Bash execution." },
+                    "target_app": { "type": "string", "description": "Optional target app name (e.g. 'Google Chrome', 'agent-browser', 'Safari') for window-scoped capture and non-intrusive background control." },
+                    "background": { "type": "boolean", "description": "Prefer non-intrusive background/isolated window mode without hijacking the user's desktop cursor or session (default: true when target_app/browser task)." }
                 },
                 "required": ["instruction"]
             }),
@@ -880,6 +1056,32 @@ Operational HID: {hid_state} | Overall host readiness: {}",
         tool_use_id: Option<&str>,
         cancel: CancellationToken,
     ) -> Result<soteria_agent_s::AgentSRunReport, String> {
+        self.run_computer_use_task_with_options(
+            instruction,
+            max_steps,
+            enable_code_agent,
+            None,
+            None,
+            tool_use_id,
+            cancel,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn run_computer_use_task_with_options(
+        &self,
+        instruction: &str,
+        max_steps: usize,
+        enable_code_agent: bool,
+        target_app: Option<String>,
+        background: Option<bool>,
+        tool_use_id: Option<&str>,
+        cancel: CancellationToken,
+    ) -> Result<soteria_agent_s::AgentSRunReport, String> {
+        if instruction.trim().is_empty() {
+            return Err("ComputerUse requires a non-empty `instruction` argument.".into());
+        }
         let cu_cfg = self.computer_use_config();
         let (fb_provider, fb_model) = {
             let p = self.provider.lock().expect("provider mutex").clone();
@@ -930,7 +1132,26 @@ Operational HID: {hid_state} | Overall host readiness: {}",
         if probe.accessibility_granted == Some(false) {
             return Err("macOS Accessibility permission is not granted for this terminal/app (check System Settings -> Privacy & Security -> Accessibility).".into());
         }
-        let env = soteria_agent_s::HostDesktopEnvironment::probe(&self.cwd, enable_code_agent);
+        let lower_instr = instruction.to_ascii_lowercase();
+        let auto_browser = target_app.is_none()
+            && (lower_instr.contains("chrome")
+                || lower_instr.contains("browser")
+                || lower_instr.contains("search google")
+                || lower_instr.contains("google search"));
+        let resolved_target = target_app.or_else(|| {
+            if auto_browser {
+                Some("agent-browser".into())
+            } else {
+                None
+            }
+        });
+        let resolved_bg = background.unwrap_or_else(|| resolved_target.is_some());
+        let env = soteria_agent_s::HostDesktopEnvironment::with_options(
+            &self.cwd,
+            enable_code_agent,
+            resolved_target,
+            resolved_bg,
+        );
         let eff_convention = if cu_cfg.coordinate_convention
             == soteria_storage::CoordinateConvention::Auto
             && let Some(ref q) = cu_cfg.qualification
@@ -2313,7 +2534,16 @@ Active workspace (cwd): {}\n\
                         .map(|s| soteria_core::redaction::redact_secrets(&s)),
                 });
 
-                let (tool_output, is_error, summary) = {
+                let specs_snapshot = self.all_tool_specs();
+                let (tool_output, is_error, summary) = if let Err(validation_err) =
+                    validate_tool_call_arguments(&specs_snapshot, &tc.name, &tc.arguments)
+                {
+                    self.emit_semantic(SemanticEvent::ToolFailed {
+                        tool_use_id: tc.id.clone(),
+                        error: validation_err.clone(),
+                    });
+                    (validation_err, true, "Invalid tool arguments".into())
+                } else {
                     let pre_hook = self
                         .hooks
                         .run_hooks(
@@ -2399,48 +2629,72 @@ Active workspace (cwd): {}\n\
                                     .arguments
                                     .get("instruction")
                                     .and_then(|v| v.as_str())
+                                    .map(str::trim)
                                     .unwrap_or("");
-                                let steps =
-                                    tc.arguments
+                                if instr.is_empty() {
+                                    let msg =
+                                        "ComputerUse requires a non-empty `instruction` argument."
+                                            .to_string();
+                                    self.emit_semantic(SemanticEvent::ToolFailed {
+                                        tool_use_id: tc.id.clone(),
+                                        error: msg.clone(),
+                                    });
+                                    (msg, true, "Invalid ComputerUse arguments".into())
+                                } else {
+                                    let steps = tc
+                                        .arguments
                                         .get("max_steps")
                                         .and_then(|v| v.as_u64())
-                                        .unwrap_or(10) as usize;
-                                let enable_code = tc
-                                    .arguments
-                                    .get("enable_code_agent")
-                                    .and_then(|v| v.as_bool())
-                                    .unwrap_or(true);
-                                match self
-                                    .run_computer_use_task_with_progress(
-                                        instr,
-                                        steps,
-                                        enable_code,
-                                        Some(&tc.id),
-                                        cancel.clone(),
-                                    )
-                                    .await
-                                {
-                                    Ok(rep) => {
-                                        let summary = format!(
-                                            "ComputerUse {} ({} step(s))",
-                                            rep.completion_status,
-                                            rep.steps.len()
-                                        );
-                                        let body = serde_json::to_string_pretty(&rep)
-                                            .unwrap_or_else(|_| summary.clone());
-                                        self.emit_semantic(SemanticEvent::ToolCompleted {
-                                            tool_use_id: tc.id.clone(),
-                                            tool_name: Some("ComputerUse".into()),
-                                            summary: Some(summary.clone()),
-                                        });
-                                        (body, false, summary)
-                                    }
-                                    Err(err) => {
-                                        self.emit_semantic(SemanticEvent::ToolFailed {
-                                            tool_use_id: tc.id.clone(),
-                                            error: err.clone(),
-                                        });
-                                        (err, true, "ComputerUse error".into())
+                                        .unwrap_or(10)
+                                        as usize;
+                                    let enable_code = tc
+                                        .arguments
+                                        .get("enable_code_agent")
+                                        .and_then(|v| v.as_bool())
+                                        .unwrap_or(true);
+                                    let target_app = tc
+                                        .arguments
+                                        .get("target_app")
+                                        .and_then(|v| v.as_str())
+                                        .map(str::trim)
+                                        .filter(|s| !s.is_empty())
+                                        .map(str::to_string);
+                                    let background =
+                                        tc.arguments.get("background").and_then(|v| v.as_bool());
+                                    match self
+                                        .run_computer_use_task_with_options(
+                                            instr,
+                                            steps,
+                                            enable_code,
+                                            target_app,
+                                            background,
+                                            Some(&tc.id),
+                                            cancel.clone(),
+                                        )
+                                        .await
+                                    {
+                                        Ok(rep) => {
+                                            let summary = format!(
+                                                "ComputerUse {} ({} step(s))",
+                                                rep.completion_status,
+                                                rep.steps.len()
+                                            );
+                                            let body = serde_json::to_string_pretty(&rep)
+                                                .unwrap_or_else(|_| summary.clone());
+                                            self.emit_semantic(SemanticEvent::ToolCompleted {
+                                                tool_use_id: tc.id.clone(),
+                                                tool_name: Some("ComputerUse".into()),
+                                                summary: Some(summary.clone()),
+                                            });
+                                            (body, false, summary)
+                                        }
+                                        Err(err) => {
+                                            self.emit_semantic(SemanticEvent::ToolFailed {
+                                                tool_use_id: tc.id.clone(),
+                                                error: err.clone(),
+                                            });
+                                            (err, true, "ComputerUse error".into())
+                                        }
                                     }
                                 }
                             }

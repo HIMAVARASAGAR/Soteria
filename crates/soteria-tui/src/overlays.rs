@@ -153,15 +153,17 @@ pub fn render_active_overlay(
                     let note = state.reasoning.display_for(v);
                     if note == *v { "" } else { "  (effective)" }
                 };
-                lines.push(
-                    Line::from(format!("{} {v}{suffix}", if sel { "›" } else { " " })).style(
-                        if sel {
-                            Style::default().bg(theme.selection).fg(theme.fg)
-                        } else {
-                            theme.surface_style()
-                        },
-                    ),
-                );
+                let raw_row = format!("{} {v}{suffix}", if sel { "›" } else { " " });
+                let row_txt = if sel {
+                    format!("{raw_row:<width$}", width = inner.width as usize)
+                } else {
+                    raw_row
+                };
+                lines.push(Line::from(row_txt).style(if sel {
+                    Style::default().bg(theme.selection).fg(theme.fg)
+                } else {
+                    theme.surface_style()
+                }));
             }
             lines.push(Line::from(""));
             lines.push(Line::from(Span::styled(
@@ -1119,15 +1121,21 @@ fn render_config_drawer(
     for (i, (k, v)) in filtered.iter().enumerate() {
         let sel = i == selected_idx;
         let bg = if sel { theme.selection } else { theme.surface };
+        let val_w = inner.width.saturating_sub(24) as usize;
+        let clipped_val = truncate_chars(v, val_w);
+        let padded_val = if sel {
+            format!("{clipped_val:<val_w$}")
+        } else {
+            clipped_val
+        };
         lines.push(Line::from(vec![
             Span::styled(
-                format!("  {:<20}", k),
-                Style::default().bg(bg).fg(theme.muted),
+                format!("{} {:<20}", if sel { "›" } else { " " }, k),
+                Style::default()
+                    .bg(bg)
+                    .fg(if sel { theme.accent } else { theme.muted }),
             ),
-            Span::styled(
-                truncate_chars(v, inner.width.saturating_sub(24) as usize),
-                Style::default().bg(bg).fg(theme.fg),
-            ),
+            Span::styled(padded_val, Style::default().bg(bg).fg(theme.fg)),
         ]));
     }
     frame.render_widget(

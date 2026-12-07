@@ -832,8 +832,10 @@ pub fn resolve_model_capabilities(input: CapabilityResolveInput<'_>) -> Resolved
         }
         let has_image_in = md.modalities.input.iter().any(|m| m == "image");
         let has_text_out = md.modalities.output.iter().any(|m| m == "text");
+        let has_image_out = md.modalities.output.iter().any(|m| m == "image");
+        let has_audio_out = md.modalities.output.iter().any(|m| m == "audio");
         if has_text_out || md.tool_call.is_some() || md.reasoning.is_some() {
-            if info.category == ModelCategory::Unknown {
+            if info.category == ModelCategory::Unknown || has_text_out {
                 info.category = if md.modalities.output.is_empty() || has_text_out {
                     ModelCategory::Chat
                 } else {
@@ -843,6 +845,10 @@ pub fn resolve_model_capabilities(input: CapabilityResolveInput<'_>) -> Resolved
             if has_text_out {
                 info.capabilities.chat = Some(true);
             }
+        } else if has_image_out && info.category == ModelCategory::Unknown {
+            info.category = ModelCategory::Image;
+        } else if has_audio_out && info.category == ModelCategory::Unknown {
+            info.category = ModelCategory::Audio;
         }
         if let Some(r) = md.reasoning {
             if let Some(prev_r) = info.capabilities.reasoning
@@ -903,7 +909,13 @@ pub fn resolve_model_capabilities(input: CapabilityResolveInput<'_>) -> Resolved
     }
 
     // 3. Native provider catalog metadata (from `/v1/models` etc.)
-    if let Some(native) = input.native_discovered {
+    // Skip synthesized local compatibility fallbacks (`*-catalog`) so they never overwrite Models.dev.
+    if let Some(native) = input.native_discovered
+        && !matches!(
+            native.metadata_source,
+            "nvidia-nim-catalog" | "openai-catalog"
+        )
+    {
         if native.category != ModelCategory::Unknown {
             info.category = native.category;
         }
@@ -1162,5 +1174,35 @@ mod tests {
         assert_eq!(merged.limits.effective_context_window, Some(131_072));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fallback_catalog_never_downgrades_models_dev_vision_or_reasoning() {
+        let cat = ModelsDevCatalog::from_api_json_str(FIXTURE_CATALOG, 1_700_000_000).unwrap();
+        let fallback = DiscoveredModel {
+            id: "stepfun-ai/step-5-preview".into(),
+            provider: ProviderKind::OpenAiCompatible,
+            category: ModelCategory::Chat,
+            capabilities: ModelCapabilities {
+                chat: Some(true),
+                reasoning: Some(false),
+                vision: Some(false),
+                tools: Some(true),
+            },
+            context_window: Some(131_072),
+            reasoning_support: ReasoningSupportStatus::Unsupported,
+            metadata_source: "nvidia-nim-catalog",
+        };
+        let resolved = resolve_model_capabilities(CapabilityResolveInput {
+            kind: ProviderKind::OpenAiCompatible,
+            endpoint: Some("https://integrate.api.nvidia.com/v1"),
+            model_id: "stepfun-ai/step-5-preview",
+            native_discovered: Some(&fallback),
+            catalog: Some(&cat),
+            ..Default::default()
+        });
+        assert_eq!(resolved.capabilities.vision, Some(true));
+        assert_eq!(resolved.capabilities.reasoning, Some(true));
+        assert_eq!(resolved.limits.context_window, Some(1_048_576));
     }
 }

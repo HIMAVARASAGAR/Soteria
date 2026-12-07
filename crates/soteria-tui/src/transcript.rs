@@ -253,18 +253,50 @@ pub fn build_visual_transcript(
                     ]),
                     hit.clone(),
                 );
-                if *is_running
-                    && !show_detail
-                    && let Some(latest_step) = progress_lines.last()
-                {
-                    push_wrapped(
-                        &mut rows,
-                        Line::from(Span::styled(
-                            format!("    ↳ {latest_step}"),
-                            Style::default().bg(theme.surface).fg(theme.accent),
-                        )),
-                        hit.clone(),
-                    );
+                if *is_running && !show_detail {
+                    if tool_name == "ComputerUse" {
+                        let meta_line = progress_lines
+                            .iter()
+                            .rev()
+                            .find(|l| l.contains("channel=") || l.contains("mode="))
+                            .cloned();
+                        let latest_step = progress_lines.last().cloned();
+                        if meta_line.is_some() || latest_step.is_some() {
+                            let badge = meta_line
+                                .as_deref()
+                                .unwrap_or("channel=host · mode=agent-s3");
+                            push_wrapped(
+                                &mut rows,
+                                Line::from(Span::styled(
+                                    format!("    ┌─ Live Preview ({badge})"),
+                                    Style::default()
+                                        .bg(theme.surface)
+                                        .fg(theme.accent)
+                                        .add_modifier(Modifier::BOLD),
+                                )),
+                                hit.clone(),
+                            );
+                        }
+                        if let Some(step) = latest_step {
+                            push_wrapped(
+                                &mut rows,
+                                Line::from(Span::styled(
+                                    format!("    │ ▸ {step}"),
+                                    Style::default().bg(theme.surface).fg(theme.fg),
+                                )),
+                                hit.clone(),
+                            );
+                        }
+                    } else if let Some(latest_step) = progress_lines.last() {
+                        push_wrapped(
+                            &mut rows,
+                            Line::from(Span::styled(
+                                format!("    ↳ {latest_step}"),
+                                Style::default().bg(theme.surface).fg(theme.accent),
+                            )),
+                            hit.clone(),
+                        );
+                    }
                 }
                 if show_detail {
                     if let Some(args) = arguments

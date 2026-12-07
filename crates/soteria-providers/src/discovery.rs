@@ -371,14 +371,14 @@ pub fn first_party_catalog_fallback(
                 }
             };
         let entry = match lower.as_str() {
-            "nvidia/nemotron-3.5-super-vl-120b-a12b" => (
+            "nvidia/nemotron-3.5-super-vl-120b-a12b"
+            | "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning" => (
                 ModelCategory::Chat,
                 caps(true, Some(true), Some(true), Some(true)),
             ),
             "nvidia/nemotron-3-ultra-550b-a55b"
             | "nvidia/nemotron-3-super-120b-a12b"
-            | "nvidia/nemotron-3.5-lightning-30b-a3b"
-            | "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning" => (
+            | "nvidia/nemotron-3.5-lightning-30b-a3b" => (
                 ModelCategory::Chat,
                 caps(true, Some(true), Some(false), Some(true)),
             ),
@@ -394,13 +394,17 @@ pub fn first_party_catalog_fallback(
                 ModelCategory::Chat,
                 caps(true, Some(false), Some(true), Some(true)),
             ),
+            "stepfun-ai/step-5-preview" => (
+                ModelCategory::Chat,
+                caps(true, Some(true), Some(true), Some(true)),
+            ),
             "moonshotai/kimi-k3.1-pro"
+            | "moonshotai/kimi-k2.5"
             | "z-ai/glm-5.3-flash"
             | "minimaxai/minimax-m3.1-flash"
-            | "stepfun-ai/step-5-preview"
             | "mistralai/mistral-large-4-1t-a52b" => (
                 ModelCategory::Chat,
-                caps(true, Some(true), Some(false), Some(true)),
+                caps(true, Some(true), None, Some(true)),
             ),
             "bigcode/starcoder2-15b"
             | "poolside/laguna-xs-2.1"
@@ -452,6 +456,9 @@ pub fn first_party_catalog_fallback(
                     ModelCategory::Audio,
                     caps(false, Some(false), Some(false), Some(false)),
                 )
+            }
+            _ if lower.contains("-vl") || lower.contains("_vl") || lower.contains("vision") => {
+                (ModelCategory::Chat, caps(true, None, Some(true), None))
             }
             _ => return None,
         };

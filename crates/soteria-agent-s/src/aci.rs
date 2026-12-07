@@ -107,6 +107,9 @@ pub enum AciAction {
     Wait {
         seconds: f64,
     },
+    ReadPage {
+        max_chars: usize,
+    },
     Done,
     Fail,
 }
@@ -168,6 +171,9 @@ pub enum GroundedCommand {
     Wait {
         seconds: f64,
     },
+    ReadPage {
+        max_chars: usize,
+    },
     Done,
     Fail,
 }
@@ -176,7 +182,11 @@ impl GroundedCommand {
     pub fn is_read_only(&self) -> bool {
         matches!(
             self,
-            Self::Wait { .. } | Self::SaveNote { .. } | Self::Done | Self::Fail
+            Self::Wait { .. }
+                | Self::ReadPage { .. }
+                | Self::SaveNote { .. }
+                | Self::Done
+                | Self::Fail
         )
     }
 
@@ -247,6 +257,7 @@ impl GroundedCommand {
                 format!("Run CodeAgent ({})", task.as_deref().unwrap_or("full task"))
             }
             Self::Wait { seconds } => format!("Wait {seconds:.2}s"),
+            Self::ReadPage { .. } => "Read accessible page text".into(),
             Self::Done => "Mark task DONE".into(),
             Self::Fail => "Mark task FAIL".into(),
         }
@@ -928,6 +939,9 @@ pub async fn resolve_grounded_command_with_telemetry(
         },
         AciAction::CallCodeAgent { task } => GroundedCommand::CallCodeAgent { task: task.clone() },
         AciAction::Wait { seconds } => GroundedCommand::Wait { seconds: *seconds },
+        AciAction::ReadPage { max_chars } => GroundedCommand::ReadPage {
+            max_chars: *max_chars,
+        },
         AciAction::Done => GroundedCommand::Done,
         AciAction::Fail => GroundedCommand::Fail,
     };
@@ -1219,12 +1233,15 @@ impl<'a> Parser<'a> {
             }
         }
         self.skip_ws();
+        while self.pos < self.src.len() && self.peek() == Some(b'#') {
+            while self.pos < self.src.len() && self.src[self.pos] != b'\n' {
+                self.pos += 1;
+            }
+            self.skip_ws();
+        }
         if self.peek() == Some(b';') {
             self.pos += 1;
             self.skip_ws();
-        }
-        if self.pos < self.src.len() {
-            return Err("Unexpected trailing tokens after agent call".into());
         }
         Ok(ParsedCall {
             method,
@@ -1240,14 +1257,12 @@ struct ParsedCall {
     kwargs: HashMap<String, PyExpr>,
 }
 
-pub fn parse_action_call(code: &str, platform: &str) -> Result<AciAction, String> {
-    let trimmed = code.trim();
-    let mut parser = Parser::new(trimmed);
+fn parsed_call_to_action(call: ParsedCall, platform: &str) -> Result<AciAction, String> {
     let ParsedCall {
         method,
         positional: pos,
         kwargs: mut kw,
-    } = parser.parse_call()?;
+    } = call;
 
     let take = |idx: usize, key: &str, kw: &mut HashMap<String, PyExpr>| -> Option<PyExpr> {
         kw.remove(key).or_else(|| pos.get(idx).cloned())
@@ -1410,6 +1425,13 @@ pub fn parse_action_call(code: &str, platform: &str) -> Result<AciAction, String
                 .as_f64()?
                 .clamp(0.05, 30.0),
         },
+        "read_page" | "ax_read" => AciAction::ReadPage {
+            max_chars: take(0, "max_chars", &mut kw)
+                .map(|v| v.as_int())
+                .transpose()?
+                .unwrap_or(6000)
+                .clamp(500, 16_000) as usize,
+        },
         "done" => AciAction::Done,
         "fail" => AciAction::Fail,
         other => return Err(format!("Unknown agent method `{other}`")),
@@ -1422,6 +1444,59 @@ pub fn parse_action_call(code: &str, platform: &str) -> Result<AciAction, String
         ));
     }
     Ok(action)
+}
+
+pub fn parse_action_call(code: &str, platform: &str) -> Result<AciAction, String> {
+    let trimmed = code.trim();
+    let mut parser = Parser::new(trimmed);
+    let call = parser.parse_call()?;
+    parser.skip_ws();
+    if parser.pos < parser.src.len() {
+        return Err("Unexpected trailing tokens after agent call".into());
+    }
+    parsed_call_to_action(call, platform)
+}
+
+pub fn parse_action_sequence(code: &str, platform: &str) -> Result<Vec<AciAction>, String> {
+    let extracted;
+    let trimmed = {
+        let raw = code.trim();
+        if raw.starts_with("```") {
+            extracted = crate::formatters::parse_code_from_string(raw);
+            if extracted.is_empty() {
+                raw
+            } else {
+                extracted.trim()
+            }
+        } else {
+            raw
+        }
+    };
+    if trimmed.is_empty() {
+        return Err("Empty agent action code block".into());
+    }
+    let mut parser = Parser::new(trimmed);
+    let mut out = Vec::new();
+    while {
+        parser.skip_ws();
+        while parser.pos < parser.src.len() && parser.peek() == Some(b'#') {
+            while parser.pos < parser.src.len() && parser.src[parser.pos] != b'\n' {
+                parser.pos += 1;
+            }
+            parser.skip_ws();
+        }
+        parser.pos < parser.src.len()
+    } {
+        if out.len() >= 6 {
+            return Err("Too many grouped actions in one turn (max 6)".into());
+        }
+        let call = parser.parse_call()?;
+        out.push(parsed_call_to_action(call, platform)?);
+    }
+    if out.is_empty() {
+        return Err("No valid `agent.<method>(...)` calls found".into());
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -1500,6 +1575,38 @@ mod tests {
             )
             .unwrap(),
             (464, 368)
+        );
+    }
+
+    #[test]
+    fn parses_grouped_action_sequence_and_read_page() {
+        let batch = r#"```python
+agent.open("Google Chrome")
+agent.wait(0.6)
+agent.hotkey(["command", "l"])
+agent.type(element_description=None, text="https://example.com", overwrite=False, enter=True)
+agent.read_page(max_chars=1200)
+```"#;
+        let seq = parse_action_sequence(batch, "darwin").expect("batch sequence");
+        assert_eq!(seq.len(), 5);
+        assert!(matches!(seq[0], AciAction::Open { .. }));
+        assert!(matches!(seq[1], AciAction::Wait { .. }));
+        assert!(matches!(seq[2], AciAction::Hotkey { .. }));
+        assert!(matches!(
+            seq[3],
+            AciAction::Type {
+                enter: true,
+                overwrite: false,
+                ..
+            }
+        ));
+        assert_eq!(seq[4], AciAction::ReadPage { max_chars: 1200 });
+        assert!(
+            parse_action_sequence(
+                "agent.wait(0.1)\nagent.wait(0.1)\nagent.wait(0.1)\nagent.wait(0.1)\nagent.wait(0.1)\nagent.wait(0.1)\nagent.wait(0.1)",
+                "darwin"
+            )
+            .is_err()
         );
     }
 }

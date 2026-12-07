@@ -170,7 +170,7 @@ fn default_cu_max_steps() -> usize {
     15
 }
 fn default_cu_traj() -> usize {
-    4
+    2
 }
 fn default_true() -> bool {
     true

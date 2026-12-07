@@ -15,3 +15,23 @@ Key modifications in Soteria:
    are parsed into a typed `AciAction` AST and validated prior to execution.
 3. Gated all desktop mouse/keyboard actions and CodeAgent execution behind Soteria's
    WorkspaceTrustPolicy, sanitized child environment, and structured user approvals.
+
+---
+
+Phase VI Native Computer-Use & Hybrid Planning Extensions incorporate design patterns
+and algorithmic inspiration from the following MIT-licensed upstream projects:
+
+  1. Cua Driver (https://github.com/trycua/cua)
+     Copyright (c) Cua Contributors — Licensed under the MIT License
+     Adapted ideas: FocusGuard focus save/restore, AXWebArea structured page reader,
+     AXPress direct UI mutation with CGEventPostToPid fallback, window-scoped capture.
+
+  2. Microsoft Hybrid-Computer-Use (https://github.com/microsoft/Hybrid-Computer-Use)
+     Copyright (c) Microsoft Corporation — Licensed under the MIT License
+     Adapted ideas: Multi-step action batching from one screenshot, compact execution
+     state-delta feedback, GUI + AX channel integration, verifiable result criteria.
+
+  3. OpenComputer (https://github.com/00cyre/opencomputer)
+     Copyright (c) OpenComputer Contributors — Licensed under the MIT License
+     Adapted ideas: Isolated non-activating AgentBrowser profile, quintic ghost cursor
+     interpolation, non-activating floating HUD panel (--cu-hud NSPanel).

@@ -244,13 +244,54 @@ pub fn render(
     );
 
     let models = picker.matches();
-    let height = usize::from(rows[1].height).max(1);
-    let start = (picker.selected + 1).saturating_sub(height);
+    let total_rows = usize::from(rows[1].height).max(2);
+    // Reserve 1 top row for column headers, plus 1 bottom row when list scrolls.
+    let mut data_slots = total_rows.saturating_sub(1).max(1);
+    let has_scroll_footer = models.len() > data_slots && total_rows >= 3;
+    if has_scroll_footer {
+        data_slots = data_slots.saturating_sub(1).max(1);
+    }
+    let start = (picker.selected + 1)
+        .saturating_sub(data_slots)
+        .min(models.len().saturating_sub(data_slots));
     let mut list_lines = Vec::new();
-    // Reserve: 2 (marker) + 1 + 15 (category+badges) + 1 + 16 (reason status) = 35 cols.
-    let id_col_w = rows[1].width.saturating_sub(36).max(16) as usize;
+    // Reserve: 2 (marker) + 1 + 6 (ctx) + 1 + 14 (category+badges) + 1 + 15 (reason status) = 40 cols.
+    let id_col_w = rows[1].width.saturating_sub(41).max(14) as usize;
 
-    for (idx, model) in models.iter().enumerate().skip(start).take(height) {
+    list_lines.push(Line::from(vec![
+        Span::styled("  ", Style::default().bg(theme.surface).fg(theme.muted)),
+        Span::styled(
+            format!("{:<id_col_w$}", "MODEL"),
+            Style::default()
+                .bg(theme.surface)
+                .fg(theme.accent)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            format!(" {:>6}", "CTX"),
+            Style::default()
+                .bg(theme.surface)
+                .fg(theme.accent)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            format!(" {:<14}", "TYPE / CAPS"),
+            Style::default()
+                .bg(theme.surface)
+                .fg(theme.accent)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            format!(" {:<15}", "REASONING"),
+            Style::default()
+                .bg(theme.surface)
+                .fg(theme.accent)
+                .add_modifier(Modifier::BOLD),
+        ),
+    ]));
+
+    let mut rendered_count = 0usize;
+    for (idx, model) in models.iter().enumerate().skip(start).take(data_slots) {
         let sel = idx == picker.selected;
         let is_active = state.model_label.as_deref() == Some(model.id.as_str());
         let bg = if sel { theme.selection } else { theme.surface };
@@ -270,13 +311,19 @@ pub fn render(
         let reason_txt = match model.reasoning_support {
             ReasoningSupportStatus::Supported => "reason:yes",
             ReasoningSupportStatus::Unsupported => "reason:no",
-            ReasoningSupportStatus::ProviderControlled => "reason:provider",
+            ReasoningSupportStatus::ProviderControlled => "reason:vendor",
             ReasoningSupportStatus::Unknown => "reason:unknown",
         };
         let reason_col = match model.reasoning_support {
             ReasoningSupportStatus::Supported => theme.success,
             ReasoningSupportStatus::Unsupported => theme.muted,
             _ => theme.warning,
+        };
+        let ctx_txt = match model.context_window {
+            Some(c) if c >= 1_000_000 => format!("{:.1}M", c as f64 / 1_000_000.0),
+            Some(c) if c >= 1_000 => format!("{}k", c / 1_000),
+            Some(c) => format!("{c}"),
+            None => "-".into(),
         };
 
         let row_y = rows[1].y + list_lines.len() as u16;
@@ -304,14 +351,33 @@ pub fn render(
                 Style::default().bg(bg).fg(theme.fg),
             ),
             Span::styled(
-                format!(" {:<15}", crate::render::truncate_chars(&cat_display, 15)),
+                format!(" {:>6}", ctx_txt),
+                Style::default().bg(bg).fg(theme.muted),
+            ),
+            Span::styled(
+                format!(" {:<14}", crate::render::truncate_chars(&cat_display, 14)),
                 Style::default().bg(bg).fg(cat_col),
             ),
             Span::styled(
-                format!(" {reason_txt:<16}"),
+                format!(" {:<15}", reason_txt),
                 Style::default().bg(bg).fg(reason_col),
             ),
         ]));
+        rendered_count += 1;
+    }
+
+    if has_scroll_footer && rendered_count > 0 {
+        list_lines.push(Line::from(Span::styled(
+            format!(
+                "  Showing {}-{} of {}  (↑ {} above · ↓ {} below · PgUp/PgDn)",
+                start + 1,
+                start + rendered_count,
+                models.len(),
+                start,
+                models.len().saturating_sub(start + rendered_count),
+            ),
+            Style::default().bg(theme.surface).fg(theme.muted),
+        )));
     }
 
     if models.is_empty() {

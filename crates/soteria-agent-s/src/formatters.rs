@@ -68,6 +68,18 @@ pub fn single_action_check(response: &str) -> Result<(), &'static str> {
     }
 }
 
+pub fn bounded_action_sequence_check(response: &str) -> Result<(), &'static str> {
+    let code = parse_code_from_string(response);
+    let count = extract_agent_functions(&code).len();
+    if (1..=6).contains(&count) {
+        Ok(())
+    } else {
+        Err(
+            "Incorrect code: Provide 1 to 6 valid `agent.<method>(...)` calls inside a single ```python``` block.",
+        )
+    }
+}
+
 pub fn thoughts_answer_tag_check(response: &str) -> Result<(), &'static str> {
     let (_answer, thoughts) = split_thinking_response(response);
     if thoughts.is_empty() {

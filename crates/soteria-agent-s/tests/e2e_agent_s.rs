@@ -503,3 +503,116 @@ async fn agent_s3_rejects_done_when_reflection_reports_deviation_and_propagates_
     .unwrap_err();
     assert_eq!(cancel_err, "Request cancelled");
 }
+
+#[tokio::test]
+async fn agent_s3_grouped_batch_execution_reduces_inference_and_captures_read_page() {
+    struct BatchingMockProvider {
+        calls: Mutex<usize>,
+    }
+
+    #[async_trait::async_trait]
+    impl ProviderAdapter for BatchingMockProvider {
+        fn kind(&self) -> ProviderKind {
+            ProviderKind::OpenAiCompatible
+        }
+
+        fn model(&self) -> &str {
+            "mock-worker"
+        }
+
+        async fn stream_chat(
+            &self,
+            _req: ProviderChatRequest,
+            tx: mpsc::Sender<StreamChunk>,
+            _cancel: CancellationToken,
+        ) -> Result<(), ProviderError> {
+            let n = {
+                let mut g = self.calls.lock().unwrap();
+                *g += 1;
+                *g
+            };
+            let reply = if n == 1 {
+                "```python\nagent.open(\"Google Chrome\")\nagent.wait(0.1)\nagent.hotkey([\"command\", \"l\"])\nagent.type(element_description=None, text=\"soteria\", overwrite=False, enter=True)\nagent.read_page(max_chars=500)\n```".to_string()
+            } else {
+                "```python\nagent.done()\n```".to_string()
+            };
+            let _ = tx.send(StreamChunk::TextDelta(reply)).await;
+            let _ = tx
+                .send(StreamChunk::Done {
+                    finish_reason: "stop".into(),
+                })
+                .await;
+            Ok(())
+        }
+    }
+
+    let env = MockComputerEnvironment::new("darwin", 1440, 900, false);
+    let provider = BatchingMockProvider {
+        calls: Mutex::new(0),
+    };
+    let approver = TrustOnlyApprover {
+        trust_mode: TrustMode::Trusted,
+    };
+    let cfg = AgentSConfig {
+        worker_model: "mock-worker".into(),
+        reflection_model: Some("mock-refl".into()),
+        grounding_cfg: GroundingConfig {
+            width: 0,
+            height: 0,
+            model: "mock-grounder".into(),
+            convention: CoordinateConvention::Normalized1000,
+        },
+        max_steps: 6,
+        max_trajectory_length: 2,
+        enable_reflection: true,
+        code_agent_budget: 0,
+        verify_outcome_with_llm: false,
+    };
+    let mut agent = AgentS3::new(cfg, &env);
+    let report = agent
+        .run_task_with_roles(
+            "Open Chrome and search for soteria",
+            &provider,
+            &provider,
+            &provider,
+            &env,
+            &approver,
+            CancellationToken::new(),
+            None,
+        )
+        .await
+        .expect("grouped batch run succeeds");
+    assert_eq!(report.completion_status, "DONE");
+    // Step 1 executes all 5 batched substeps, Step 2 finishes cleanly in only 2 worker steps (6 total action records).
+    assert_eq!(report.steps.len(), 6);
+    assert_eq!(report.steps.iter().filter(|s| s.step == 1).count(), 5);
+    assert_eq!(report.steps[5].step, 2);
+    assert_eq!(report.steps[5].execution_output, "DONE");
+    assert!(
+        report.notes.iter().any(|n| n.contains("[ReadPage]")),
+        "expected ReadPage extracted text in notes: {:?}",
+        report.notes
+    );
+    assert!(
+        *provider.calls.lock().unwrap() <= 3,
+        "grouped batch must minimize LLM inference calls, got {}",
+        *provider.calls.lock().unwrap()
+    );
+    let log = env.recorded_commands();
+    assert!(
+        log.iter()
+            .any(|c| matches!(c, GroundedCommand::Open { .. }))
+    );
+    assert!(
+        log.iter()
+            .any(|c| matches!(c, GroundedCommand::Hotkey { .. }))
+    );
+    assert!(
+        log.iter()
+            .any(|c| matches!(c, GroundedCommand::Type { enter: true, .. }))
+    );
+    assert!(
+        log.iter()
+            .any(|c| matches!(c, GroundedCommand::ReadPage { .. }))
+    );
+}

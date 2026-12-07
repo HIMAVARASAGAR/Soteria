@@ -2690,6 +2690,7 @@ dependencies = [
  "clap",
  "serde",
  "serde_json",
+ "soteria-agent-s",
  "soteria-core",
  "soteria-providers",
  "soteria-runtime",

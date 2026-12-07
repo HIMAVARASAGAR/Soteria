@@ -527,3 +527,135 @@ fn part_b_guided_computer_use_setup_wizard_renders_candidates_and_qualification(
     );
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn setup_wizard_scroll_keeps_far_selection_visible_and_live_preview_renders() {
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use soteria_providers::{
+        DiscoveredModel, ModelCapabilities, ModelCategory, ProviderKind, ReasoningSupportStatus,
+    };
+    use soteria_runtime::{
+        AgentSessionRuntime,
+        computer_use::{ComputerUseRole, RankedRoleCandidate, RoleCompatibilityTier},
+    };
+    use soteria_storage::{ComputerUseRoleConfig, StorageDb};
+    use soteria_tui::management::{ManagementModal, ManagementTab, SetupStep, key};
+    use soteria_tui::model_picker::ModelPicker;
+
+    let root = std::env::temp_dir().join(format!(
+        "soteria-ui-scroll-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let db = StorageDb::open_in_dir(&root).unwrap();
+    let rt = AgentSessionRuntime::new(db);
+    let session = rt.create_session(&root, TrustMode::Trusted, None).unwrap();
+
+    let mut s = base_state(SoteriaPaletteId::Obsidian);
+    let mut modal = ManagementModal::new(ManagementTab::ComputerUse, &session);
+    modal.start_setup(&session);
+    if let Some(wiz) = &mut modal.setup {
+        wiz.draft.worker = Some(ComputerUseRoleConfig {
+            profile_id: None,
+            provider_kind: Some("openai".into()),
+            endpoint: Some("https://integrate.api.nvidia.com/v1".into()),
+            model: String::new(),
+        });
+        wiz.step = SetupStep::WorkerModel;
+    }
+    let many_candidates: Vec<RankedRoleCandidate> = (0..45)
+        .map(|i| RankedRoleCandidate {
+            id: format!("org/model-candidate-{i:02}"),
+            tier: RoleCompatibilityTier::KnownWorkerCandidate,
+            reason: "vision+tools planner".into(),
+            context_window: Some(131_072),
+        })
+        .collect();
+    modal.finish_setup_candidates(ComputerUseRole::Worker, Ok(many_candidates));
+    s.modal = ModalState::Management(Box::new(modal));
+
+    let backend = TestBackend::new(110, 26);
+    let mut term = Terminal::new(backend).unwrap();
+    let mut hits = HitRegions::default();
+
+    // Scroll down via PageDown x4 to index 32 — selected item must remain visible in viewport!
+    for _ in 0..4 {
+        key(
+            &mut s,
+            &session,
+            KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE),
+        );
+    }
+    if let ModalState::Management(m) = &s.modal {
+        assert_eq!(m.setup.as_ref().unwrap().model_idx, 32);
+    }
+    term.draw(|f| render_app(f, &s, &mut hits)).unwrap();
+    let wizard_txt = buffer_text(&term);
+    assert!(
+        wizard_txt.contains("org/model-candidate-32"),
+        "expected scrolled selected model-candidate-32 in buffer:\n{wizard_txt}"
+    );
+    assert!(
+        wizard_txt.contains("Showing "),
+        "expected scroll indicator footer in wizard:\n{wizard_txt}"
+    );
+
+    // Verify ModelPicker renders CTX & column headers cleanly
+    let picker = ModelPicker {
+        models: vec![DiscoveredModel {
+            id: "stepfun-ai/step-5-preview".into(),
+            provider: ProviderKind::OpenAiCompatible,
+            category: ModelCategory::Chat,
+            capabilities: ModelCapabilities {
+                chat: Some(true),
+                reasoning: Some(true),
+                vision: Some(true),
+                tools: Some(true),
+            },
+            context_window: Some(1_048_576),
+            reasoning_support: ReasoningSupportStatus::Supported,
+            metadata_source: "models.dev",
+        }],
+        ..Default::default()
+    };
+    s.modal = ModalState::ModelPicker(picker);
+    term.draw(|f| render_app(f, &s, &mut hits)).unwrap();
+    let picker_txt = buffer_text(&term);
+    assert!(picker_txt.contains("MODEL"));
+    assert!(picker_txt.contains("1.0M"));
+    assert!(picker_txt.contains("stepfun-ai/step-5-preview"));
+
+    // Verify running ComputerUse renders Live Preview strip
+    s.modal = ModalState::None;
+    s.transcript.push(TranscriptItem::ToolEvent {
+        turn_id: Some("t-cu".into()),
+        tool_use_id: "tu-cu".into(),
+        tool_name: "ComputerUse".into(),
+        summary: "agent-browser [background]".into(),
+        arguments: None,
+        progress_lines: vec![
+            "target=agent-browser | channel=AgentBrowser | mode=background".into(),
+            "Step 1/8: Type(\"soteria\", enter=True)".into(),
+        ],
+        approval_note: None,
+        duration_ms: None,
+        started_at: None,
+        detail: None,
+        status_glyph: '⠋',
+        is_error: false,
+        is_running: true,
+        expanded: false,
+        streaming_chars: 0,
+    });
+    term.draw(|f| render_app(f, &s, &mut hits)).unwrap();
+    let cu_txt = buffer_text(&term);
+    assert!(
+        cu_txt.contains("Live Preview"),
+        "missing Live Preview:\n{cu_txt}"
+    );
+    assert!(cu_txt.contains("Type(\"soteria\", enter=True)"));
+
+    let _ = std::fs::remove_dir_all(&root);
+}

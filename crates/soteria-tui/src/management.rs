@@ -679,6 +679,14 @@ pub fn key(state: &mut AppStateSnapshot, session: &RuntimeSession, event: KeyEve
                     }
                     KeyCode::Up => wiz.source_idx = (wiz.source_idx + len - 1) % len,
                     KeyCode::Down => wiz.source_idx = (wiz.source_idx + 1) % len,
+                    KeyCode::PageUp => {
+                        wiz.source_idx = wiz.source_idx.saturating_sub(8);
+                    }
+                    KeyCode::PageDown => {
+                        wiz.source_idx = (wiz.source_idx + 8).min(len.saturating_sub(1));
+                    }
+                    KeyCode::Home => wiz.source_idx = 0,
+                    KeyCode::End => wiz.source_idx = len.saturating_sub(1),
                     KeyCode::Enter => {
                         if let Some(opt) = wiz.sources.get(wiz.source_idx).cloned() {
                             if opt.is_custom_endpoint {
@@ -751,6 +759,18 @@ pub fn key(state: &mut AppStateSnapshot, session: &RuntimeSession, event: KeyEve
                     }
                     KeyCode::Down if list_len > 0 => {
                         wiz.model_idx = (wiz.model_idx + 1) % list_len;
+                    }
+                    KeyCode::PageUp if list_len > 0 => {
+                        wiz.model_idx = wiz.model_idx.saturating_sub(8);
+                    }
+                    KeyCode::PageDown if list_len > 0 => {
+                        wiz.model_idx = (wiz.model_idx + 8).min(list_len.saturating_sub(1));
+                    }
+                    KeyCode::Home if list_len > 0 => {
+                        wiz.model_idx = 0;
+                    }
+                    KeyCode::End if list_len > 0 => {
+                        wiz.model_idx = list_len.saturating_sub(1);
                     }
                     KeyCode::Char('c') => {
                         modal.prompt = Some((
@@ -1251,6 +1271,7 @@ pub fn render(
     let mut rows = Vec::new();
     let mut detail_lines = Vec::new();
     let max_w = sections[1].width.saturating_sub(2) as usize;
+    let body_h = (sections[1].height as usize).max(1);
 
     match modal.tab {
         ManagementTab::Mcp => {
@@ -1261,7 +1282,14 @@ pub fn render(
                     theme.muted_style(),
                 )));
             } else {
-                for (i, e) in entries.iter().enumerate() {
+                let (start, end) = viewport_window(entries.len(), modal.selected, body_h);
+                for (vis_idx, (i, e)) in entries
+                    .iter()
+                    .enumerate()
+                    .skip(start)
+                    .take(end - start)
+                    .enumerate()
+                {
                     let sel = i == modal.selected;
                     let status_str = match e.status {
                         McpConnectionStatus::Connected => "connected",
@@ -1270,12 +1298,12 @@ pub fn render(
                         McpConnectionStatus::Disabled => "disabled",
                         McpConnectionStatus::Failed => "failed",
                     };
-                    let row_y = sections[1].y + i as u16;
+                    let row_y = sections[1].y + vis_idx as u16;
                     if row_y < sections[1].y + sections[1].height {
                         hits.modal_buttons
                             .push((Rect::new(sections[1].x, row_y, sections[1].width, 1), i));
                     }
-                    let txt = truncate_chars(
+                    let txt = pad_truncated_row(
                         &format!(
                             "{} {} [{}] ({}) · {} tools · {}",
                             if sel { "›" } else { " " },
@@ -1286,12 +1314,16 @@ pub fn render(
                             e.config.summary_label()
                         ),
                         max_w,
+                        sel,
                     );
                     rows.push(Line::from(txt).style(if sel {
                         Style::default().bg(theme.selection).fg(theme.fg)
                     } else {
                         theme.surface_style()
                     }));
+                }
+                if entries.len() > (end - start) {
+                    rows.push(scroll_footer_line(start, end, entries.len(), theme));
                 }
                 if let Some(sel_srv) = entries.get(modal.selected) {
                     detail_lines.push(Line::from(format!(
@@ -1325,14 +1357,21 @@ pub fn render(
                     theme.muted_style(),
                 )));
             } else {
-                for (i, p) in plugins.iter().enumerate() {
+                let (start, end) = viewport_window(plugins.len(), modal.selected, body_h);
+                for (vis_idx, (i, p)) in plugins
+                    .iter()
+                    .enumerate()
+                    .skip(start)
+                    .take(end - start)
+                    .enumerate()
+                {
                     let sel = i == modal.selected;
-                    let row_y = sections[1].y + i as u16;
+                    let row_y = sections[1].y + vis_idx as u16;
                     if row_y < sections[1].y + sections[1].height {
                         hits.modal_buttons
                             .push((Rect::new(sections[1].x, row_y, sections[1].width, 1), i));
                     }
-                    let txt = truncate_chars(
+                    let txt = pad_truncated_row(
                         &format!(
                             "{} {} [{}] ({:?}, trusted={}) · {} cmds, {} skills, {} agents, {} hooks, {} MCP",
                             if sel { "›" } else { " " },
@@ -1347,6 +1386,7 @@ pub fn render(
                             p.mcp_servers.len(),
                         ),
                         max_w,
+                        sel,
                     );
                     rows.push(Line::from(txt).style(if sel {
                         Style::default().bg(theme.selection).fg(theme.fg)
@@ -1354,18 +1394,28 @@ pub fn render(
                         theme.surface_style()
                     }));
                 }
+                if plugins.len() > (end - start) {
+                    rows.push(scroll_footer_line(start, end, plugins.len(), theme));
+                }
             }
         }
         ManagementTab::Connectors => {
             let conns = &modal.snapshot.connectors;
-            for (i, c) in conns.iter().enumerate() {
+            let (start, end) = viewport_window(conns.len(), modal.selected, body_h);
+            for (vis_idx, (i, c)) in conns
+                .iter()
+                .enumerate()
+                .skip(start)
+                .take(end - start)
+                .enumerate()
+            {
                 let sel = i == modal.selected;
-                let row_y = sections[1].y + i as u16;
+                let row_y = sections[1].y + vis_idx as u16;
                 if row_y < sections[1].y + sections[1].height {
                     hits.modal_buttons
                         .push((Rect::new(sections[1].x, row_y, sections[1].width, 1), i));
                 }
-                let txt = truncate_chars(
+                let txt = pad_truncated_row(
                     &format!(
                         "{} {} (`{}`) [{:?}, auth={:?}] · {}",
                         if sel { "›" } else { " " },
@@ -1376,12 +1426,16 @@ pub fn render(
                         c.endpoint_or_command
                     ),
                     max_w,
+                    sel,
                 );
                 rows.push(Line::from(txt).style(if sel {
                     Style::default().bg(theme.selection).fg(theme.fg)
                 } else {
                     theme.surface_style()
                 }));
+            }
+            if conns.len() > (end - start) {
+                rows.push(scroll_footer_line(start, end, conns.len(), theme));
             }
             if let Some(c) = conns.get(modal.selected) {
                 detail_lines.push(Line::from(format!(
@@ -1399,14 +1453,21 @@ pub fn render(
                     theme.muted_style(),
                 )));
             } else {
-                for (i, r) in rules.iter().enumerate() {
+                let (start, end) = viewport_window(rules.len(), modal.selected, body_h);
+                for (vis_idx, (i, r)) in rules
+                    .iter()
+                    .enumerate()
+                    .skip(start)
+                    .take(end - start)
+                    .enumerate()
+                {
                     let sel = i == modal.selected;
-                    let row_y = sections[1].y + i as u16;
+                    let row_y = sections[1].y + vis_idx as u16;
                     if row_y < sections[1].y + sections[1].height {
                         hits.modal_buttons
                             .push((Rect::new(sections[1].x, row_y, sections[1].width, 1), i));
                     }
-                    let txt = truncate_chars(
+                    let txt = pad_truncated_row(
                         &format!(
                             "{} [{}] {} [{}] ({}) -> {} ({}s)",
                             if sel { "›" } else { " " },
@@ -1418,12 +1479,16 @@ pub fn render(
                             r.timeout_secs
                         ),
                         max_w,
+                        sel,
                     );
                     rows.push(Line::from(txt).style(if sel {
                         Style::default().bg(theme.selection).fg(theme.fg)
                     } else {
                         theme.surface_style()
                     }));
+                }
+                if rules.len() > (end - start) {
+                    rows.push(scroll_footer_line(start, end, rules.len(), theme));
                 }
             }
             detail_lines.push(Line::from(format!(
@@ -1433,21 +1498,21 @@ pub fn render(
         }
         ManagementTab::ComputerUse => {
             if let Some(wiz) = &modal.setup {
-                render_setup_wizard(
-                    wiz,
-                    sections[1].width as usize,
-                    &mut rows,
-                    &mut detail_lines,
-                    theme,
-                );
+                render_setup_wizard(wiz, max_w, body_h, &mut rows, &mut detail_lines, theme);
             } else {
-                for (i, line) in modal.snapshot.computer_use_lines.iter().enumerate() {
+                let cu_lines = &modal.snapshot.computer_use_lines;
+                let (start, end) = viewport_window(cu_lines.len(), modal.selected, body_h);
+                for (i, line) in cu_lines.iter().enumerate().skip(start).take(end - start) {
                     let sel = i == modal.selected;
-                    rows.push(Line::from(truncate_chars(line, max_w)).style(if sel {
+                    let txt = pad_truncated_row(line, max_w, sel);
+                    rows.push(Line::from(txt).style(if sel {
                         Style::default().bg(theme.selection).fg(theme.fg)
                     } else {
                         theme.surface_style()
                     }));
+                }
+                if cu_lines.len() > (end - start) {
+                    rows.push(scroll_footer_line(start, end, cu_lines.len(), theme));
                 }
             }
         }
@@ -1587,9 +1652,70 @@ fn dispatch_wizard_async(
     }
 }
 
+fn viewport_window(total: usize, selected: usize, body_h: usize) -> (usize, usize) {
+    if total == 0 {
+        return (0, 0);
+    }
+    if total <= body_h {
+        return (0, total);
+    }
+    // Reserve 1 row for the scroll indicator footer when overflowing.
+    let slots = body_h.saturating_sub(1).max(1);
+    let sel = selected.min(total - 1);
+    let start = (sel + 1)
+        .saturating_sub(slots)
+        .min(total.saturating_sub(slots));
+    let end = (start + slots).min(total);
+    (start, end)
+}
+
+fn pad_truncated_row(text: &str, max_w: usize, pad: bool) -> String {
+    let clipped = truncate_chars(text, max_w);
+    if !pad {
+        return clipped;
+    }
+    let w = unicode_width::UnicodeWidthStr::width(clipped.as_str());
+    if w >= max_w {
+        clipped
+    } else {
+        format!("{clipped}{}", " ".repeat(max_w - w))
+    }
+}
+
+fn scroll_footer_line(
+    start: usize,
+    end: usize,
+    total: usize,
+    theme: &RatatuiTheme,
+) -> Line<'static> {
+    let above = start;
+    let below = total.saturating_sub(end);
+    Line::from(Span::styled(
+        format!(
+            "  Showing {}-{} of {}  (↑ {} above · ↓ {} below · PgUp/PgDn scroll)",
+            start + 1,
+            end,
+            total,
+            above,
+            below
+        ),
+        theme.muted_style(),
+    ))
+}
+
+fn format_ctx_compact(ctx: Option<u64>) -> String {
+    match ctx {
+        Some(c) if c >= 1_000_000 => format!("{:.1}M", c as f64 / 1_000_000.0),
+        Some(c) if c >= 1_000 => format!("{}k", c / 1_000),
+        Some(c) => format!("{c}"),
+        None => "-".into(),
+    }
+}
+
 fn render_setup_wizard(
     wiz: &ComputerUseSetupWizard,
     max_w: usize,
+    body_h: usize,
     rows: &mut Vec<Line<'static>>,
     detail_lines: &mut Vec<Line<'static>>,
     theme: &RatatuiTheme,
@@ -1618,6 +1744,35 @@ fn render_setup_wizard(
             }
         })
         .unwrap_or_else(|| "unset".into());
+
+    let steps = [
+        (SetupStep::WorkerSource, "1 Src"),
+        (SetupStep::WorkerModel, "2 Worker"),
+        (SetupStep::GroundingSource, "3 GroundSrc"),
+        (SetupStep::GroundingModel, "4 Grounder"),
+        (SetupStep::ReflectionAndCoords, "5 Tune"),
+        (SetupStep::QualifyAndSave, "6 Qualify"),
+    ];
+    let mut breadcrumb_spans = Vec::new();
+    for (idx, (step, label)) in steps.iter().enumerate() {
+        if idx > 0 {
+            breadcrumb_spans.push(Span::styled(" › ", theme.muted_style()));
+        }
+        let active = *step == wiz.step;
+        breadcrumb_spans.push(Span::styled(
+            format!("[{label}]"),
+            if active {
+                Style::default()
+                    .bg(theme.selection)
+                    .fg(theme.accent)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                theme.muted_style()
+            },
+        ));
+    }
+    rows.push(Line::from(breadcrumb_spans));
+
     rows.push(Line::from(Span::styled(
         truncate_chars(
             &format!(
@@ -1634,6 +1789,9 @@ fn render_setup_wizard(
             .add_modifier(Modifier::BOLD),
     )));
 
+    // Remaining viewport height after breadcrumb + summary + heading lines.
+    let list_body_h = body_h.saturating_sub(3).max(2);
+
     match wiz.step {
         SetupStep::WorkerSource | SetupStep::GroundingSource => {
             let heading = if wiz.step == SetupStep::GroundingSource {
@@ -1642,14 +1800,22 @@ fn render_setup_wizard(
                 "Step 1/6 — Choose Worker Provider Source:"
             };
             rows.push(Line::from(Span::styled(heading, theme.muted_style())));
-            for (i, opt) in wiz.sources.iter().enumerate() {
+            let (start, end) = viewport_window(wiz.sources.len(), wiz.source_idx, list_body_h);
+            for (i, opt) in wiz.sources.iter().enumerate().skip(start).take(end - start) {
                 let sel = i == wiz.source_idx;
-                let line = format!("{} {}", if sel { "›" } else { " " }, opt.label);
-                rows.push(Line::from(truncate_chars(&line, max_w)).style(if sel {
+                let line = pad_truncated_row(
+                    &format!("{} {}", if sel { "›" } else { " " }, opt.label),
+                    max_w,
+                    sel,
+                );
+                rows.push(Line::from(line).style(if sel {
                     Style::default().bg(theme.selection).fg(theme.fg)
                 } else {
                     theme.surface_style()
                 }));
+            }
+            if wiz.sources.len() > (end - start) {
+                rows.push(scroll_footer_line(start, end, wiz.sources.len(), theme));
             }
         }
         SetupStep::WorkerModel | SetupStep::GroundingModel => {
@@ -1678,19 +1844,21 @@ fn render_setup_wizard(
                     theme.muted_style(),
                 )));
             } else {
-                for (i, cand) in list.iter().enumerate() {
+                let (start, end) = viewport_window(list.len(), wiz.model_idx, list_body_h);
+                for (i, cand) in list.iter().enumerate().skip(start).take(end - start) {
                     let sel = i == wiz.model_idx;
-                    let ctx = cand
-                        .context_window
-                        .map(|c| format!(" ctx={c}"))
-                        .unwrap_or_default();
-                    let line = format!(
-                        "{} [{}] {}{} — {}",
-                        if sel { "›" } else { " " },
-                        cand.tier.badge(),
-                        cand.id,
-                        ctx,
-                        cand.reason
+                    let ctx = format_ctx_compact(cand.context_window);
+                    let line = pad_truncated_row(
+                        &format!(
+                            "{} [{:<3}] {} {:>5} · {}",
+                            if sel { "›" } else { " " },
+                            cand.tier.badge(),
+                            cand.id,
+                            ctx,
+                            cand.reason
+                        ),
+                        max_w,
+                        sel,
                     );
                     let fg = match cand.tier {
                         RoleCompatibilityTier::KnownGroundingModel
@@ -1699,11 +1867,14 @@ fn render_setup_wizard(
                         RoleCompatibilityTier::IncompatibleNoVision => theme.error,
                         _ => theme.fg,
                     };
-                    rows.push(Line::from(truncate_chars(&line, max_w)).style(if sel {
+                    rows.push(Line::from(line).style(if sel {
                         Style::default().bg(theme.selection).fg(theme.fg)
                     } else {
                         Style::default().bg(theme.surface).fg(fg)
                     }));
+                }
+                if list.len() > (end - start) {
+                    rows.push(scroll_footer_line(start, end, list.len(), theme));
                 }
             }
         }

@@ -62,6 +62,10 @@ struct Cli {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    if std::env::args().nth(1).as_deref() == Some("--cu-hud") {
+        std::process::exit(soteria_agent_s::macos_native::run_cu_hud_process());
+    }
+
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()

@@ -77,6 +77,11 @@ pub const ACI_METHOD_SIGNATURES: &[AciMethodSignature] = &[
         doc: "Wait for time seconds.",
     },
     AciMethodSignature {
+        name: "read_page",
+        signature: "(self, max_chars: int = 6000)",
+        doc: "Read structured visible text/links/headings directly from the target application's accessibility tree (AXWebArea/UI tree) in ~50ms without scrolling+OCR.",
+    },
+    AciMethodSignature {
         name: "done",
         signature: "(self)",
         doc: "End the current task with success once verified complete.",
@@ -155,17 +160,18 @@ Translate the next action into code using the provided API methods. Format the c
 agent.click(\"The menu button at the top right of the window\", 1, \"left\")
 ```
 Note for the grounded action:
-1. Only perform one action at a time.
-2. Do not put anything other than python code in the block. You can only use one function call at a time.
+1. You may execute a single action OR group up to 6 predictable sequential actions in one code block (one per line) when all targets/hotkeys are deterministic from the current screen — for example:
+   - Clicking an input box and typing with `enter=True` immediately in one turn (`agent.type(..., enter=True)`),
+   - Launching a browser/app (`agent.open(...)`), waiting (`agent.wait(0.6)`), focusing URL bar (`agent.hotkey([\"command\", \"l\"])`), typing URL/query (`agent.type(None, \"soteria\", enter=True)`), and reading results (`agent.read_page()`).
+   Stop the batch immediately before any action that depends on a new unknown screen layout.
+2. Do not put anything other than valid `agent.<method>(...)` calls in the ```python``` block.
 3. You must use only the available methods provided above to interact with the UI, do not invent new methods.
-4. Only return one code block every time. There must be a single line of code in the code block.
-5. Do not do anything other than the exact specified task. Return with `agent.done()` only AFTER the task result is visibly verified on the current screenshot, or `agent.fail()` if it cannot be completed.
-6. Whenever possible, your grounded action should use hot-keys with the `agent.hotkey()` action instead of clicking or dragging.
-7. Generate `agent.fail()` as your grounded action if you get exhaustively stuck on the task and believe it is impossible.
-8. Generate `agent.done()` only AFTER you have actually completed all steps and observed the verified outcome on the latest screenshot. Before calling `agent.done()`, save any requested or important observed findings via `agent.save_to_knowledge(...)` when appropriate. Never declare `agent.done()` on the initial step without verifying the target state changed as requested.
-9. Do not use the \"command\" + \"tab\" hotkey on MacOS.
-10. Prefer hotkeys and application features over clicking on text elements when possible.
-11. If an action failed, missed its target, or opened the wrong UI state, recover cleanly from the current screen instead of blindly repeating the exact same failing step or restarting from scratch unless the target app was closed.
+4. Only return one code block every time.
+5. Prefer `agent.read_page()` on open browser tabs/apps to read search results and articles cleanly instead of slow repeated `scroll` + OCR loops.
+6. Return with `agent.done()` only AFTER EVERY part of the user's request (including submitting searches with `enter=True` and observing the loaded result page!) is visibly or structurally verified. Never claim completion on an unsubmitted search box or substitute homepage.
+7. Do not use the \"command\" + \"tab\" hotkey on MacOS; use `agent.open(...)` or `agent.switch_applications(...)` instead.
+8. Prefer hotkeys and `type(..., enter=True)` / `overwrite=True` over clicking separate Submit buttons when possible.
+9. If an action failed, missed its target, or opened the wrong UI state, recover cleanly from the current screen instead of blindly repeating the exact same failing step or restarting from scratch unless the target app was closed.
 ",
     );
 

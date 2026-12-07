@@ -514,9 +514,11 @@ impl AgentS3 {
                     });
                 }
                 cmd => {
+                    let front_before = env.frontmost_app().await;
                     approver
                         .authorize_action(&summary, cmd.is_read_only())
                         .await?;
+                    env.notify_hud(step_idx + 1, self.max_steps, &summary, None);
                     let exec_started = std::time::Instant::now();
                     let exec_out = match env.execute_grounded(cmd).await {
                         Ok(out) => {
@@ -526,6 +528,7 @@ impl AgentS3 {
                         Err(err) => {
                             telemetry.native_exec_ms += exec_started.elapsed().as_millis() as u64;
                             if consecutive_transient_errors >= 2 {
+                                env.close_hud();
                                 return Err(err);
                             }
                             consecutive_transient_errors += 1;
@@ -545,11 +548,17 @@ impl AgentS3 {
                             continue;
                         }
                     };
+                    if let GroundedCommand::ReadPage { .. } = cmd {
+                        let clipped: String = exec_out.chars().take(1800).collect();
+                        if !clipped.trim().is_empty() {
+                            self.worker.notes.push(format!("[ReadPage] {clipped}"));
+                        }
+                    }
                     if !cmd.is_read_only() {
                         executed_mutating_actions += 1;
                         if !matches!(cmd, GroundedCommand::Wait { .. }) {
                             let s_started = std::time::Instant::now();
-                            tokio::time::sleep(std::time::Duration::from_millis(650)).await;
+                            tokio::time::sleep(std::time::Duration::from_millis(350)).await;
                             telemetry.settle_ms += s_started.elapsed().as_millis() as u64;
                         }
                     }
@@ -568,16 +577,136 @@ impl AgentS3 {
                     }
                     records.push(AgentSStepRecord {
                         step: step_idx + 1,
-                        summary,
-                        grounded: info.grounded,
-                        execution_output: exec_out,
-                        reflection: info.reflection,
+                        summary: summary.clone(),
+                        grounded: info.grounded.clone(),
+                        execution_output: exec_out.clone(),
+                        reflection: info.reflection.clone(),
                         duration_ms: step_started.elapsed().as_millis() as u64,
                     });
+
+                    // Execute any remaining grouped deterministic sub-actions from this turn (`batched_actions`).
+                    let mut batch_outcomes = vec![format!(
+                        "{summary} -> {}",
+                        exec_out.lines().next().unwrap_or("ok")
+                    )];
+                    for sub_act in &info.batched_actions {
+                        if cancel.is_cancelled() {
+                            completion_status = "CANCELLED".into();
+                            break;
+                        }
+                        if matches!(
+                            sub_act,
+                            crate::aci::AciAction::Done | crate::aci::AciAction::Fail
+                        ) {
+                            // Never execute batched Done prematurely without observing fresh settled state.
+                            continue;
+                        }
+                        let (sub_cmd, g_tel) =
+                            match crate::aci::resolve_grounded_command_with_telemetry(
+                                sub_act,
+                                gen_provider,
+                                &self.worker.model,
+                                grounding_provider,
+                                &self.worker.grounding_cfg,
+                                &obs,
+                                cancel.clone(),
+                            )
+                            .await
+                            {
+                                Ok(v) => v,
+                                Err(e) => {
+                                    self.worker.note_recovery_feedback(format!(
+                                    "Batched substep `{sub_act:?}` could not resolve: {e}. Inspect updated screen."
+                                ));
+                                    break;
+                                }
+                            };
+                        telemetry.grounding_inference_ms += g_tel.latency_ms;
+                        telemetry.total_payload_bytes += g_tel.payload_bytes;
+                        telemetry.max_payload_bytes =
+                            telemetry.max_payload_bytes.max(g_tel.payload_bytes);
+                        add_usage(&mut telemetry.grounding_tokens, g_tel.usage.as_ref());
+
+                        let sub_sum = sub_cmd.summary();
+                        approver
+                            .authorize_action(&sub_sum, sub_cmd.is_read_only())
+                            .await?;
+                        env.notify_hud(step_idx + 1, self.max_steps, &sub_sum, None);
+                        let sub_started = std::time::Instant::now();
+                        match env.execute_grounded(&sub_cmd).await {
+                            Ok(sub_out) => {
+                                telemetry.native_exec_ms +=
+                                    sub_started.elapsed().as_millis() as u64;
+                                if let GroundedCommand::ReadPage { .. } = sub_cmd {
+                                    let clipped: String = sub_out.chars().take(1800).collect();
+                                    if !clipped.trim().is_empty() {
+                                        self.worker.notes.push(format!("[ReadPage] {clipped}"));
+                                    }
+                                }
+                                if let GroundedCommand::SaveNote { notes } = &sub_cmd {
+                                    self.worker.notes.extend(notes.clone());
+                                }
+                                if !sub_cmd.is_read_only() {
+                                    executed_mutating_actions += 1;
+                                    if !matches!(sub_cmd, GroundedCommand::Wait { .. }) {
+                                        let s_started = std::time::Instant::now();
+                                        tokio::time::sleep(std::time::Duration::from_millis(250))
+                                            .await;
+                                        telemetry.settle_ms +=
+                                            s_started.elapsed().as_millis() as u64;
+                                    }
+                                }
+                                if let Some(ref tx) = progress_tx {
+                                    let _ = tx.send(AgentSProgress {
+                                        step: step_idx + 1,
+                                        max_steps: self.max_steps,
+                                        summary: format!(
+                                            "Step {}/{} [batch]: {}",
+                                            step_idx + 1,
+                                            self.max_steps,
+                                            sub_sum
+                                        ),
+                                        detail_line: sub_out.clone(),
+                                    });
+                                }
+                                batch_outcomes.push(format!(
+                                    "{sub_sum} -> {}",
+                                    sub_out.lines().next().unwrap_or("ok")
+                                ));
+                                records.push(AgentSStepRecord {
+                                    step: step_idx + 1,
+                                    summary: sub_sum,
+                                    grounded: sub_cmd,
+                                    execution_output: sub_out,
+                                    reflection: None,
+                                    duration_ms: sub_started.elapsed().as_millis() as u64,
+                                });
+                            }
+                            Err(err) => {
+                                telemetry.native_exec_ms +=
+                                    sub_started.elapsed().as_millis() as u64;
+                                self.worker.note_recovery_feedback(format!(
+                                    "Batched substep `{sub_sum}` failed: {err}. Recover from current screen."
+                                ));
+                                break;
+                            }
+                        }
+                    }
+
+                    let front_after = env.frontmost_app().await;
+                    let delta_str = format!(
+                        "frontmost={:?}->{:?} | actions=[{}]",
+                        front_before.unwrap_or_else(|| "unknown".into()),
+                        front_after.unwrap_or_else(|| "unknown".into()),
+                        batch_outcomes.join("; ")
+                    );
+                    let skip_refl = cmd.is_read_only() && info.batched_actions.is_empty();
+                    self.worker.note_execution_delta(delta_str, skip_refl);
                 }
             }
         }
 
+        env.close_hud();
         telemetry.total_wall_ms = run_started.elapsed().as_millis() as u64;
         Ok(AgentSRunReport {
             instruction: instruction.to_string(),
@@ -666,9 +795,12 @@ async fn verify_screen_outcome_with_llm(
     let prompt = format!(
         "Original User Instruction: {instruction}\n\n\
          Post-action observation:\n{ocr_hint}\n\n\
-         Inspect the attached final screenshot strictly against EVERY clause of the Original User Instruction.\n\
-         Do NOT redefine or relax the objective (for instance, landing on a single homepage or GitHub page is NOT valid if Google search results were requested).\n\
-         If ALL parts of the instruction are visibly satisfied on this screenshot, reply starting with `VERIFIED: ` and summarize what is visibly displayed.\n\
+         Inspect the attached final screenshot and accessibility/OCR state strictly against EVERY clause of the Original User Instruction.\n\
+         Do NOT redefine or relax the objective:\n\
+         - Typing a search query without pressing Enter (so search results never loaded) is INCOMPLETE.\n\
+         - Landing on an unrelated homepage or substitute site is INCOMPLETE.\n\
+         - Claiming to read a page when only browser chrome/tabs are visible and no content was read is INCOMPLETE.\n\
+         If ALL parts of the instruction are genuinely satisfied, reply starting with `VERIFIED: ` and summarize what is visibly displayed.\n\
          Otherwise reply starting with `INCOMPLETE: ` followed by what is missing."
     );
     let msg = ProviderMessage::UserMultimodal {
@@ -710,6 +842,12 @@ async fn build_final_observation_summary(
     let mut parts = Vec::new();
     if let Some(app) = frontmost {
         parts.push(format!("Frontmost app: {app}"));
+    }
+    if let Some(ax_text) = env.ax_read_page(1200).await {
+        let preview: String = ax_text.lines().take(12).collect::<Vec<_>>().join(" | ");
+        if !preview.trim().is_empty() {
+            parts.push(format!("AX Page summary: {preview}"));
+        }
     }
     if let Ok(obs) = env.capture_observation().await {
         parts.push(format!("Final screen: {}x{}px", obs.width, obs.height));

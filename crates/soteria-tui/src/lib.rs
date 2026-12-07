@@ -4,7 +4,7 @@ pub mod app;
 pub mod composer;
 pub mod management;
 pub mod markdown;
-mod model_picker;
+pub mod model_picker;
 pub mod overlays;
 mod provider_manager;
 pub mod render;

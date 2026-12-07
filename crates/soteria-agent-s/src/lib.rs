@@ -8,6 +8,7 @@ pub mod code_agent;
 pub mod desktop_env;
 pub mod formatters;
 pub mod knowledge;
+pub mod macos_native;
 pub mod memory;
 pub mod shadow_interface;
 pub mod worker;

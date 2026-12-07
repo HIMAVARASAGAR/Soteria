@@ -267,3 +267,55 @@ async fn cp6_orchestration_telemetry_dedup_and_ready_dag_tasks() {
     assert_eq!(ready_after.len(), 1);
     assert_eq!(ready_after[0].id, t2.id);
 }
+
+#[test]
+fn phase6_tool_argument_validation_catches_typos_and_empty_computer_use_instruction() {
+    use soteria_runtime::AgentSessionRuntime;
+    use soteria_security::trust::TrustMode;
+    use soteria_storage::StorageDb;
+
+    let root = std::env::temp_dir().join(format!(
+        "soteria-cp6-argval-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let db = StorageDb::open_in_dir(&root).unwrap();
+    let rt = AgentSessionRuntime::new(db);
+    let session = rt.create_session(&root, TrustMode::Trusted, None).unwrap();
+    let specs = session.all_tool_specs();
+
+    let typo_err = soteria_runtime::session::validate_tool_call_arguments(
+        &specs,
+        "ComputerUse",
+        &serde_json::json!({"instinition": "press enter in Chrome"}),
+    )
+    .unwrap_err();
+    assert!(
+        typo_err.contains("did you mean `instruction`"),
+        "expected instruction typo suggestion, got: {typo_err}"
+    );
+
+    let empty_err = soteria_runtime::session::validate_tool_call_arguments(
+        &specs,
+        "ComputerUse",
+        &serde_json::json!({"instruction": "   "}),
+    )
+    .unwrap_err();
+    assert!(
+        empty_err.contains("cannot be empty"),
+        "expected non-empty error, got: {empty_err}"
+    );
+
+    soteria_runtime::session::validate_tool_call_arguments(
+        &specs,
+        "ComputerUse",
+        &serde_json::json!({
+            "instruction": "Search Google for Soteria",
+            "target_app": "agent-browser",
+            "background": true
+        }),
+    )
+    .expect("valid ComputerUse arguments accepted");
+}
