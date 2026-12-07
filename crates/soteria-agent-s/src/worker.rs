@@ -32,8 +32,13 @@ pub struct WorkerStepInfo {
 }
 
 /// Flushes message history respecting `max_trajectory_length` (`worker.py:flush_messages`).
+const MAX_TRAJECTORY_IMAGE_B64_BYTES: usize = 8 * 1024 * 1024;
+const HARD_MAX_TRAJECTORY_IMAGES: usize = 4;
+
 /// For long-context multimodal APIs (`OpenAiCompatible`, `Anthropic`, `Gemini`), keeps text turns and
-/// drops images beyond the `max_trajectory_length` most recent images; otherwise drops oldest pairs.
+/// drops images beyond `min(max_trajectory_length, 4)` most recent turns or once cumulative base64
+/// image bytes would exceed `8 MiB` (preventing payload limit rejections like 26 MB caps).
+/// Always keeps at least the newest turn's image when present.
 pub fn flush_messages(
     messages: &mut Vec<ProviderMessage>,
     keep_images_only: bool,
@@ -42,21 +47,28 @@ pub fn flush_messages(
     if max_trajectory_length == 0 {
         return;
     }
+    let image_cap = max_trajectory_length.clamp(1, HARD_MAX_TRAJECTORY_IMAGES);
     if keep_images_only {
         let mut seen_images = 0usize;
+        let mut seen_b64_bytes = 0usize;
         for msg in messages.iter_mut().rev() {
             if let ProviderMessage::UserMultimodal { images, .. } = msg
                 && !images.is_empty()
             {
-                if seen_images >= max_trajectory_length {
-                    images.clear();
-                } else {
+                let turn_b64: usize = images.iter().map(|img| img.base64_data.len()).sum();
+                let fits_count = seen_images < image_cap;
+                let fits_bytes = seen_images == 0
+                    || seen_b64_bytes.saturating_add(turn_b64) <= MAX_TRAJECTORY_IMAGE_B64_BYTES;
+                if fits_count && fits_bytes {
                     seen_images += images.len();
+                    seen_b64_bytes = seen_b64_bytes.saturating_add(turn_b64);
+                } else {
+                    images.clear();
                 }
             }
         }
     } else {
-        while messages.len() > 2 * max_trajectory_length + 1 {
+        while messages.len() > 2 * image_cap + 1 {
             if messages.len() > 2 {
                 messages.remove(1);
                 messages.remove(1);
@@ -80,6 +92,7 @@ pub struct Worker {
     pub reflections: Vec<String>,
     pub notes: Vec<String>,
     pub last_code_agent_result: Option<CodeAgentResult>,
+    pub pending_recovery_feedback: Option<String>,
     pub turn_count: usize,
     base_worker_sys_prompt: String,
 }
@@ -116,11 +129,16 @@ impl Worker {
             reflections: Vec::new(),
             notes: Vec::new(),
             last_code_agent_result: None,
+            pending_recovery_feedback: None,
             turn_count: 0,
             base_worker_sys_prompt: sys_prompt,
         };
         worker.reset();
         worker
+    }
+
+    pub fn note_recovery_feedback(&mut self, feedback: impl Into<String>) {
+        self.pending_recovery_feedback = Some(feedback.into());
     }
 
     pub fn reset(&mut self) {
@@ -134,6 +152,7 @@ impl Worker {
         self.reflections.clear();
         self.notes.clear();
         self.last_code_agent_result = None;
+        self.pending_recovery_feedback = None;
         self.turn_count = 0;
     }
 
@@ -178,6 +197,15 @@ impl Worker {
                     }],
                     put_text_last: false,
                 });
+            let long_ctx = matches!(
+                provider.kind(),
+                ProviderKind::Anthropic | ProviderKind::OpenAiCompatible | ProviderKind::Gemini
+            );
+            flush_messages(
+                &mut self.reflection_messages,
+                long_ctx,
+                self.max_trajectory_length,
+            );
             match call_llm_once(
                 provider,
                 &self.model,
@@ -222,6 +250,19 @@ impl Worker {
         } else {
             "The initial screen is provided. No action has been taken yet.\n".to_string()
         };
+        let frontmost = env
+            .frontmost_app()
+            .await
+            .unwrap_or_else(|| "unknown".to_string());
+        generator_message.push_str(&format!(
+            "Observation context: screenshot={}x{}px, frontmost_application={frontmost}.\n",
+            obs.width, obs.height
+        ));
+        if let Some(feedback) = self.pending_recovery_feedback.take() {
+            generator_message.push_str(&format!(
+                "RECOVERY GUIDANCE (from previous turn verification):\n{feedback}\n"
+            ));
+        }
 
         let (reflection, reflection_thoughts) = self
             .generate_reflection(instruction, obs, gen_provider, cancel.clone())
@@ -266,6 +307,15 @@ impl Worker {
                 }],
                 put_text_last: false,
             });
+        let long_ctx = matches!(
+            gen_provider.kind(),
+            ProviderKind::Anthropic | ProviderKind::OpenAiCompatible | ProviderKind::Gemini
+        );
+        flush_messages(
+            &mut self.generator_messages,
+            long_ctx,
+            self.max_trajectory_length,
+        );
 
         let plat = self.platform.clone();
         let checkers: Vec<FormatChecker> = vec![
@@ -293,7 +343,17 @@ impl Worker {
             cancel.clone(),
         )
         .await
-        .map_err(|e| format!("Worker LLM error: {e}"))?;
+        .map_err(|e| {
+            let lower = e.to_string().to_ascii_lowercase();
+            if lower.contains("image") || lower.contains("multimodal") || lower.contains("vision") {
+                format!(
+                    "Active model `{}` does not accept screenshot image inputs (vision-capable model required for ComputerUse): {e}",
+                    self.model
+                )
+            } else {
+                format!("Worker LLM error: {e}")
+            }
+        })?;
 
         self.worker_history.push(plan.clone());
         self.generator_messages.push(ProviderMessage::Assistant {
@@ -404,5 +464,59 @@ mod tests {
             .count();
         assert_eq!(with_images, 2);
         assert_eq!(msgs.len(), 6);
+    }
+
+    #[test]
+    fn flush_messages_enforces_byte_budget_and_max_four_images() {
+        let mut msgs = vec![ProviderMessage::System {
+            content: "sys".into(),
+        }];
+        // Three ~3.2 MiB turns would exceed 8 MiB cumulative budget, so only the newest two fit.
+        let big = "A".repeat(3_200_000);
+        for i in 0..6 {
+            msgs.push(ProviderMessage::UserMultimodal {
+                content: format!("step {i}"),
+                images: vec![ProviderImageInput {
+                    media_type: "image/png".into(),
+                    base64_data: big.clone(),
+                    detail: None,
+                }],
+                put_text_last: false,
+            });
+        }
+        flush_messages(&mut msgs, true, 8);
+        let kept: usize = msgs
+            .iter()
+            .filter(|m| matches!(m, ProviderMessage::UserMultimodal { images, .. } if !images.is_empty()))
+            .count();
+        assert_eq!(kept, 2);
+        // Even with huge single turn (> 8 MiB), newest turn image is always preserved.
+        let mut giant = vec![
+            ProviderMessage::UserMultimodal {
+                content: "old".into(),
+                images: vec![ProviderImageInput {
+                    media_type: "image/png".into(),
+                    base64_data: "A".repeat(10_000_000),
+                    detail: None,
+                }],
+                put_text_last: false,
+            },
+            ProviderMessage::UserMultimodal {
+                content: "latest".into(),
+                images: vec![ProviderImageInput {
+                    media_type: "image/png".into(),
+                    base64_data: "B".repeat(10_000_000),
+                    detail: None,
+                }],
+                put_text_last: false,
+            },
+        ];
+        flush_messages(&mut giant, true, 4);
+        assert!(
+            matches!(&giant[0], ProviderMessage::UserMultimodal { images, .. } if images.is_empty())
+        );
+        assert!(
+            matches!(&giant[1], ProviderMessage::UserMultimodal { images, .. } if !images.is_empty())
+        );
     }
 }

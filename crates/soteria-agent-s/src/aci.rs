@@ -2,19 +2,24 @@
 //! derived from `gui_agents/s3/agents/grounding.py` (with Python `eval`/`exec` removed).
 
 use crate::desktop_env::Observation;
-use crate::formatters::call_llm_once;
+use crate::formatters::{call_llm_once, call_llm_once_with_thinking};
 use crate::memory::PHRASE_TO_WORD_COORDS_PROMPT;
 use base64::Engine as _;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use soteria_providers::{ProviderAdapter, ProviderImageInput, ProviderMessage, Reasoning};
+use soteria_providers::{
+    ProviderAdapter, ProviderImageInput, ProviderMessage, Reasoning, ReasoningCapability,
+};
 use std::collections::{BTreeMap, HashMap};
 use std::process::Command;
 use std::sync::LazyLock;
 use tokio_util::sync::CancellationToken;
 
-static DIGIT_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\d+").unwrap());
+static DIGIT_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\d+(?:\.\d+)?").unwrap());
+static POINT_TAG_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)<point[^>]*>\s*(\d+(?:\.\d+)?)\s*[,\s]\s*(\d+(?:\.\d+)?)\s*</point>").unwrap()
+});
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -278,8 +283,76 @@ pub fn resize_coordinates(
     (x.max(0), y.max(0))
 }
 
+pub fn extract_grounding_coords(
+    resp: &str,
+    screen_w: u32,
+    screen_h: u32,
+    grounding_w: u32,
+    grounding_h: u32,
+) -> Result<(i32, i32), String> {
+    let pair: Option<(f64, f64)> = if let Some(cap) = POINT_TAG_RE.captures(resp) {
+        let a = cap[1].parse::<f64>().ok();
+        let b = cap[2].parse::<f64>().ok();
+        a.zip(b)
+    } else {
+        let nums: Vec<f64> = DIGIT_RE
+            .find_iter(resp)
+            .filter_map(|m| m.as_str().parse::<f64>().ok())
+            .collect();
+        if nums.len() >= 2 {
+            Some((nums[0], nums[1]))
+        } else {
+            None
+        }
+    };
+    let Some((x_val, y_val)) = pair else {
+        return Err(format!(
+            "Grounding model returned non-coordinate response: `{}`",
+            resp.trim()
+        ));
+    };
+    if x_val <= 1.0 && y_val <= 1.0 && (resp.contains('.') || (x_val < 1.0 && y_val < 1.0)) {
+        return Ok((
+            (x_val * (screen_w as f64)).round() as i32,
+            (y_val * (screen_h as f64)).round() as i32,
+        ));
+    }
+    let gw = if grounding_w == 0 {
+        screen_w
+    } else {
+        grounding_w
+    };
+    let gh = if grounding_h == 0 {
+        screen_h
+    } else {
+        grounding_h
+    };
+    // Nemotron / Qwen VL `<point>` outputs often emit normalized [0..1000] integers even when pixel
+    // bounds are requested; honor explicit `grounding_w`/`grounding_h` when set, otherwise clamp safely.
+    let (tx, ty) = resize_coordinates(
+        [x_val.round() as i32, y_val.round() as i32],
+        screen_w,
+        screen_h,
+        gw,
+        gh,
+    );
+    Ok((
+        tx.min(screen_w.saturating_sub(1) as i32),
+        ty.min(screen_h.saturating_sub(1) as i32),
+    ))
+}
+
+fn disable_thinking_for_grounding(provider: &dyn ProviderAdapter, model: &str) -> Reasoning {
+    let cap = ReasoningCapability::for_model(provider.kind(), provider.endpoint(), model);
+    cap.parse("none")
+        .or_else(|_| cap.parse("off"))
+        .unwrap_or(Reasoning::Default)
+}
+
 /// Calls grounding VLM (`Query:{ref_expr}\nOutput only the coordinate of one point in your response.`)
-/// and extracts the `[x, y]` coordinate pair (`grounding.py:generate_coords`).
+/// and extracts the `[x, y]` coordinate pair (`grounding.py:generate_coords`), supporting `<point>`,
+/// normalized `[0..1]`, and integer coordinates. Disables chain-of-thought on coordinate-only calls
+/// when supported and retries once cleanly if output was truncated/empty.
 pub async fn ground_element_coords(
     grounding_provider: &dyn ProviderAdapter,
     grounding_cfg: &GroundingConfig,
@@ -288,45 +361,81 @@ pub async fn ground_element_coords(
     cancel: CancellationToken,
 ) -> Result<(i32, i32), String> {
     let b64 = base64::engine::general_purpose::STANDARD.encode(&obs.screenshot_png);
+    let gw = if grounding_cfg.width == 0 {
+        obs.width
+    } else {
+        grounding_cfg.width
+    };
+    let gh = if grounding_cfg.height == 0 {
+        obs.height
+    } else {
+        grounding_cfg.height
+    };
+    let reasoning = disable_thinking_for_grounding(grounding_provider, &grounding_cfg.model);
+    let base_prompt = format!(
+        "Query:{ref_expr}\nScreenshot resolution: {gw}x{gh}. Output ONLY two integers `x, y` in pixels (0..{gw}, 0..{gh}) for one point in your response.\n"
+    );
+    let img = ProviderImageInput {
+        media_type: "image/png".into(),
+        base64_data: b64,
+        detail: Some("high".into()),
+    };
     let msg = ProviderMessage::UserMultimodal {
-        content: format!(
-            "Query:{ref_expr}\nOutput only the coordinate of one point in your response.\n"
-        ),
-        images: vec![ProviderImageInput {
-            media_type: "image/png".into(),
-            base64_data: b64,
-            detail: Some("high".into()),
-        }],
+        content: base_prompt,
+        images: vec![img.clone()],
         put_text_last: true,
     };
-    let resp = call_llm_once(
+    let (resp, thinking) = call_llm_once_with_thinking(
         grounding_provider,
         &grounding_cfg.model,
         vec![msg],
-        Some(128),
-        Reasoning::Default,
-        cancel,
+        Some(512),
+        reasoning,
+        cancel.clone(),
     )
     .await
     .map_err(|e| format!("Grounding model failed: {e}"))?;
 
-    let nums: Vec<i32> = DIGIT_RE
-        .find_iter(&resp)
-        .filter_map(|m| m.as_str().parse::<i32>().ok())
-        .collect();
-    if nums.len() < 2 {
-        return Err(format!(
-            "Grounding model returned non-coordinate response: `{}`",
-            resp.trim()
-        ));
+    if let Ok(coords) = extract_grounding_coords(&resp, obs.width, obs.height, gw, gh) {
+        return Ok(coords);
     }
-    Ok(resize_coordinates(
-        [nums[0], nums[1]],
-        obs.width,
-        obs.height,
-        grounding_cfg.width,
-        grounding_cfg.height,
-    ))
+
+    // Retry once cleanly with explicit repair prompt & larger token budget if empty/truncated.
+    let retry_msg = ProviderMessage::UserMultimodal {
+        content: format!(
+            "Your previous coordinate response was incomplete (`{}`). Reply ONLY with two integers `x, y` within 0..{gw} and 0..{gh} locating: {ref_expr}",
+            resp.trim()
+        ),
+        images: vec![img],
+        put_text_last: true,
+    };
+    let (retry_resp, retry_thinking) = call_llm_once_with_thinking(
+        grounding_provider,
+        &grounding_cfg.model,
+        vec![retry_msg],
+        Some(1024),
+        reasoning,
+        cancel,
+    )
+    .await
+    .map_err(|e| format!("Grounding retry failed: {e}"))?;
+
+    if let Ok(coords) = extract_grounding_coords(&retry_resp, obs.width, obs.height, gw, gh) {
+        return Ok(coords);
+    }
+
+    // Last resort: check trailing coordinate pair in reasoning stream if text stayed empty.
+    for candidate_think in [&retry_thinking, &thinking] {
+        if let Some(tail) = candidate_think.lines().rev().find(|l| {
+            DIGIT_RE.find_iter(l).count() >= 2
+                && (l.contains(',') || l.contains('(') || l.contains("point"))
+        }) && let Ok(coords) = extract_grounding_coords(tail, obs.width, obs.height, gw, gh)
+        {
+            return Ok(coords);
+        }
+    }
+
+    extract_grounding_coords(&retry_resp, obs.width, obs.height, gw, gh)
 }
 
 /// Runs `tesseract` TSV OCR when installed (`grounding.py:get_ocr_elements`).
@@ -418,8 +527,8 @@ pub async fn ground_text_span_coords(
                 put_text_last: false,
             },
         ],
-        Some(128),
-        Reasoning::Default,
+        Some(512),
+        disable_thinking_for_grounding(gen_provider, gen_model),
         cancel,
     )
     .await
@@ -1133,6 +1242,14 @@ mod tests {
         assert_eq!(
             resize_coordinates([500, 500], 1920, 1080, 1000, 1000),
             (960, 540)
+        );
+        assert_eq!(
+            extract_grounding_coords("<point>500 500</point>", 1920, 1080, 1000, 1000).unwrap(),
+            (960, 540)
+        );
+        assert_eq!(
+            extract_grounding_coords("(0.5, 0.25)", 1600, 1000, 1000, 1000).unwrap(),
+            (800, 250)
         );
     }
 }

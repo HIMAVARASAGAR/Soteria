@@ -91,6 +91,40 @@ pub fn integer_answer_check(response: &str) -> Result<(), &'static str> {
 pub type FormatChecker =
     Box<dyn Fn(&str) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send>> + Send + Sync>;
 
+/// Executes a non-tool chat request returning `(visible_text, thinking_text)`.
+pub async fn call_llm_once_with_thinking(
+    provider: &dyn ProviderAdapter,
+    model: &str,
+    messages: Vec<ProviderMessage>,
+    max_tokens: Option<u32>,
+    reasoning: Reasoning,
+    cancel: CancellationToken,
+) -> Result<(String, String), ProviderError> {
+    let (tx, mut rx) = mpsc::channel::<StreamChunk>(128);
+    let req = ProviderChatRequest {
+        model: model.to_string(),
+        messages,
+        tools: Vec::new(),
+        max_tokens: max_tokens.or(Some(2048)),
+        reasoning,
+        reasoning_override: None,
+    };
+    let (res, collected) = tokio::join!(provider.stream_chat(req, tx, cancel), async move {
+        let mut text_out = String::new();
+        let mut think_out = String::new();
+        while let Some(chunk) = rx.recv().await {
+            match chunk {
+                StreamChunk::TextDelta(d) => text_out.push_str(&d),
+                StreamChunk::ThinkingDelta(d) => think_out.push_str(&d),
+                _ => {}
+            }
+        }
+        (text_out, think_out)
+    });
+    res?;
+    Ok(collected)
+}
+
 /// Executes a non-tool chat request against a Soteria `ProviderAdapter`, collecting full text.
 pub async fn call_llm_once(
     provider: &dyn ProviderAdapter,
@@ -100,24 +134,9 @@ pub async fn call_llm_once(
     reasoning: Reasoning,
     cancel: CancellationToken,
 ) -> Result<String, ProviderError> {
-    let (tx, mut rx) = mpsc::channel::<StreamChunk>(128);
-    let req = ProviderChatRequest {
-        model: model.to_string(),
-        messages,
-        tools: Vec::new(),
-        max_tokens: max_tokens.or(Some(2048)),
-        reasoning,
-    };
-    let (res, text) = tokio::join!(provider.stream_chat(req, tx, cancel), async move {
-        let mut out = String::new();
-        while let Some(chunk) = rx.recv().await {
-            if let StreamChunk::TextDelta(d) = chunk {
-                out.push_str(&d);
-            }
-        }
-        out
-    });
-    res?;
+    let (text, _thinking) =
+        call_llm_once_with_thinking(provider, model, messages, max_tokens, reasoning, cancel)
+            .await?;
     Ok(text)
 }
 

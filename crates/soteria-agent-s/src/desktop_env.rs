@@ -128,14 +128,61 @@ impl RgbaCanvas {
         }
     }
 
+    pub fn downscale_max_dim(&self, max_dim: u32) -> Self {
+        let max_side = self.width.max(self.height);
+        if max_dim == 0 || max_side <= max_dim {
+            return self.clone();
+        }
+        let scale = max_dim as f64 / max_side as f64;
+        let nw = ((self.width as f64) * scale).round().max(1.0) as u32;
+        let nh = ((self.height as f64) * scale).round().max(1.0) as u32;
+        let mut out = vec![0u8; (nw as usize) * (nh as usize) * 4];
+        let x_ratio = self.width as f64 / nw as f64;
+        let y_ratio = self.height as f64 / nh as f64;
+        for ny in 0..nh {
+            let sy = ((ny as f64 + 0.5) * y_ratio - 0.5).clamp(0.0, (self.height - 1) as f64);
+            let y0 = sy.floor() as usize;
+            let y1 = (y0 + 1).min((self.height - 1) as usize);
+            let fy = sy - y0 as f64;
+            for nx in 0..nw {
+                let sx = ((nx as f64 + 0.5) * x_ratio - 0.5).clamp(0.0, (self.width - 1) as f64);
+                let x0 = sx.floor() as usize;
+                let x1 = (x0 + 1).min((self.width - 1) as usize);
+                let fx = sx - x0 as f64;
+                let w = self.width as usize;
+                let i00 = (y0 * w + x0) * 4;
+                let i10 = (y0 * w + x1) * 4;
+                let i01 = (y1 * w + x0) * 4;
+                let i11 = (y1 * w + x1) * 4;
+                let dst = ((ny as usize) * (nw as usize) + (nx as usize)) * 4;
+                for c in 0..4 {
+                    let top =
+                        self.data[i00 + c] as f64 * (1.0 - fx) + self.data[i10 + c] as f64 * fx;
+                    let bot =
+                        self.data[i01 + c] as f64 * (1.0 - fx) + self.data[i11 + c] as f64 * fx;
+                    out[dst + c] = (top * (1.0 - fy) + bot * fy).round().clamp(0.0, 255.0) as u8;
+                }
+            }
+        }
+        Self {
+            width: nw,
+            height: nh,
+            data: out,
+        }
+    }
+
     pub fn encode_png(&self) -> Vec<u8> {
         let row_bytes = (self.width as usize) * 4;
         let mut raw = Vec::with_capacity((row_bytes + 1) * (self.height as usize));
         for y in 0..self.height as usize {
-            raw.push(0); // filter type None
-            raw.extend_from_slice(&self.data[y * row_bytes..(y + 1) * row_bytes]);
+            raw.push(1); // PNG Sub filter drastically reduces UI screenshot payload sizes
+            let row = &self.data[y * row_bytes..(y + 1) * row_bytes];
+            for x in 0..row_bytes {
+                let left = if x >= 4 { row[x - 4] } else { 0 };
+                raw.push(row[x].wrapping_sub(left));
+            }
         }
-        let mut enc = ZlibEncoder::new(Vec::new(), Compression::fast());
+        let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
         enc.write_all(&raw).expect("zlib write");
         let compressed = enc.finish().expect("zlib finish");
 
@@ -297,6 +344,9 @@ pub trait ComputerEnvironment: Send + Sync {
     fn platform_name(&self) -> &str;
     fn screen_dimensions(&self) -> (u32, u32);
     fn code_controller_enabled(&self) -> bool;
+    async fn frontmost_app(&self) -> Option<String> {
+        None
+    }
     async fn capture_observation(&self) -> Result<Observation, String>;
     async fn execute_grounded(&self, cmd: &GroundedCommand) -> Result<String, String>;
     async fn run_python(&self, code: &str) -> ScriptExecResult;
@@ -398,7 +448,134 @@ impl ComputerEnvironment for MockComputerEnvironment {
     }
 }
 
-/// Real host OS environment (macOS `screencapture`/`osascript`/Python PIL/PyAutoGUI or Linux `scrot`/`xdotool`)
+#[derive(Debug, Clone)]
+pub struct ComputerUseHostProbe {
+    pub os: &'static str,
+    pub capture_binary: &'static str,
+    pub capture_available: bool,
+    pub tesseract_available: bool,
+    pub python3_available: bool,
+    pub native_quartz_hid_available: bool,
+    pub pyautogui_available: bool,
+    pub screen_recording_granted: Option<bool>,
+    pub accessibility_granted: Option<bool>,
+    pub logical_screen_size: Option<(u32, u32)>,
+    pub chrome_installed: bool,
+}
+
+impl ComputerUseHostProbe {
+    pub fn operational_hid_backend(&self) -> Option<&'static str> {
+        if self.native_quartz_hid_available {
+            Some("macOS CoreGraphics + System Events (native)")
+        } else if self.pyautogui_available {
+            Some("python3 + pyautogui")
+        } else {
+            None
+        }
+    }
+}
+
+fn which_on_path(bin: &str) -> bool {
+    std::env::var_os("PATH")
+        .is_some_and(|paths| std::env::split_paths(&paths).any(|d| d.join(bin).is_file()))
+}
+
+/// Probes real host binaries, macOS TCC permissions (Screen Recording + Accessibility),
+/// logical screen dimensions, and HID backends without simulating readiness.
+pub fn probe_host_computer_use() -> ComputerUseHostProbe {
+    let capture_binary = if cfg!(target_os = "macos") {
+        "screencapture"
+    } else {
+        "scrot"
+    };
+    let capture_available = which_on_path(capture_binary);
+    let tesseract_available = which_on_path("tesseract");
+    let python3_available = which_on_path("python3");
+    let chrome_installed = if cfg!(target_os = "macos") {
+        Path::new("/Applications/Google Chrome.app").exists()
+    } else {
+        which_on_path("google-chrome") || which_on_path("chromium")
+    };
+
+    let mut native_quartz_hid_available = false;
+    let mut pyautogui_available = false;
+    let mut screen_recording_granted = None;
+    let mut accessibility_granted = None;
+    let mut logical_screen_size = None;
+
+    if cfg!(target_os = "macos") && python3_available {
+        let probe_script = r#"
+import ctypes, json, os
+out = {"quartz": False, "screen": None, "ax": None, "w": None, "h": None, "pyautogui": False}
+try:
+    cg = ctypes.CDLL("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics")
+    app = ctypes.CDLL("/System/Library/Frameworks/ApplicationServices.framework/ApplicationServices")
+    if hasattr(cg, "CGPreflightScreenCaptureAccess"):
+        out["screen"] = bool(cg.CGPreflightScreenCaptureAccess())
+    if hasattr(app, "AXIsProcessTrusted"):
+        out["ax"] = bool(app.AXIsProcessTrusted())
+    if hasattr(cg, "CGMainDisplayID") and hasattr(cg, "CGEventCreateMouseEvent"):
+        mid = cg.CGMainDisplayID()
+        cg.CGDisplayPixelsWide.argtypes = [ctypes.c_uint32]
+        cg.CGDisplayPixelsWide.restype = ctypes.c_size_t
+        cg.CGDisplayPixelsHigh.argtypes = [ctypes.c_uint32]
+        cg.CGDisplayPixelsHigh.restype = ctypes.c_size_t
+        out["w"] = int(cg.CGDisplayPixelsWide(mid))
+        out["h"] = int(cg.CGDisplayPixelsHigh(mid))
+        out["quartz"] = os.path.exists("/usr/bin/osascript")
+except Exception:
+    pass
+try:
+    import pyautogui  # noqa: F401
+    out["pyautogui"] = True
+except Exception:
+    pass
+print(json.dumps(out))
+"#;
+        if let Ok(out) = std::process::Command::new("python3")
+            .env_clear()
+            .envs(child_environment())
+            .args(["-c", probe_script])
+            .output()
+            && out.status.success()
+            && let Ok(v) = serde_json::from_slice::<serde_json::Value>(&out.stdout)
+        {
+            native_quartz_hid_available = v["quartz"].as_bool().unwrap_or(false);
+            pyautogui_available = v["pyautogui"].as_bool().unwrap_or(false);
+            screen_recording_granted = v["screen"].as_bool();
+            accessibility_granted = v["ax"].as_bool();
+            if let (Some(w), Some(h)) = (v["w"].as_u64(), v["h"].as_u64())
+                && w > 0
+                && h > 0
+            {
+                logical_screen_size = Some((w as u32, h as u32));
+            }
+        }
+    } else if python3_available {
+        pyautogui_available = std::process::Command::new("python3")
+            .env_clear()
+            .envs(child_environment())
+            .args(["-c", "import pyautogui"])
+            .output()
+            .is_ok_and(|o| o.status.success());
+    }
+
+    ComputerUseHostProbe {
+        os: std::env::consts::OS,
+        capture_binary,
+        capture_available,
+        tesseract_available,
+        python3_available,
+        native_quartz_hid_available,
+        pyautogui_available,
+        screen_recording_granted,
+        accessibility_granted,
+        logical_screen_size,
+        chrome_installed,
+    }
+}
+
+/// Real host OS environment (macOS `screencapture` + CoreGraphics Quartz / `osascript` or Linux `scrot`/`pyautogui`)
 /// strictly bounded to `workspace_root` for CodeAgent scripts and guarded by `TrustMode::Trusted`.
 pub struct HostDesktopEnvironment {
     pub workspace_root: PathBuf,
@@ -406,6 +583,7 @@ pub struct HostDesktopEnvironment {
     pub screen_width: u32,
     pub screen_height: u32,
     pub enable_code_agent: bool,
+    last_capture_dims: Mutex<Option<(u32, u32)>>,
 }
 
 impl HostDesktopEnvironment {
@@ -415,13 +593,41 @@ impl HostDesktopEnvironment {
             other => other,
         }
         .to_string();
+        let host = probe_host_computer_use();
+        let (screen_width, screen_height) = host.logical_screen_size.unwrap_or((1920, 1080));
         Self {
             workspace_root: workspace_root.to_path_buf(),
             platform,
-            screen_width: 1920,
-            screen_height: 1080,
+            screen_width,
+            screen_height,
             enable_code_agent,
+            last_capture_dims: Mutex::new(None),
         }
+    }
+
+    pub fn to_logical_point(&self, px: i32, py: i32) -> (i32, i32) {
+        let cap = *self.last_capture_dims.lock().expect("capture dims");
+        if let Some((cw, ch)) = cap
+            && cw > 0
+            && ch > 0
+            && (cw != self.screen_width || ch != self.screen_height)
+        {
+            let lx = ((px as f64) * (self.screen_width as f64) / (cw as f64)).round() as i32;
+            let ly = ((py as f64) * (self.screen_height as f64) / (ch as f64)).round() as i32;
+            return (lx.max(0), ly.max(0));
+        }
+        (px.max(0), py.max(0))
+    }
+}
+
+fn normalize_macos_app_name(target: &str) -> &str {
+    let t = target.trim();
+    match t.to_ascii_lowercase().as_str() {
+        "chrome" | "google-chrome" | "google chrome" => "Google Chrome",
+        "safari" => "Safari",
+        "terminal" => "Terminal",
+        "finder" => "Finder",
+        _ => t,
     }
 }
 
@@ -435,6 +641,26 @@ impl ComputerEnvironment for HostDesktopEnvironment {
     }
     fn code_controller_enabled(&self) -> bool {
         self.enable_code_agent
+    }
+    async fn frontmost_app(&self) -> Option<String> {
+        if !cfg!(target_os = "macos") {
+            return None;
+        }
+        let out = Command::new("osascript")
+            .env_clear()
+            .envs(child_environment())
+            .args([
+                "-e",
+                r#"tell application "System Events" to get name of first application process whose frontmost is true"#,
+            ])
+            .output()
+            .await
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let name = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if name.is_empty() { None } else { Some(name) }
     }
     async fn capture_observation(&self) -> Result<Observation, String> {
         let tmp = std::env::temp_dir().join(format!("soteria-screen-{}.png", uuid::Uuid::new_v4()));
@@ -466,10 +692,24 @@ impl ComputerEnvironment for HostDesktopEnvironment {
         let bytes = std::fs::read(&tmp).map_err(|e| e.to_string())?;
         let _ = std::fs::remove_file(&tmp);
         let decoded = RgbaCanvas::decode_png(&bytes)?;
+        let (orig_w, orig_h) = (decoded.width, decoded.height);
+        let scaled = if orig_w.max(orig_h) > 1440 {
+            decoded.downscale_max_dim(1440)
+        } else {
+            decoded
+        };
+        let encoded = scaled.encode_png();
+        let final_bytes =
+            if scaled.width != orig_w || scaled.height != orig_h || encoded.len() < bytes.len() {
+                encoded
+            } else {
+                bytes
+            };
+        *self.last_capture_dims.lock().expect("capture dims") = Some((scaled.width, scaled.height));
         Ok(Observation {
-            screenshot_png: bytes,
-            width: decoded.width,
-            height: decoded.height,
+            screenshot_png: final_bytes,
+            width: scaled.width,
+            height: scaled.height,
         })
     }
 
@@ -484,15 +724,30 @@ impl ComputerEnvironment for HostDesktopEnvironment {
             }
             GroundedCommand::Open { target } | GroundedCommand::SwitchApp { app_code: target } => {
                 if cfg!(target_os = "macos") {
+                    let normalized = normalize_macos_app_name(target);
                     let st = Command::new("open")
                         .env_clear()
                         .envs(child_environment())
-                        .args(["-a", target])
+                        .args(["-a", normalized])
                         .status()
                         .await
                         .map_err(|e| e.to_string())?;
                     if st.success() {
-                        return Ok(format!("Opened `{target}` via macOS `open -a`"));
+                        let esc = normalized.replace('\\', "\\\\").replace('"', "\\\"");
+                        let _ = Command::new("osascript")
+                            .env_clear()
+                            .envs(child_environment())
+                            .args(["-e", &format!(r#"tell application "{esc}" to activate"#)])
+                            .status()
+                            .await;
+                        tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+                        let active = self
+                            .frontmost_app()
+                            .await
+                            .unwrap_or_else(|| normalized.to_string());
+                        return Ok(format!(
+                            "Opened and focused `{normalized}` (frontmost: `{active}`)"
+                        ));
                     }
                 }
                 Err(format!(
@@ -500,10 +755,211 @@ impl ComputerEnvironment for HostDesktopEnvironment {
                     self.platform
                 ))
             }
-            _ => {
-                // Delegate mouse/keyboard actions via Python `pyautogui` ONLY if explicitly installed;
-                // parameters are serialized safely as JSON into argv rather than interpolated with eval().
-                let payload = serde_json::to_string(cmd).map_err(|e| e.to_string())?;
+            other => {
+                // Normalize Retina screenshot coordinates to macOS logical display coordinates.
+                let adjusted = match other {
+                    GroundedCommand::Click {
+                        x,
+                        y,
+                        num_clicks,
+                        button,
+                        hold_keys,
+                    } => {
+                        let (lx, ly) = self.to_logical_point(*x, *y);
+                        GroundedCommand::Click {
+                            x: lx,
+                            y: ly,
+                            num_clicks: *num_clicks,
+                            button: button.clone(),
+                            hold_keys: hold_keys.clone(),
+                        }
+                    }
+                    GroundedCommand::Type {
+                        click_xy,
+                        text,
+                        overwrite,
+                        enter,
+                    } => GroundedCommand::Type {
+                        click_xy: click_xy.map(|(x, y)| self.to_logical_point(x, y)),
+                        text: text.clone(),
+                        overwrite: *overwrite,
+                        enter: *enter,
+                    },
+                    GroundedCommand::DragAndDrop {
+                        x1,
+                        y1,
+                        x2,
+                        y2,
+                        hold_keys,
+                    } => {
+                        let (lx1, ly1) = self.to_logical_point(*x1, *y1);
+                        let (lx2, ly2) = self.to_logical_point(*x2, *y2);
+                        GroundedCommand::DragAndDrop {
+                            x1: lx1,
+                            y1: ly1,
+                            x2: lx2,
+                            y2: ly2,
+                            hold_keys: hold_keys.clone(),
+                        }
+                    }
+                    GroundedCommand::Scroll {
+                        x,
+                        y,
+                        clicks,
+                        horizontal,
+                    } => {
+                        let (lx, ly) = self.to_logical_point(*x, *y);
+                        GroundedCommand::Scroll {
+                            x: lx,
+                            y: ly,
+                            clicks: *clicks,
+                            horizontal: *horizontal,
+                        }
+                    }
+                    passthrough => passthrough.clone(),
+                };
+                let payload = serde_json::to_string(&adjusted).map_err(|e| e.to_string())?;
+                if cfg!(target_os = "macos") {
+                    let helper = r#"
+import ctypes, json, subprocess, sys, time
+
+class CGPoint(ctypes.Structure):
+    _fields_ = [("x", ctypes.c_double), ("y", ctypes.c_double)]
+
+cg = ctypes.CDLL("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics")
+cf = ctypes.CDLL("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")
+cg.CGEventCreateMouseEvent.argtypes = [ctypes.c_void_p, ctypes.c_uint32, CGPoint, ctypes.c_uint32]
+cg.CGEventCreateMouseEvent.restype = ctypes.c_void_p
+cg.CGEventPost.argtypes = [ctypes.c_uint32, ctypes.c_void_p]
+cg.CGEventSetIntegerValueField.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_int64]
+cg.CGEventCreateScrollWheelEvent.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_int32, ctypes.c_int32]
+cg.CGEventCreateScrollWheelEvent.restype = ctypes.c_void_p
+cg.CGWarpMouseCursorPosition.argtypes = [CGPoint]
+cf.CFRelease.argtypes = [ctypes.c_void_p]
+
+def post_mouse(ev_type, x, y, btn=0, click_state=1):
+    pt = CGPoint(float(x), float(y))
+    ev = cg.CGEventCreateMouseEvent(None, ev_type, pt, btn)
+    cg.CGEventSetIntegerValueField(ev, 1, int(click_state))
+    cg.CGEventPost(0, ev)
+    cf.CFRelease(ev)
+
+def do_click(x, y, clicks=1, button="left"):
+    pt = CGPoint(float(x), float(y))
+    cg.CGWarpMouseCursorPosition(pt)
+    if button == "right":
+        down, up, btn = 3, 4, 1
+    elif button == "middle":
+        down, up, btn = 25, 26, 2
+    else:
+        down, up, btn = 1, 2, 0
+    for c in range(1, max(1, int(clicks)) + 1):
+        post_mouse(down, x, y, btn, c)
+        time.sleep(0.03)
+        post_mouse(up, x, y, btn, c)
+        time.sleep(0.04)
+
+def osascript(lines):
+    args = ["osascript"]
+    for line in lines:
+        args.extend(["-e", line])
+    res = subprocess.run(args, capture_output=True, text=True)
+    if res.returncode != 0:
+        raise RuntimeError(res.stderr.strip() or "osascript failed")
+
+MOD_MAP = {
+    "cmd": "command down", "command": "command down", "win": "command down", "super": "command down",
+    "ctrl": "control down", "control": "control down",
+    "alt": "option down", "option": "option down",
+    "shift": "shift down",
+}
+KEY_CODES = {
+    "enter": 36, "return": 36, "tab": 48, "space": 49, "delete": 51, "backspace": 51,
+    "esc": 53, "escape": 53, "left": 123, "right": 124, "down": 125, "up": 126,
+}
+
+def press_keys_osa(keys):
+    mods = []
+    regular = []
+    for k in keys:
+        kl = str(k).lower()
+        if kl in MOD_MAP:
+            mods.append(MOD_MAP[kl])
+        else:
+            regular.append(k)
+    using = f" using {{{', '.join(mods)}}}" if mods else ""
+    cmds = ['tell application "System Events"']
+    for k in regular:
+        kl = str(k).lower()
+        if kl in KEY_CODES:
+            cmds.append(f"  key code {KEY_CODES[kl]}{using}")
+        else:
+            esc = str(k).replace("\\", "\\\\").replace('"', '\\"')
+            cmds.append(f'  keystroke "{esc}"{using}')
+    cmds.append("end tell")
+    osascript(cmds)
+
+cmd = json.loads(sys.argv[1])
+t = cmd.get("type")
+if t == "click":
+    do_click(cmd["x"], cmd["y"], cmd.get("num_clicks", 1), cmd.get("button", "left"))
+elif t == "type":
+    if cmd.get("click_xy"):
+        do_click(cmd["click_xy"][0], cmd["click_xy"][1], 1, "left")
+        time.sleep(0.1)
+    if cmd.get("overwrite"):
+        press_keys_osa(["command", "a"])
+        press_keys_osa(["backspace"])
+        time.sleep(0.05)
+    txt = cmd.get("text", "")
+    if txt:
+        esc = txt.replace("\\", "\\\\").replace('"', '\\"')
+        osascript(['tell application "System Events"', f'  keystroke "{esc}"', 'end tell'])
+    if cmd.get("enter"):
+        press_keys_osa(["return"])
+elif t == "drag_and_drop":
+    x1, y1, x2, y2 = cmd["x1"], cmd["y1"], cmd["x2"], cmd["y2"]
+    cg.CGWarpMouseCursorPosition(CGPoint(float(x1), float(y1)))
+    post_mouse(1, x1, y1, 0, 1)
+    time.sleep(0.08)
+    steps = 12
+    for i in range(1, steps + 1):
+        ix = x1 + (x2 - x1) * i / steps
+        iy = y1 + (y2 - y1) * i / steps
+        post_mouse(6, ix, iy, 0, 1)
+        time.sleep(0.02)
+    post_mouse(2, x2, y2, 0, 1)
+elif t == "scroll":
+    cg.CGWarpMouseCursorPosition(CGPoint(float(cmd["x"]), float(cmd["y"])))
+    dx = int(cmd["clicks"]) if cmd.get("horizontal") else 0
+    dy = 0 if cmd.get("horizontal") else int(cmd["clicks"])
+    ev = cg.CGEventCreateScrollWheelEvent(None, 0, 2, dy, dx)
+    cg.CGEventPost(0, ev)
+    cf.CFRelease(ev)
+elif t == "hotkey":
+    press_keys_osa(cmd.get("keys", []))
+elif t == "hold_and_press":
+    press_keys_osa(list(cmd.get("hold_keys", [])) + list(cmd.get("press_keys", [])))
+"#;
+                    let out = Command::new("python3")
+                        .env_clear()
+                        .envs(child_environment())
+                        .args(["-c", helper, &payload])
+                        .output()
+                        .await
+                        .map_err(|e| format!("macOS Quartz/System Events HID failed: {e}"))?;
+                    if out.status.success() {
+                        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+                        return Ok(adjusted.summary());
+                    } else {
+                        return Err(format!(
+                            "macOS HID action failed (check Accessibility permission): {}",
+                            String::from_utf8_lossy(&out.stderr).trim()
+                        ));
+                    }
+                }
+
+                // Linux / Windows fallback via pyautogui when installed.
                 let helper = r#"
 import json, sys, pyautogui
 cmd = json.loads(sys.argv[1])
@@ -514,7 +970,7 @@ if t == "click":
     for k in cmd.get("hold_keys", []): pyautogui.keyUp(k)
 elif t == "type":
     if cmd.get("click_xy"): pyautogui.click(cmd["click_xy"][0], cmd["click_xy"][1])
-    if cmd.get("overwrite"): pyautogui.hotkey("command" if sys.platform=="darwin" else "ctrl", "a"); pyautogui.press("backspace")
+    if cmd.get("overwrite"): pyautogui.hotkey("ctrl", "a"); pyautogui.press("backspace")
     pyautogui.write(cmd.get("text", ""))
     if cmd.get("enter"): pyautogui.press("enter")
 elif t == "drag_and_drop":
@@ -541,7 +997,7 @@ elif t == "hold_and_press":
                     .await
                     .map_err(|e| format!("Host GUI HID backend unavailable: {e}"))?;
                 if out.status.success() {
-                    Ok(cmd.summary())
+                    Ok(adjusted.summary())
                 } else {
                     Err(format!(
                         "Host GUI action failed (ensure pyautogui & Accessibility permission): {}",
@@ -553,17 +1009,16 @@ elif t == "hold_and_press":
     }
 
     async fn run_python(&self, code: &str) -> ScriptExecResult {
-        match tokio::time::timeout(
-            std::time::Duration::from_secs(30),
-            Command::new("python3")
-                .current_dir(&self.workspace_root)
-                .env_clear()
-                .envs(child_environment())
-                .args(["-c", code])
-                .output(),
-        )
-        .await
-        {
+        let mut cmd = soteria_security::sandbox::sandboxed_command_async(
+            &self.workspace_root,
+            "python3",
+            &["-c", code],
+            true,
+        );
+        cmd.current_dir(&self.workspace_root)
+            .env_clear()
+            .envs(child_environment());
+        match tokio::time::timeout(std::time::Duration::from_secs(30), cmd.output()).await {
             Ok(Ok(out)) => ScriptExecResult {
                 status: if out.status.success() { "ok" } else { "error" }.into(),
                 return_code: out.status.code().unwrap_or(-1),
@@ -586,14 +1041,18 @@ elif t == "hold_and_press":
     }
 
     async fn run_bash(&self, code: &str, timeout_secs: u64) -> ScriptExecResult {
+        let mut cmd = soteria_security::sandbox::sandboxed_command_async(
+            &self.workspace_root,
+            "/bin/bash",
+            &["-lc", code],
+            true,
+        );
+        cmd.current_dir(&self.workspace_root)
+            .env_clear()
+            .envs(child_environment());
         match tokio::time::timeout(
             std::time::Duration::from_secs(timeout_secs.clamp(1, 60)),
-            Command::new("/bin/bash")
-                .current_dir(&self.workspace_root)
-                .env_clear()
-                .envs(child_environment())
-                .args(["-lc", code])
-                .output(),
+            cmd.output(),
         )
         .await
         {
@@ -640,5 +1099,55 @@ mod tests {
         let zoomed = cropped.upscale_bilinear(4);
         assert_eq!(zoomed.width, 80);
         assert_eq!(zoomed.height, 80);
+        let scaled = RgbaCanvas::filled(2880, 1800, [42, 42, 42, 255]).downscale_max_dim(1440);
+        assert_eq!(scaled.width, 1440);
+        assert_eq!(scaled.height, 900);
+        let roundtrip = RgbaCanvas::decode_png(&scaled.encode_png()).unwrap();
+        assert_eq!((roundtrip.width, roundtrip.height), (1440, 900));
+    }
+
+    #[test]
+    fn retina_coordinates_scale_to_logical_points_and_probe_runs() {
+        let env = HostDesktopEnvironment {
+            workspace_root: PathBuf::from("/tmp"),
+            platform: "darwin".into(),
+            screen_width: 1710,
+            screen_height: 1112,
+            enable_code_agent: false,
+            last_capture_dims: Mutex::new(Some((3420, 2224))),
+        };
+        assert_eq!(env.to_logical_point(1710, 1112), (855, 556));
+        let probe = probe_host_computer_use();
+        assert_eq!(probe.os, std::env::consts::OS);
+    }
+
+    #[tokio::test]
+    #[ignore = "Requires live macOS GUI desktop with Screen Recording permission"]
+    async fn live_macos_capture_downscale_and_frontmost_probe() {
+        let env = HostDesktopEnvironment::probe(Path::new("/tmp"), false);
+        let obs = env
+            .capture_observation()
+            .await
+            .expect("live capture_observation");
+        assert!(
+            obs.width.max(obs.height) <= 1440,
+            "expected downscaled <= 1440, got {}x{}",
+            obs.width,
+            obs.height
+        );
+        assert!(
+            obs.screenshot_png.len() < 4_000_000,
+            "expected PNG < 4MB, got {} bytes",
+            obs.screenshot_png.len()
+        );
+        let front = env.frontmost_app().await;
+        println!(
+            "LIVE CAPTURE: {}x{}px, {} bytes PNG, frontmost={:?}",
+            obs.width,
+            obs.height,
+            obs.screenshot_png.len(),
+            front
+        );
+        assert!(front.is_some());
     }
 }

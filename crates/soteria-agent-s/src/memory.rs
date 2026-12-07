@@ -159,12 +159,13 @@ Note for the grounded action:
 2. Do not put anything other than python code in the block. You can only use one function call at a time.
 3. You must use only the available methods provided above to interact with the UI, do not invent new methods.
 4. Only return one code block every time. There must be a single line of code in the code block.
-5. Do not do anything other than the exact specified task. Return with `agent.done()` immediately after the subtask is completed or `agent.fail()` if it cannot be completed.
+5. Do not do anything other than the exact specified task. Return with `agent.done()` only AFTER the task result is visibly verified on the current screenshot, or `agent.fail()` if it cannot be completed.
 6. Whenever possible, your grounded action should use hot-keys with the `agent.hotkey()` action instead of clicking or dragging.
 7. Generate `agent.fail()` as your grounded action if you get exhaustively stuck on the task and believe it is impossible.
-8. Generate `agent.done()` as your grounded action when you believe the task is fully complete.
+8. Generate `agent.done()` only AFTER you have actually completed all steps and observed the verified outcome on the latest screenshot. Before calling `agent.done()`, save any requested or important observed findings via `agent.save_to_knowledge(...)` when appropriate. Never declare `agent.done()` on the initial step without verifying the target state changed as requested.
 9. Do not use the \"command\" + \"tab\" hotkey on MacOS.
 10. Prefer hotkeys and application features over clicking on text elements when possible.
+11. If an action failed, missed its target, or opened the wrong UI state, recover cleanly from the current screen instead of blindly repeating the exact same failing step or restarting from scratch unless the target app was closed.
 ",
     );
 

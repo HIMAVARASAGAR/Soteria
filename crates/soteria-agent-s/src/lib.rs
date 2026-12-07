@@ -13,12 +13,13 @@ pub mod shadow_interface;
 pub mod worker;
 
 pub use aci::{AciAction, GroundedCommand, GroundingConfig, MouseButton, parse_action_call};
-pub use agent_s::{AgentS3, AgentSConfig, AgentSRunReport, AgentSStepRecord};
+pub use agent_s::{AgentS3, AgentSConfig, AgentSProgress, AgentSRunReport, AgentSStepRecord};
 pub use bbon::{BehaviorNarrator, ComparativeJudge, FactCaption, TrajectorySummary};
 pub use code_agent::{CodeAgent, CodeAgentResult};
 pub use desktop_env::{
-    ActionApprover, ComputerEnvironment, HostDesktopEnvironment, MockComputerEnvironment,
-    Observation, RgbaCanvas, ScriptExecResult, TrustOnlyApprover,
+    ActionApprover, ComputerEnvironment, ComputerUseHostProbe, HostDesktopEnvironment,
+    MockComputerEnvironment, Observation, RgbaCanvas, ScriptExecResult, TrustOnlyApprover,
+    probe_host_computer_use,
 };
 pub use knowledge::{
     ExperienceMemoryStore, SubtaskDag, SubtaskNode, parse_dag, topological_subtasks,

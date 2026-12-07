@@ -244,3 +244,119 @@ async fn bbon_behavior_narrator_and_comparative_judge_select_winner() {
     assert_eq!(ans, "2");
     assert_eq!(idx, Some(1));
 }
+
+#[tokio::test]
+async fn agent_s3_rejects_premature_done_and_streams_progress() {
+    struct PrematureDoneProvider {
+        calls: Mutex<usize>,
+    }
+    #[async_trait]
+    impl ProviderAdapter for PrematureDoneProvider {
+        fn kind(&self) -> ProviderKind {
+            ProviderKind::OpenAiCompatible
+        }
+        fn model(&self) -> &str {
+            "gpt-4o"
+        }
+        async fn stream_chat(
+            &self,
+            req: ProviderChatRequest,
+            tx: mpsc::Sender<StreamChunk>,
+            _cancel: CancellationToken,
+        ) -> Result<(), ProviderError> {
+            let last_text = req
+                .messages
+                .last()
+                .map(|m| match m {
+                    ProviderMessage::User { content }
+                    | ProviderMessage::UserMultimodal { content, .. } => content.as_str(),
+                    _ => "",
+                })
+                .unwrap_or("");
+            let sys = req
+                .messages
+                .first()
+                .and_then(|m| match m {
+                    ProviderMessage::System { content } => Some(content.as_str()),
+                    _ => None,
+                })
+                .unwrap_or("");
+            let reply = if sys.contains("reflect on the trajectory") {
+                "Case 2. Continue proceeding as planned.".to_string()
+            } else {
+                let mut n = self.calls.lock().unwrap();
+                *n += 1;
+                if *n == 1 {
+                    "```python\nagent.done()\n```".to_string()
+                } else if *n == 2 {
+                    assert!(
+                        last_text.contains("RECOVERY GUIDANCE"),
+                        "Expected recovery guidance after premature done: {last_text}"
+                    );
+                    "```python\nagent.open(\"Google Chrome\")\n```".to_string()
+                } else {
+                    "```python\nagent.done()\n```".to_string()
+                }
+            };
+            let _ = tx.send(StreamChunk::TextDelta(reply)).await;
+            let _ = tx
+                .send(StreamChunk::Done {
+                    finish_reason: "stop".into(),
+                })
+                .await;
+            Ok(())
+        }
+    }
+
+    let env = MockComputerEnvironment::new("darwin", 1920, 1080, false);
+    let provider = PrematureDoneProvider {
+        calls: Mutex::new(0),
+    };
+    let approver = TrustOnlyApprover {
+        trust_mode: TrustMode::Trusted,
+    };
+    let cfg = AgentSConfig {
+        worker_model: "gpt-4o".into(),
+        grounding_cfg: GroundingConfig {
+            width: 0,
+            height: 0,
+            model: "gpt-4o".into(),
+        },
+        max_steps: 5,
+        max_trajectory_length: 4,
+        enable_reflection: true,
+        code_agent_budget: 5,
+    };
+    let mut agent = AgentS3::new(cfg, &env);
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let report = agent
+        .run_task_with_progress(
+            "Open Google Chrome",
+            &provider,
+            &provider,
+            &env,
+            &approver,
+            CancellationToken::new(),
+            Some(tx),
+        )
+        .await
+        .expect("AgentS3 should recover from premature Done and succeed");
+    assert_eq!(report.completion_status, "DONE");
+    assert_eq!(report.steps.len(), 2);
+    assert!(matches!(
+        report.steps[0].grounded,
+        GroundedCommand::Open { .. }
+    ));
+    assert!(report.final_observation_summary.is_some());
+
+    let mut progress = Vec::new();
+    while let Ok(p) = rx.try_recv() {
+        progress.push(p);
+    }
+    assert!(
+        progress
+            .iter()
+            .any(|p| p.summary.contains("rejected premature Done")),
+        "Expected premature Done progress notification: {progress:?}"
+    );
+}
