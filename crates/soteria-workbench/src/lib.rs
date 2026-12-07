@@ -15,9 +15,11 @@ pub use capabilities::{
 pub use context::{
     AUTOCOMPACT_FAILURE_COOLDOWN_MS, AutoCompactCircuitBreaker, ContextAccountingReport,
     ContextBudget, ContextCategory, ContextContributorDetail, ContextDemandInputs,
-    MAX_CONSECUTIVE_AUTOCOMPACT_FAILURES, RequestSizeContributor, RequestSizeReport,
-    build_context_accounting_report, build_request_size_report, default_context_window_for_model,
-    estimate_text_tokens, plan_context_budget, sanitize_contributor_label,
+    ContextLimitsInput, MAX_CONSECUTIVE_AUTOCOMPACT_FAILURES, RequestSizeContributor,
+    RequestSizeReport, build_context_accounting_report,
+    build_context_accounting_report_with_limits, build_request_size_report,
+    default_context_window_for_model, estimate_text_tokens, plan_context_budget,
+    sanitize_contributor_label,
 };
 pub use inspectors::{
     ArtifactInspectionResult, LogInspectionResult, UrlInspectionResult, inspect_artifact,

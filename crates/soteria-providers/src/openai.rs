@@ -157,7 +157,7 @@ impl OpenAiCompatibleAdapter {
                 .collect();
             payload["tools"] = Value::Array(tools);
         }
-        let controls = crate::ReasoningCapability::for_model_with_override(
+        let controls = crate::ReasoningCapability::for_model_resolved(
             self.kind(),
             self.endpoint(),
             &req.model,
@@ -318,24 +318,36 @@ impl ProviderAdapter for OpenAiCompatibleAdapter {
                 )));
             }
 
-            if let Some(usage) = val.get("usage").filter(|u| !u.is_null()) {
-                let u = TokenUsage {
-                    input_tokens: usage
-                        .get("prompt_tokens")
-                        .and_then(|v| v.as_u64())
-                        .unwrap_or(0),
-                    output_tokens: usage
-                        .get("completion_tokens")
-                        .and_then(|v| v.as_u64())
-                        .unwrap_or(0),
-                    cache_read_input_tokens: usage
-                        .get("prompt_tokens_details")
-                        .and_then(|d| d.get("cached_tokens"))
-                        .and_then(|v| v.as_u64())
-                        .unwrap_or(0),
-                    cache_creation_input_tokens: 0,
-                };
-                let _ = tx.send(StreamChunk::Usage(u)).await;
+            if let Some(usage) = val
+                .get("usage")
+                .or_else(|| val.get("x_groq").and_then(|g| g.get("usage")))
+                .filter(|u| !u.is_null())
+            {
+                let in_tok = usage
+                    .get("prompt_tokens")
+                    .or_else(|| usage.get("input_tokens"))
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0);
+                let out_tok = usage
+                    .get("completion_tokens")
+                    .or_else(|| usage.get("output_tokens"))
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0);
+                let cached = usage
+                    .get("prompt_tokens_details")
+                    .or_else(|| usage.get("input_tokens_details"))
+                    .and_then(|d| d.get("cached_tokens"))
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0);
+                if in_tok > 0 || out_tok > 0 {
+                    let u = TokenUsage {
+                        input_tokens: in_tok,
+                        output_tokens: out_tok,
+                        cache_read_input_tokens: cached,
+                        cache_creation_input_tokens: 0,
+                    };
+                    let _ = tx.send(StreamChunk::Usage(u)).await;
+                }
             }
 
             if let Some(choices) = val.get("choices").and_then(|c| c.as_array())

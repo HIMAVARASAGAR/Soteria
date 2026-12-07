@@ -75,6 +75,18 @@ pub struct ContextCategory {
     pub is_deferred: bool,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ContextLimitsInput {
+    pub published_context_window: Option<u64>,
+    pub published_max_input: Option<u64>,
+    pub published_max_output: Option<u64>,
+    pub user_context_cap: Option<u64>,
+    pub metadata_source: String,
+    #[serde(default)]
+    pub conflicts: Vec<String>,
+}
+
 /// Canonical context usage snapshot guaranteeing:
 /// 1. `estimated_total_tokens` == exact sum of all non-deferred `categories`.
 /// 2. `provider_measured_input_tokens` stays strictly separated from heuristic estimates.
@@ -83,6 +95,16 @@ pub struct ContextCategory {
 pub struct ContextAccountingReport {
     pub model: String,
     pub budget: ContextBudget,
+    #[serde(default)]
+    pub published_context_window: Option<u64>,
+    #[serde(default)]
+    pub published_max_output: Option<u64>,
+    #[serde(default)]
+    pub user_context_cap: Option<u64>,
+    #[serde(default)]
+    pub metadata_source: String,
+    #[serde(default)]
+    pub conflicts: Vec<String>,
     pub categories: Vec<ContextCategory>,
     pub estimated_total_tokens: u64,
     pub provider_measured_input_tokens: Option<u64>,
@@ -113,8 +135,37 @@ pub fn build_context_accounting_report(
     demand: &ContextDemandInputs,
     provider_measured: Option<(u64, u64)>,
 ) -> ContextAccountingReport {
-    let cw = default_context_window_for_model(model);
-    let budget = plan_context_budget(cw, 4096);
+    let fallback_cw = default_context_window_for_model(model);
+    let limits = ContextLimitsInput {
+        published_context_window: None,
+        published_max_input: None,
+        published_max_output: None,
+        user_context_cap: None,
+        metadata_source: format!("heuristic fallback ({fallback_cw} tok)"),
+        conflicts: Vec::new(),
+    };
+    build_context_accounting_report_with_limits(model, demand, &limits, provider_measured)
+}
+
+pub fn build_context_accounting_report_with_limits(
+    model: &str,
+    demand: &ContextDemandInputs,
+    limits: &ContextLimitsInput,
+    provider_measured: Option<(u64, u64)>,
+) -> ContextAccountingReport {
+    let base_cw = limits
+        .published_max_input
+        .or(limits.published_context_window)
+        .unwrap_or_else(|| default_context_window_for_model(model));
+    let cw = limits
+        .user_context_cap
+        .map(|cap| base_cw.min(cap.max(1)))
+        .unwrap_or(base_cw);
+    let requested_out = limits
+        .published_max_output
+        .unwrap_or(4096)
+        .clamp(1024, COMPACTION_MAX_SUMMARY_TOKENS);
+    let budget = plan_context_budget(cw, requested_out);
 
     let categories = vec![
         ContextCategory {
@@ -194,6 +245,15 @@ pub fn build_context_accounting_report(
     let governing_tokens = provider_measured_input_tokens.unwrap_or(estimated_total_tokens);
     ContextAccountingReport {
         model: model.to_string(),
+        published_context_window: limits.published_context_window,
+        published_max_output: limits.published_max_output,
+        user_context_cap: limits.user_context_cap,
+        metadata_source: if limits.metadata_source.is_empty() {
+            "unknown".into()
+        } else {
+            limits.metadata_source.clone()
+        },
+        conflicts: limits.conflicts.clone(),
         should_warn: governing_tokens >= budget.warning_threshold,
         should_auto_compact: governing_tokens >= budget.compaction_threshold,
         at_blocking_limit: governing_tokens >= budget.blocking_threshold,
@@ -387,5 +447,32 @@ mod tests {
         cb.record_failure(4000, AUTOCOMPACT_FAILURE_COOLDOWN_MS);
         assert!(!cb.should_allow(5000));
         assert!(cb.should_allow(4000 + AUTOCOMPACT_FAILURE_COOLDOWN_MS));
+    }
+
+    #[test]
+    fn resolved_limits_replace_conservative_32k_fallback() {
+        let demand = ContextDemandInputs {
+            system_prompt_tokens: 1500,
+            conversation_history_tokens: 500,
+            ..Default::default()
+        };
+        let limits = ContextLimitsInput {
+            published_context_window: Some(1_048_576),
+            published_max_input: Some(1_048_576),
+            published_max_output: Some(1_048_576),
+            user_context_cap: None,
+            metadata_source: "models.dev (nvidia)".into(),
+            conflicts: Vec::new(),
+        };
+        let report = build_context_accounting_report_with_limits(
+            "stepfun-ai/step-5-preview",
+            &demand,
+            &limits,
+            None,
+        );
+        assert_eq!(report.published_context_window, Some(1_048_576));
+        assert_eq!(report.budget.context_window, 1_048_576);
+        assert_eq!(report.metadata_source, "models.dev (nvidia)");
+        assert!(!report.should_warn);
     }
 }

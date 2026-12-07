@@ -2721,6 +2721,7 @@ name = "soteria-providers"
 version = "0.19.0"
 dependencies = [
  "async-trait",
+ "chrono",
  "futures",
  "regex",
  "reqwest",
@@ -2740,6 +2741,7 @@ name = "soteria-runtime"
 version = "0.19.0"
 dependencies = [
  "async-trait",
+ "base64 0.22.1",
  "chrono",
  "futures",
  "globset",

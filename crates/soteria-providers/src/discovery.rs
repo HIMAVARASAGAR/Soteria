@@ -353,7 +353,7 @@ fn context_window_from_metadata(row: &Value) -> Option<u64> {
 /// Endpoint-scoped metadata catalog ONLY for documented first-party providers whose
 /// `/v1/models` API omits modality/capability fields (NVIDIA NIM & OpenAI).
 /// Arbitrary custom endpoints NEVER hit this and stay `Unknown` when metadata is absent.
-fn first_party_catalog_fallback(
+pub fn first_party_catalog_fallback(
     kind: ProviderKind,
     endpoint: Option<&str>,
     id: &str,
@@ -608,6 +608,11 @@ pub async fn discover_model_catalog(
     if cfg.kind == ProviderKind::DeterministicOnly {
         return Ok(vec![]);
     }
+    let _ = crate::capabilities::refresh_models_dev_cache_if_needed(
+        false,
+        tokio_util::sync::CancellationToken::new(),
+    )
+    .await;
     let client = Client::builder()
         .timeout(std::time::Duration::from_secs(10))
         .redirect(reqwest::redirect::Policy::none())
@@ -652,8 +657,30 @@ pub async fn discover_model_catalog(
         let page = serde_json::from_slice(&body)
             .map_err(|_| ProviderError::Protocol("Invalid model catalog JSON".into()))?;
         let (items, next) = models_page(cfg, &page)?;
-        for item in items {
+        for mut item in items {
             if seen.insert(item.id.clone()) {
+                let resolved = crate::capabilities::resolve_model_capabilities(
+                    crate::capabilities::CapabilityResolveInput {
+                        kind: cfg.kind,
+                        endpoint: cfg.base_url.as_deref(),
+                        model_id: &item.id,
+                        native_discovered: Some(&item),
+                        ..Default::default()
+                    },
+                );
+                if resolved.category != ModelCategory::Unknown {
+                    item.category = resolved.category;
+                }
+                item.capabilities = resolved.capabilities;
+                if item.context_window.is_none() {
+                    item.context_window = resolved.limits.context_window;
+                }
+                if let Some(status) = resolved.reasoning.support_status {
+                    item.reasoning_support = status;
+                }
+                if item.metadata_source == "none" && resolved.models_dev_provider_id.is_some() {
+                    item.metadata_source = "models.dev";
+                }
                 models.push(item);
             }
         }

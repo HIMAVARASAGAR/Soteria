@@ -97,7 +97,7 @@ impl ReasoningWireOverride {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum VendorReasoningWire {
     OpenAiEffort,
     NvidiaChatTemplate,
@@ -114,6 +114,11 @@ pub enum ReasoningCapability {
     Vendor {
         wire: VendorReasoningWire,
         levels: &'static [&'static str],
+    },
+    /// Bitmask over `EFFORT_LADDER` (`0..8`) for dynamically discovered Models.dev / catalog subsets.
+    EffortMask {
+        wire: VendorReasoningWire,
+        mask: u8,
     },
     Budget {
         min: u32,
@@ -430,15 +435,43 @@ impl ReasoningCapability {
         }
     }
 
+    pub fn for_model_resolved(
+        kind: ProviderKind,
+        endpoint: Option<&str>,
+        model: &str,
+        override_mode: ReasoningWireOverride,
+    ) -> Self {
+        let info = crate::capabilities::resolve_model_capabilities(
+            crate::capabilities::CapabilityResolveInput {
+                kind,
+                endpoint,
+                model_id: model,
+                user_wire_override: override_mode,
+                ..Default::default()
+            },
+        );
+        info.to_reasoning_capability(override_mode)
+    }
+
     pub fn supports_effort_picker(self) -> bool {
         matches!(
             self,
-            Self::Effort(_) | Self::Vendor { .. } | Self::ThinkingLevel(_)
+            Self::Effort(_)
+                | Self::Vendor { .. }
+                | Self::EffortMask { .. }
+                | Self::ThinkingLevel(_)
         )
     }
 
     pub fn uses_max_completion_tokens(self) -> bool {
         matches!(self, Self::Effort(_))
+            || matches!(
+                self,
+                Self::EffortMask {
+                    wire: VendorReasoningWire::OpenAiEffort,
+                    ..
+                }
+            )
     }
 
     pub fn supported_levels(self) -> &'static [&'static str] {
@@ -446,8 +479,16 @@ impl ReasoningCapability {
             Self::Effort(levels) | Self::Vendor { levels, .. } | Self::ThinkingLevel(levels) => {
                 levels
             }
-            Self::Budget { .. } | Self::Unavailable => &[],
+            Self::EffortMask { .. } | Self::Budget { .. } | Self::Unavailable => &[],
         }
+    }
+
+    fn mask_levels(mask: u8) -> Vec<&'static str> {
+        EFFORT_LADDER
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &lvl)| ((mask & (1u8 << i)) != 0).then_some(lvl))
+            .collect()
     }
 
     pub fn choices(self) -> Vec<&'static str> {
@@ -459,6 +500,9 @@ impl ReasoningCapability {
             }
             Self::Vendor { levels, .. } => {
                 values.extend_from_slice(levels);
+            }
+            Self::EffortMask { mask, .. } => {
+                values.extend(Self::mask_levels(mask));
             }
             Self::Budget { disable, .. } => {
                 values.push("auto");
@@ -472,6 +516,13 @@ impl ReasoningCapability {
     }
 
     pub fn effective_effort_for(self, configured: &str) -> Option<&'static str> {
+        if let Self::EffortMask { mask, .. } = self {
+            let levels = Self::mask_levels(mask);
+            if levels.is_empty() {
+                return None;
+            }
+            return clamp_effort(configured, &levels, &[]);
+        }
         let levels = self.supported_levels();
         if levels.is_empty() {
             return None;
@@ -526,6 +577,18 @@ impl ReasoningCapability {
                     .map(|&s| Reasoning::Effort(s))
                     .ok_or_else(|| format!("Choose default or {}.", levels.join(", ")))
             }
+            Self::EffortMask { mask, .. } => {
+                if raw_lower == "auto" {
+                    return Ok(Reasoning::Default);
+                }
+                let levels = Self::mask_levels(mask);
+                let norm = canonical_effort_alias(&raw_lower);
+                levels
+                    .iter()
+                    .find(|&&s| s == norm)
+                    .map(|&s| Reasoning::Effort(s))
+                    .ok_or_else(|| format!("Choose default or {}.", levels.join(", ")))
+            }
             Self::Budget { min, max, disable } => match raw_lower.as_str() {
                 "auto" => Ok(Reasoning::Budget(-1)),
                 "off" | "0" | "none" if disable => Ok(Reasoning::Budget(0)),
@@ -551,59 +614,28 @@ impl ReasoningCapability {
                 payload["reasoning_effort"] = json!(value);
             }
             (Self::Vendor { wire, levels }, Reasoning::Effort(value)) => {
-                let Some(eff) = clamp_effort(value, levels, &[]) else {
-                    return;
-                };
-                match wire {
-                    VendorReasoningWire::OpenAiEffort => {
-                        payload["reasoning_effort"] = json!(eff);
-                    }
-                    VendorReasoningWire::NvidiaChatTemplate => match eff {
-                        "none" => {
-                            payload["chat_template_kwargs"] = json!({
-                                "enable_thinking": false
-                            });
-                        }
-                        "minimal" => {
-                            payload["chat_template_kwargs"] = json!({
-                                "enable_thinking": true,
-                                "low_effort": true
-                            });
-                            payload["reasoning_budget"] = json!(1024);
-                        }
-                        "low" => {
-                            payload["chat_template_kwargs"] = json!({
-                                "enable_thinking": true,
-                                "low_effort": true
-                            });
-                        }
-                        "medium" => {
-                            payload["chat_template_kwargs"] = json!({
-                                "enable_thinking": true
-                            });
-                            payload["reasoning_budget"] = json!(4096);
-                        }
-                        _ => {
-                            payload["chat_template_kwargs"] = json!({
-                                "enable_thinking": true
-                            });
-                        }
-                    },
-                    VendorReasoningWire::OpenRouterEffort => {
-                        payload["reasoning"] = json!({ "effort": eff });
-                    }
-                    VendorReasoningWire::EnableThinking => {
-                        payload["chat_template_kwargs"] = json!({
-                            "enable_thinking": eff != "none"
-                        });
-                    }
-                    VendorReasoningWire::DeepSeekThinking => {
-                        payload["thinking"] = json!({
-                            "type": if eff == "none" { "disabled" } else { "enabled" }
-                        });
-                    }
+                Self::apply_vendor(wire, levels, value, payload);
+            }
+            (Self::EffortMask { wire, mask }, Reasoning::Effort(value)) => {
+                let levels = Self::mask_levels(mask);
+                Self::apply_vendor(wire, &levels, value, payload);
+            }
+            (Self::Budget { .. }, Reasoning::Budget(n))
+                if self.parse(&n.to_string()).is_ok() || n == -1 =>
+            {
+                if n == 0 {
+                    payload["chat_template_kwargs"] = json!({ "enable_thinking": false });
+                } else if n > 0 {
+                    payload["chat_template_kwargs"] = json!({ "enable_thinking": true });
+                    payload["reasoning_budget"] = json!(n);
                 }
             }
+            _ => {}
+        }
+    }
+
+    pub fn apply_gemini(self, reasoning: Reasoning, payload: &mut Value) {
+        match (self, reasoning) {
             (Self::ThinkingLevel(levels), Reasoning::Effort(value)) => {
                 if let Some(eff) = clamp_effort(value, levels, &[]) {
                     payload["generationConfig"]["thinkingConfig"] = json!({"thinkingLevel": eff});
@@ -615,6 +647,61 @@ impl ReasoningCapability {
                 payload["generationConfig"]["thinkingConfig"] = json!({"thinkingBudget": n});
             }
             _ => {}
+        }
+    }
+
+    fn apply_vendor(wire: VendorReasoningWire, levels: &[&str], value: &str, payload: &mut Value) {
+        let Some(eff) = clamp_effort(value, levels, &[]) else {
+            return;
+        };
+        match wire {
+            VendorReasoningWire::OpenAiEffort => {
+                payload["reasoning_effort"] = json!(eff);
+            }
+            VendorReasoningWire::NvidiaChatTemplate => match eff {
+                "none" => {
+                    payload["chat_template_kwargs"] = json!({
+                        "enable_thinking": false
+                    });
+                }
+                "minimal" => {
+                    payload["chat_template_kwargs"] = json!({
+                        "enable_thinking": true,
+                        "low_effort": true
+                    });
+                    payload["reasoning_budget"] = json!(1024);
+                }
+                "low" => {
+                    payload["chat_template_kwargs"] = json!({
+                        "enable_thinking": true,
+                        "low_effort": true
+                    });
+                }
+                "medium" => {
+                    payload["chat_template_kwargs"] = json!({
+                        "enable_thinking": true
+                    });
+                    payload["reasoning_budget"] = json!(4096);
+                }
+                _ => {
+                    payload["chat_template_kwargs"] = json!({
+                        "enable_thinking": true
+                    });
+                }
+            },
+            VendorReasoningWire::OpenRouterEffort => {
+                payload["reasoning"] = json!({ "effort": eff });
+            }
+            VendorReasoningWire::EnableThinking => {
+                payload["chat_template_kwargs"] = json!({
+                    "enable_thinking": eff != "none"
+                });
+            }
+            VendorReasoningWire::DeepSeekThinking => {
+                payload["thinking"] = json!({
+                    "type": if eff == "none" { "disabled" } else { "enabled" }
+                });
+            }
         }
     }
 

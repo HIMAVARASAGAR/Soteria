@@ -165,13 +165,13 @@ impl GeminiAdapter {
                 "maxOutputTokens": req.max_tokens.unwrap_or(4096),
             }
         });
-        crate::ReasoningCapability::for_model_with_override(
+        crate::ReasoningCapability::for_model_resolved(
             self.kind(),
             self.endpoint(),
             &req.model,
             req.reasoning_override.unwrap_or_default(),
         )
-        .apply(req.reasoning, &mut payload);
+        .apply_gemini(req.reasoning, &mut payload);
         if !system_texts.is_empty() {
             payload["systemInstruction"] = json!({
                 "parts": [{ "text": system_texts.join("\n\n") }]

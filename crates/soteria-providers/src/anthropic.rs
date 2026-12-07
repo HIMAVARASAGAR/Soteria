@@ -158,7 +158,7 @@ impl AnthropicAdapter {
                 .collect();
             payload["tools"] = json!(tools);
         }
-        crate::ReasoningCapability::for_model_with_override(
+        crate::ReasoningCapability::for_model_resolved(
             self.kind(),
             self.endpoint(),
             &req.model,
