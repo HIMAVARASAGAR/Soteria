@@ -68,7 +68,12 @@ pub fn build_structured_approval_request(
     let command = str_field(input, "command");
 
     let lower = tool_name.to_ascii_lowercase();
-    if lower.contains("webfetch")
+    if lower.contains("computeruse") || lower.contains("computer_use") || lower.contains("agent_s")
+    {
+        authority_required = ApprovalAuthority::Privilege;
+        destructive = true;
+        reversible = false;
+    } else if lower.contains("webfetch")
         || lower.contains("websearch")
         || lower.contains("inspect_url")
         || lower.contains("url")
@@ -123,7 +128,14 @@ pub fn build_structured_approval_request(
         }
     }
 
-    let reason = if let Some(cmd) = command {
+    let reason = if lower.contains("computeruse")
+        || lower.contains("computer_use")
+        || lower.contains("agent_s")
+    {
+        let goal = str_field(input, "instruction").unwrap_or("desktop GUI task");
+        let short: String = goal.chars().take(120).collect();
+        format!("ComputerUse host GUI execution (NOT workspace-confined): {short}")
+    } else if let Some(cmd) = command {
         let short: String = cmd.chars().take(140).collect();
         format!("Execute {tool_name}: {short}")
     } else if let Some(u) = url {
@@ -138,6 +150,11 @@ pub fn build_structured_approval_request(
         ApprovalAuthority::Network | ApprovalAuthority::ExternalSubmission => vec![
             ApprovalChoice::AllowOnce,
             ApprovalChoice::EditScope,
+            ApprovalChoice::AllowSession,
+            ApprovalChoice::Deny,
+        ],
+        ApprovalAuthority::Privilege => vec![
+            ApprovalChoice::AllowOnce,
             ApprovalChoice::AllowSession,
             ApprovalChoice::Deny,
         ],
@@ -203,5 +220,20 @@ mod tests {
         );
         assert_eq!(net.authority_required, ApprovalAuthority::Network);
         assert_eq!(net.effects.network_hosts, vec!["api.example.com"]);
+
+        let cu = build_structured_approval_request(
+            "r3",
+            "s1",
+            "ComputerUse",
+            "tu3",
+            &json!({"instruction": "Open Google Chrome"}),
+            Some("/repo"),
+            ExecutionTier::Host,
+            None,
+        );
+        assert_eq!(cu.authority_required, ApprovalAuthority::Privilege);
+        assert!(cu.effects.destructive);
+        assert!(!cu.effects.reversible);
+        assert!(cu.reason.contains("NOT workspace-confined"));
     }
 }

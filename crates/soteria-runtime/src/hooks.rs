@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use soteria_core::redaction::{redact_secrets, sanitize_terminal_text};
 use soteria_security::child_env::child_environment;
+use soteria_security::sandbox::sandboxed_command_async;
 use soteria_security::trust::TrustMode;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -12,7 +13,6 @@ use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::AsyncWriteExt;
-use tokio::process::Command;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum HookEvent {
@@ -214,6 +214,16 @@ impl HookRegistry {
         self.rules.lock().expect("hook rules").clone()
     }
 
+    pub fn set_enabled(&self, index: usize, enabled: bool) -> bool {
+        let mut g = self.rules.lock().expect("hook rules");
+        if let Some(rule) = g.get_mut(index) {
+            rule.enabled = enabled;
+            true
+        } else {
+            false
+        }
+    }
+
     pub fn summary_by_event(&self) -> BTreeMap<String, usize> {
         let mut map = BTreeMap::new();
         for rule in self.rules.lock().expect("hook rules").iter() {
@@ -318,13 +328,11 @@ async fn run_single_hook(
     cwd: &Path,
 ) -> Result<SingleHookOutput, String> {
     let mut cmd = if cfg!(windows) {
-        let mut c = Command::new("cmd");
+        let mut c = tokio::process::Command::new("cmd");
         c.args(["/C", &rule.command]);
         c
     } else {
-        let mut c = Command::new("sh");
-        c.args(["-lc", &rule.command]);
-        c
+        sandboxed_command_async(cwd, "sh", &["-lc", &rule.command], true)
     };
     cmd.current_dir(cwd)
         .env_clear()

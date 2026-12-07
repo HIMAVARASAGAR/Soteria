@@ -285,10 +285,50 @@ fn render_markdown_export(doc: &ExportDocument) -> String {
                         writeln!(out).unwrap();
                     }
                     "tool" => {
-                        writeln!(out, "### Tool Record ({})", entry.timestamp).unwrap();
-                        writeln!(out).unwrap();
-                        writeln!(out, "```json\n{}\n```", entry.content).unwrap();
-                        writeln!(out).unwrap();
+                        if let Ok(val) = serde_json::from_str::<serde_json::Value>(&entry.content) {
+                            let name = val
+                                .get("tool_name")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("Tool");
+                            let is_err = val
+                                .get("is_error")
+                                .and_then(|v| v.as_bool())
+                                .unwrap_or(false);
+                            let status = if is_err { "error" } else { "ok" };
+                            writeln!(out, "### Tool: `{name}` [{status}] ({})", entry.timestamp)
+                                .unwrap();
+                            writeln!(out).unwrap();
+                            if let Some(args) = val.get("arguments")
+                                && !args.is_null()
+                            {
+                                let pretty_args = serde_json::to_string_pretty(args)
+                                    .unwrap_or_else(|_| args.to_string());
+                                writeln!(out, "**Arguments:**\n```json\n{pretty_args}\n```")
+                                    .unwrap();
+                                writeln!(out).unwrap();
+                            }
+                            if let Some(output_text) = val.get("output").and_then(|v| v.as_str())
+                                && !output_text.trim().is_empty()
+                            {
+                                let char_count = output_text.chars().count();
+                                let safe_out = output_text.replace("```", "` ` `");
+                                if char_count > 600 {
+                                    writeln!(
+                                        out,
+                                        "<details>\n<summary>Tool output ({char_count} chars)</summary>\n\n```text\n{safe_out}\n```\n\n</details>"
+                                    )
+                                    .unwrap();
+                                } else {
+                                    writeln!(out, "**Output:**\n```text\n{safe_out}\n```").unwrap();
+                                }
+                                writeln!(out).unwrap();
+                            }
+                        } else {
+                            writeln!(out, "### Tool Record ({})", entry.timestamp).unwrap();
+                            writeln!(out).unwrap();
+                            writeln!(out, "```json\n{}\n```", entry.content).unwrap();
+                            writeln!(out).unwrap();
+                        }
                     }
                     other => {
                         writeln!(out, "## {} ({})", other, entry.timestamp).unwrap();

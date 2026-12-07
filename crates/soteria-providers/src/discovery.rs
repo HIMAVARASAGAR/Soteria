@@ -36,11 +36,37 @@ impl ModelCategory {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ModelCapabilities {
+    pub chat: Option<bool>,
+    pub reasoning: Option<bool>,
+    pub vision: Option<bool>,
+    pub tools: Option<bool>,
+}
+
+impl ModelCapabilities {
+    pub fn badges(self) -> Vec<&'static str> {
+        let mut out = Vec::new();
+        if self.reasoning == Some(true) {
+            out.push("reason");
+        }
+        if self.vision == Some(true) {
+            out.push("vision");
+        }
+        if self.tools == Some(true) {
+            out.push("tools");
+        }
+        out
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiscoveredModel {
     pub id: String,
     pub provider: ProviderKind,
     pub category: ModelCategory,
+    #[serde(default)]
+    pub capabilities: ModelCapabilities,
     pub context_window: Option<u64>,
     pub reasoning_support: ReasoningSupportStatus,
     pub metadata_source: &'static str,
@@ -184,6 +210,22 @@ fn category_from_metadata(kind: ProviderKind, row: &Value) -> (ModelCategory, &'
         if caps.get("embeddings").and_then(|v| v.as_bool()) == Some(true) {
             return (ModelCategory::Embedding, "capabilities");
         }
+        if caps.get("rerank").and_then(|v| v.as_bool()) == Some(true) {
+            return (ModelCategory::Rerank, "capabilities");
+        }
+    }
+
+    if let Some(caps) = row.get("capabilities").and_then(|v| v.as_array()) {
+        let items: Vec<&str> = caps.iter().filter_map(|v| v.as_str()).collect();
+        if items
+            .iter()
+            .any(|s| matches!(*s, "completion" | "chat" | "tools" | "thinking"))
+        {
+            return (ModelCategory::Chat, "capabilities");
+        }
+        if items.iter().any(|s| s.contains("embed")) {
+            return (ModelCategory::Embedding, "capabilities");
+        }
     }
 
     if kind == ProviderKind::Ollama && row.get("details").is_some() {
@@ -193,12 +235,300 @@ fn category_from_metadata(kind: ProviderKind, row: &Value) -> (ModelCategory, &'
     (ModelCategory::Unknown, "none")
 }
 
+/// Derives model capabilities strictly from authoritative API metadata fields
+/// (never inferred from bare model IDs).
+fn capabilities_from_metadata(
+    kind: ProviderKind,
+    row: &Value,
+    category: ModelCategory,
+) -> ModelCapabilities {
+    let mut out = ModelCapabilities::default();
+    if matches!(category, ModelCategory::Chat) {
+        out.chat = Some(true);
+    }
+
+    if let Some(modality) = row
+        .pointer("/architecture/modality")
+        .or_else(|| row.get("modality"))
+        .and_then(|v| v.as_str())
+    {
+        let m = modality.to_ascii_lowercase();
+        let input_part = m.split("->").next().unwrap_or(&m);
+        if input_part.contains("image") || input_part.contains("vision") {
+            out.vision = Some(true);
+        } else if input_part.contains("text") {
+            out.vision = Some(false);
+        }
+    }
+
+    if let Some(inputs) = row
+        .pointer("/architecture/input_modalities")
+        .or_else(|| row.get("input_modalities"))
+        .and_then(|v| v.as_array())
+    {
+        let strs: Vec<String> = inputs
+            .iter()
+            .filter_map(|v| v.as_str().map(|s| s.to_ascii_lowercase()))
+            .collect();
+        if strs
+            .iter()
+            .any(|s| s == "image" || s == "vision" || s == "video")
+        {
+            out.vision = Some(true);
+        } else if !strs.is_empty() {
+            out.vision = Some(false);
+        }
+    }
+
+    if let Some(params) = row.get("supported_parameters").and_then(|v| v.as_array()) {
+        for p in params.iter().filter_map(|v| v.as_str()) {
+            let p = p.to_ascii_lowercase();
+            if matches!(
+                p.as_str(),
+                "reasoning" | "include_reasoning" | "reasoning_effort"
+            ) {
+                out.reasoning = Some(true);
+            }
+            if matches!(p.as_str(), "tools" | "tool_choice" | "functions") {
+                out.tools = Some(true);
+            }
+        }
+    }
+
+    if let Some(caps) = row.get("capabilities").and_then(|v| v.as_object()) {
+        if let Some(v) = caps.get("vision").and_then(|v| v.as_bool()) {
+            out.vision = Some(v);
+        }
+        if let Some(v) = caps
+            .get("reasoning")
+            .or_else(|| caps.get("thinking"))
+            .and_then(|v| v.as_bool())
+        {
+            out.reasoning = Some(v);
+        }
+        if let Some(v) = caps
+            .get("function_calling")
+            .or_else(|| caps.get("tools"))
+            .or_else(|| caps.get("tool_use"))
+            .and_then(|v| v.as_bool())
+        {
+            out.tools = Some(v);
+        }
+        if let Some(v) = caps
+            .get("completion_chat")
+            .or_else(|| caps.get("chat"))
+            .and_then(|v| v.as_bool())
+        {
+            out.chat = Some(v);
+        }
+    } else if let Some(caps) = row.get("capabilities").and_then(|v| v.as_array()) {
+        for s in caps.iter().filter_map(|v| v.as_str()) {
+            match s.to_ascii_lowercase().as_str() {
+                "completion" | "chat" => out.chat = Some(true),
+                "vision" => out.vision = Some(true),
+                "tools" | "tool_use" => out.tools = Some(true),
+                "thinking" | "reasoning" => out.reasoning = Some(true),
+                _ => {}
+            }
+        }
+    }
+
+    if kind == ProviderKind::Anthropic && row.get("type").and_then(|v| v.as_str()) == Some("model")
+    {
+        out.chat = Some(true);
+        out.tools = Some(true);
+    }
+
+    out
+}
+
 fn context_window_from_metadata(row: &Value) -> Option<u64> {
     row.get("context_length")
         .or_else(|| row.get("inputTokenLimit"))
         .or_else(|| row.get("max_context_length"))
         .or_else(|| row.pointer("/top_provider/context_length"))
         .and_then(|v| v.as_u64())
+}
+
+/// Endpoint-scoped metadata catalog ONLY for documented first-party providers whose
+/// `/v1/models` API omits modality/capability fields (NVIDIA NIM & OpenAI).
+/// Arbitrary custom endpoints NEVER hit this and stay `Unknown` when metadata is absent.
+fn first_party_catalog_fallback(
+    kind: ProviderKind,
+    endpoint: Option<&str>,
+    id: &str,
+) -> Option<(ModelCategory, ModelCapabilities, &'static str)> {
+    let ep = endpoint.map(|s| s.trim_end_matches('/'))?;
+    let lower = id.to_ascii_lowercase();
+    if kind == ProviderKind::OpenAiCompatible && ep.contains("integrate.api.nvidia.com") {
+        let caps =
+            |chat: bool, reasoning: Option<bool>, vision: Option<bool>, tools: Option<bool>| {
+                ModelCapabilities {
+                    chat: Some(chat),
+                    reasoning,
+                    vision,
+                    tools,
+                }
+            };
+        let entry = match lower.as_str() {
+            "nvidia/nemotron-3.5-super-vl-120b-a12b" => (
+                ModelCategory::Chat,
+                caps(true, Some(true), Some(true), Some(true)),
+            ),
+            "nvidia/nemotron-3-ultra-550b-a55b"
+            | "nvidia/nemotron-3-super-120b-a12b"
+            | "nvidia/nemotron-3.5-lightning-30b-a3b"
+            | "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning" => (
+                ModelCategory::Chat,
+                caps(true, Some(true), Some(false), Some(true)),
+            ),
+            "nvidia/cosmos-reason2-8b" => (
+                ModelCategory::Chat,
+                caps(true, Some(true), Some(true), Some(false)),
+            ),
+            "nvidia/nemotron-3.5-bolt-e4b" | "nvidia/riva-translate-4b-instruct-v2" => (
+                ModelCategory::Chat,
+                caps(true, Some(false), Some(false), Some(false)),
+            ),
+            "google/gemma-3-12b-it" | "google/gemma-3-4b-it" => (
+                ModelCategory::Chat,
+                caps(true, Some(false), Some(true), Some(true)),
+            ),
+            "moonshotai/kimi-k3.1-pro"
+            | "z-ai/glm-5.3-flash"
+            | "minimaxai/minimax-m3.1-flash"
+            | "stepfun-ai/step-5-preview"
+            | "mistralai/mistral-large-4-1t-a52b" => (
+                ModelCategory::Chat,
+                caps(true, Some(true), Some(false), Some(true)),
+            ),
+            "bigcode/starcoder2-15b"
+            | "poolside/laguna-xs-2.1"
+            | "thinkingmachines/inkling-2-small"
+            | "perplexity-ai/pplx-decider-v1.3" => (
+                ModelCategory::Chat,
+                caps(true, Some(false), Some(false), Some(true)),
+            ),
+            "nvidia/nemotron-3.5-embed-1b"
+            | "nvidia/nemotron-3.5-embed-8b"
+            | "nvidia/embed-qa-4"
+            | "nvidia/llama-3.2-nv-embedqa-1b-v1"
+            | "nvidia/llama-3.2-nemoretriever-1b-vlm-embed-v1"
+            | "nvidia/nv-embedqa-mistral-7b-v2"
+            | "nvidia/nvclip"
+            | "snowflake/arctic-embed-l" => (
+                ModelCategory::Embedding,
+                caps(false, Some(false), Some(false), Some(false)),
+            ),
+            "nvidia/nemotron-3.5-content-safety"
+            | "nvidia/llama-3.1-nemotron-safety-guard-8b-v3"
+            | "nvidia/llama-3.1-nemoguard-8b-topic-control"
+            | "fastino/gliner2-pii" => (
+                ModelCategory::Safety,
+                caps(false, Some(false), Some(false), Some(false)),
+            ),
+            "nvidia/ai-synthetic-video-detector" => (
+                ModelCategory::Video,
+                caps(false, Some(false), Some(true), Some(false)),
+            ),
+            _ if lower.contains("embed") || lower.contains("nvclip") => (
+                ModelCategory::Embedding,
+                caps(false, Some(false), Some(false), Some(false)),
+            ),
+            _ if lower.contains("rerank") => (
+                ModelCategory::Rerank,
+                caps(false, Some(false), Some(false), Some(false)),
+            ),
+            _ if lower.contains("safety") || lower.contains("nemoguard") => (
+                ModelCategory::Safety,
+                caps(false, Some(false), Some(false), Some(false)),
+            ),
+            _ if lower.contains("parakeet")
+                || lower.contains("canary")
+                || lower.contains("whisper")
+                || lower.contains("tts") =>
+            {
+                (
+                    ModelCategory::Audio,
+                    caps(false, Some(false), Some(false), Some(false)),
+                )
+            }
+            _ => return None,
+        };
+        return Some((entry.0, entry.1, "nvidia-nim-catalog"));
+    }
+
+    if kind == ProviderKind::OpenAiCompatible && ep == "https://api.openai.com/v1" {
+        if lower.starts_with("text-embedding") {
+            return Some((
+                ModelCategory::Embedding,
+                ModelCapabilities {
+                    chat: Some(false),
+                    reasoning: Some(false),
+                    vision: Some(false),
+                    tools: Some(false),
+                },
+                "openai-catalog",
+            ));
+        }
+        if lower.starts_with("dall-e") || lower.starts_with("gpt-image") {
+            return Some((
+                ModelCategory::Image,
+                ModelCapabilities {
+                    chat: Some(false),
+                    reasoning: Some(false),
+                    vision: Some(false),
+                    tools: Some(false),
+                },
+                "openai-catalog",
+            ));
+        }
+        if lower.starts_with("whisper") || lower.starts_with("tts-") || lower.contains("-tts") {
+            return Some((
+                ModelCategory::Audio,
+                ModelCapabilities {
+                    chat: Some(false),
+                    reasoning: Some(false),
+                    vision: Some(false),
+                    tools: Some(false),
+                },
+                "openai-catalog",
+            ));
+        }
+        if lower.contains("moderation") {
+            return Some((
+                ModelCategory::Safety,
+                ModelCapabilities {
+                    chat: Some(false),
+                    reasoning: Some(false),
+                    vision: Some(false),
+                    tools: Some(false),
+                },
+                "openai-catalog",
+            ));
+        }
+        if lower.starts_with("gpt-")
+            || lower.starts_with("o1")
+            || lower.starts_with("o3")
+            || lower.starts_with("o4")
+        {
+            let reason = lower.starts_with("o1")
+                || lower.starts_with("o3")
+                || lower.starts_with("o4")
+                || lower.starts_with("gpt-5");
+            return Some((
+                ModelCategory::Chat,
+                ModelCapabilities {
+                    chat: Some(true),
+                    reasoning: Some(reason),
+                    vision: Some(!lower.starts_with("o3-mini")),
+                    tools: Some(true),
+                },
+                "openai-catalog",
+            ));
+        }
+    }
+    None
 }
 
 fn models_page(
@@ -222,13 +552,38 @@ fn models_page(
             if id.is_empty() || id.len() > 512 || id.chars().any(char::is_control) {
                 return None;
             }
-            let (category, metadata_source) = category_from_metadata(kind, row);
-            let reasoning_support =
+            let (mut category, mut metadata_source) = category_from_metadata(kind, row);
+            let mut capabilities = capabilities_from_metadata(kind, row, category);
+            if category == ModelCategory::Unknown
+                && let Some((fb_cat, fb_caps, fb_src)) =
+                    first_party_catalog_fallback(kind, cfg.base_url.as_deref(), id)
+            {
+                category = fb_cat;
+                capabilities = fb_caps;
+                metadata_source = fb_src;
+            }
+            let mut reasoning_support =
                 ReasoningCapability::support_status(kind, cfg.base_url.as_deref(), id);
+            if matches!(
+                reasoning_support,
+                ReasoningSupportStatus::Unknown | ReasoningSupportStatus::ProviderControlled
+            ) {
+                if capabilities.reasoning == Some(true)
+                    && ReasoningCapability::for_model(kind, cfg.base_url.as_deref(), id)
+                        != ReasoningCapability::Unavailable
+                {
+                    reasoning_support = ReasoningSupportStatus::Supported;
+                } else if capabilities.reasoning == Some(true) {
+                    reasoning_support = ReasoningSupportStatus::ProviderControlled;
+                } else if capabilities.reasoning == Some(false) {
+                    reasoning_support = ReasoningSupportStatus::Unsupported;
+                }
+            }
             Some(DiscoveredModel {
                 id: id.to_owned(),
                 provider: kind,
                 category,
+                capabilities,
                 context_window: context_window_from_metadata(row),
                 reasoning_support,
                 metadata_source,
@@ -384,5 +739,75 @@ mod tests {
         assert_eq!(models[1].category, ModelCategory::Chat);
         assert_eq!(next.as_deref(), Some("next"));
         assert!(models_page(&cfg, &json!({})).is_err());
+
+        // Metadata-only OpenAI-compatible catalog checks (never guessing bare IDs).
+        let custom_cfg = ResolvedProviderConfig {
+            kind: ProviderKind::OpenAiCompatible,
+            model: "selected".into(),
+            base_url: Some("https://openrouter.ai/api/v1".into()),
+            api_key: Some("k".into()),
+        };
+        let (oai_models, _) = models_page(
+            &custom_cfg,
+            &json!({
+                "data": [
+                    {
+                        "id": "nvidia/nemotron-3-ultra-550b-a55b",
+                        "architecture": { "input_modalities": ["text", "image"] },
+                        "supported_parameters": ["reasoning", "tools"],
+                        "type": "chat"
+                    },
+                    {
+                        "id": "opaque-reasoning-sounding-model-r1",
+                        "object": "model"
+                    },
+                    {
+                        "id": "nv-rerank",
+                        "model_type": "rerank"
+                    }
+                ]
+            }),
+        )
+        .unwrap();
+        assert_eq!(oai_models[0].category, ModelCategory::Chat);
+        assert_eq!(oai_models[0].capabilities.vision, Some(true));
+        assert_eq!(oai_models[0].capabilities.reasoning, Some(true));
+        assert_eq!(oai_models[0].capabilities.tools, Some(true));
+        // Bare ID without metadata stays Unknown instead of fabricating capabilities
+        assert_eq!(oai_models[1].category, ModelCategory::Unknown);
+        assert_eq!(oai_models[1].capabilities, ModelCapabilities::default());
+        assert_eq!(oai_models[2].category, ModelCategory::Rerank);
+
+        // First-party NVIDIA NIM catalog classifications work even when NVIDIA returns bare IDs.
+        let nv_cfg = ResolvedProviderConfig {
+            kind: ProviderKind::OpenAiCompatible,
+            model: "selected".into(),
+            base_url: Some("https://integrate.api.nvidia.com/v1".into()),
+            api_key: Some("nvapi-test".into()),
+        };
+        let (nv_models, _) = models_page(
+            &nv_cfg,
+            &json!({
+                "data": [
+                    {"id": "nvidia/nemotron-3-ultra-550b-a55b", "object": "model"},
+                    {"id": "nvidia/nemotron-3.5-super-vl-120b-a12b", "object": "model"},
+                    {"id": "nvidia/llama-3.2-nv-embedqa-1b-v2", "object": "model"},
+                    {"id": "nvidia/llama-3.2-nv-rerankqa-1b-v2", "object": "model"},
+                    {"id": "nvidia/nemotron-content-safety-reasoning-4b", "object": "model"},
+                    {"id": "nvidia/parakeet-ctc-1.1b", "object": "model"}
+                ]
+            }),
+        )
+        .unwrap();
+        assert_eq!(nv_models[0].category, ModelCategory::Chat);
+        assert_eq!(nv_models[0].capabilities.reasoning, Some(true));
+        assert_eq!(nv_models[0].capabilities.vision, Some(false));
+        assert_eq!(nv_models[1].category, ModelCategory::Chat);
+        assert_eq!(nv_models[1].capabilities.vision, Some(true));
+        assert_eq!(nv_models[1].capabilities.reasoning, Some(true));
+        assert_eq!(nv_models[2].category, ModelCategory::Embedding);
+        assert_eq!(nv_models[3].category, ModelCategory::Rerank);
+        assert_eq!(nv_models[4].category, ModelCategory::Safety);
+        assert_eq!(nv_models[5].category, ModelCategory::Audio);
     }
 }

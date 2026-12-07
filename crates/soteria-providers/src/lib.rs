@@ -6,8 +6,12 @@ pub mod error_classify;
 pub mod gemini;
 pub mod openai;
 pub mod reasoning;
-pub use discovery::{DiscoveredModel, ModelCategory, discover_model_catalog};
-pub use reasoning::{Reasoning, ReasoningCapability, ReasoningSupportStatus};
+pub use discovery::{DiscoveredModel, ModelCapabilities, ModelCategory, discover_model_catalog};
+pub use reasoning::{
+    CANONICAL_EFFORT_CHOICES, EFFORT_LADDER, Reasoning, ReasoningCapability,
+    ReasoningSupportStatus, ReasoningWireOverride, VendorReasoningWire, clamp_effort,
+    effort_display_label,
+};
 pub mod sanitize;
 mod sse;
 pub mod types;

@@ -308,6 +308,8 @@ pub fn key(state: &mut AppStateSnapshot, session: &RuntimeSession, event: KeyEve
         Ok(close) => {
             state.model_label = session.diagnostics().model;
             state.reasoning = session.reasoning_capability();
+            state.reasoning_status = session.reasoning_support_status();
+            state.effort_label = session.effort_status_label();
             state.provider_label = session.provider_label();
             if close {
                 state.modal = ModalState::None;

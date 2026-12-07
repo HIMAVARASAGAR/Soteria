@@ -82,8 +82,12 @@ pub enum ModalState {
     EffortPicker {
         choices: Vec<&'static str>,
         selected: usize,
+        wire_override: soteria_providers::ReasoningWireOverride,
+        wire_selected: usize,
+        editing_wire: bool,
     },
     Providers(Box<crate::provider_manager::Manager>),
+    Management(Box<crate::management::ManagementModal>),
     ThemeStudio {
         saved_id: SoteriaPaletteId,
         selected_idx: usize,
@@ -196,6 +200,7 @@ pub struct AppStateSnapshot {
     pub provider_label: Option<String>,
     pub reasoning: soteria_providers::ReasoningCapability,
     pub reasoning_status: ReasoningSupportStatus,
+    pub effort_label: String,
     pub model_label: Option<String>,
     pub transcript: Vec<TranscriptItem>,
     pub expanded_tools: HashSet<String>,
@@ -284,6 +289,7 @@ pub async fn run_interactive_tui(
         model_label: diag.model,
         reasoning: session.reasoning_capability(),
         reasoning_status: session.reasoning_support_status(),
+        effort_label: session.effort_status_label(),
         transcript: conversation_transcript(&session),
         expanded_tools: HashSet::new(),
         expand_details: false,
@@ -340,9 +346,6 @@ pub async fn run_interactive_tui(
             _ = tick.tick(), if state.active_turn_spinner.is_some() => {
                 if let Some(sp) = &mut state.active_turn_spinner {
                     sp.frame_idx = sp.frame_idx.wrapping_add(1);
-                    if sp.frame_idx.is_multiple_of(12) {
-                        sp.verb = SPINNER_VERBS[(sp.frame_idx / 12) % SPINNER_VERBS.len()].to_string();
-                    }
                 }
             }
             ev = rx.recv(), if rx_open => {
@@ -463,6 +466,7 @@ pub async fn run_interactive_tui(
                     state.model_label = session.diagnostics().model;
                     state.reasoning = session.reasoning_capability();
                     state.reasoning_status = session.reasoning_support_status();
+                    state.effort_label = session.effort_status_label();
                     state.provider_label = session.provider_label();
                     state.last_tokens = session
                         .last_usage()
@@ -503,7 +507,12 @@ fn spawn_user_turn(state: &mut AppStateSnapshot, session: &RuntimeSession, text:
 fn apply_runtime_event(state: &mut AppStateSnapshot, ev: RuntimeEvent, session: &RuntimeSession) {
     match ev {
         RuntimeEvent::TurnStarted { turn_id, .. } => {
-            let verb = SPINNER_VERBS[state.transcript.len() % SPINNER_VERBS.len()];
+            use std::hash::{BuildHasher, Hasher};
+            let idx = (std::collections::hash_map::RandomState::new()
+                .build_hasher()
+                .finish() as usize)
+                % SPINNER_VERBS.len();
+            let verb = SPINNER_VERBS[idx];
             state.active_turn_id = Some(turn_id);
             state.active_turn_spinner = Some(ActiveTurnSpinner::new(verb, "provider wait"));
             if state.scroll_from_bottom == 0 {
@@ -608,6 +617,38 @@ fn apply_runtime_event(state: &mut AppStateSnapshot, ev: RuntimeEvent, session: 
                 expanded: state.expanded_tools.contains(&tool_use_id),
                 streaming_chars: 0,
             });
+        }
+        RuntimeEvent::ToolProgress {
+            tool_use_id,
+            summary,
+            detail_line,
+            ..
+        } => {
+            if let Some(sp) = &mut state.active_turn_spinner {
+                sp.phase = summary.clone();
+            }
+            for item in state.transcript.iter_mut().rev() {
+                if let TranscriptItem::ToolEvent {
+                    tool_use_id: id,
+                    summary: s,
+                    detail,
+                    is_running,
+                    ..
+                } = item
+                    && *id == tool_use_id
+                    && *is_running
+                {
+                    *s = summary;
+                    if let Some(line) = detail_line {
+                        let buf = detail.get_or_insert_with(String::new);
+                        if !buf.is_empty() {
+                            buf.push('\n');
+                        }
+                        buf.push_str(&line);
+                    }
+                    break;
+                }
+            }
         }
         RuntimeEvent::ToolCompleted {
             tool_use_id,
@@ -810,15 +851,60 @@ fn handle_key_event(
             }
             return false;
         }
-        ModalState::EffortPicker { choices, selected } => {
+        ModalState::EffortPicker {
+            choices,
+            selected,
+            wire_override: _,
+            wire_selected,
+            editing_wire,
+        } => {
+            use soteria_providers::ReasoningWireOverride;
             match key.code {
                 KeyCode::Esc => state.modal = ModalState::None,
-                KeyCode::Up => *selected = (*selected + choices.len() - 1) % choices.len(),
-                KeyCode::Down | KeyCode::Tab => *selected = (*selected + 1) % choices.len(),
+                KeyCode::Tab => *editing_wire = !*editing_wire,
+                KeyCode::Up => {
+                    if *editing_wire {
+                        let len = ReasoningWireOverride::ALL.len();
+                        *wire_selected = (*wire_selected + len - 1) % len;
+                    } else if !choices.is_empty() {
+                        *selected = (*selected + choices.len() - 1) % choices.len();
+                    }
+                }
+                KeyCode::Down => {
+                    if *editing_wire {
+                        let len = ReasoningWireOverride::ALL.len();
+                        *wire_selected = (*wire_selected + 1) % len;
+                    } else if !choices.is_empty() {
+                        *selected = (*selected + 1) % choices.len();
+                    }
+                }
                 KeyCode::Enter => {
-                    let cmd = format!("/effort {}", choices[*selected]);
-                    state.modal = ModalState::None;
-                    return handle_composer_submit(state, session, cmd, false);
+                    if *editing_wire {
+                        let mode = ReasoningWireOverride::ALL[*wire_selected];
+                        let w_sel = *wire_selected;
+                        let cmd = format!("/effort mode {}", mode.as_str());
+                        let _ = handle_composer_submit(state, session, cmd, false);
+                        state.reasoning = session.reasoning_capability();
+                        state.reasoning_status = session.reasoning_support_status();
+                        state.effort_label = session.effort_status_label();
+                        let updated_choices = state.reasoning.choices();
+                        let sel = session
+                            .reasoning_value()
+                            .ok()
+                            .and_then(|v| updated_choices.iter().position(|&c| c == v))
+                            .unwrap_or(0);
+                        state.modal = ModalState::EffortPicker {
+                            choices: updated_choices,
+                            selected: sel,
+                            wire_override: mode,
+                            wire_selected: w_sel,
+                            editing_wire: false,
+                        };
+                    } else if let Some(&choice) = choices.get(*selected) {
+                        let cmd = format!("/effort {choice}");
+                        state.modal = ModalState::None;
+                        return handle_composer_submit(state, session, cmd, false);
+                    }
                 }
                 _ => {}
             }
@@ -826,6 +912,10 @@ fn handle_key_event(
         }
         ModalState::Providers(_) => {
             crate::provider_manager::key(state, session, key);
+            return false;
+        }
+        ModalState::Management(_) => {
+            crate::management::key(state, session, key);
             return false;
         }
         ModalState::ModelPicker(_) => {
@@ -1240,8 +1330,12 @@ fn handle_mouse_event(
                 for (rect, idx) in &hits.modal_buttons {
                     if rect.contains((x, y).into()) {
                         match state.modal.clone() {
-                            ModalState::EffortPicker { choices, .. } => {
-                                if let Some(value) = choices.get(*idx) {
+                            ModalState::EffortPicker {
+                                choices,
+                                editing_wire,
+                                ..
+                            } => {
+                                if !editing_wire && let Some(value) = choices.get(*idx) {
                                     state.modal = ModalState::None;
                                     handle_composer_submit(
                                         state,
@@ -1249,11 +1343,23 @@ fn handle_mouse_event(
                                         format!("/effort {value}"),
                                         false,
                                     );
+                                } else if editing_wire
+                                    && let Some(mode) =
+                                        soteria_providers::ReasoningWireOverride::ALL.get(*idx)
+                                {
+                                    state.modal = ModalState::None;
+                                    handle_composer_submit(
+                                        state,
+                                        session,
+                                        format!("/effort mode {}", mode.as_str()),
+                                        false,
+                                    );
                                 }
                             }
                             ModalState::Providers(_) => {
                                 crate::provider_manager::click(state, session, *idx)
                             }
+                            ModalState::Management(_) => crate::management::click(state, *idx),
                             ModalState::ModelPicker(_) => {
                                 if let ModalState::ModelPicker(picker) = &mut state.modal {
                                     picker.selected = *idx;
@@ -1597,11 +1703,26 @@ fn handle_composer_submit(
                     .ok()
                     .and_then(|v| choices.iter().position(|&c| c == v))
                     .unwrap_or(0);
-                state.modal = ModalState::EffortPicker { choices, selected };
+                let wire_override = session.reasoning_wire_override();
+                let wire_selected = soteria_providers::ReasoningWireOverride::ALL
+                    .iter()
+                    .position(|&m| m == wire_override)
+                    .unwrap_or(0);
+                let editing_wire = choices.is_empty();
+                state.modal = ModalState::EffortPicker {
+                    choices,
+                    selected,
+                    wire_override,
+                    wire_selected,
+                    editing_wire,
+                };
             }
             CommandId::Effort | CommandId::Thinking => {
                 let result = session.configure_reasoning(args, spec.id == CommandId::Thinking);
                 let is_error = result.is_err();
+                state.reasoning = session.reasoning_capability();
+                state.reasoning_status = session.reasoning_support_status();
+                state.effort_label = session.effort_status_label();
                 state.transcript.push(TranscriptItem::SystemNotice {
                     text: result.unwrap_or_else(|e| e),
                     is_error,
@@ -1840,6 +1961,9 @@ fn handle_composer_submit(
                 }
             }
             CommandId::Hooks => match args.trim() {
+                "" | "list" | "status" => {
+                    crate::management::open(state, session, crate::management::ManagementTab::Hooks);
+                }
                 "reload" => {
                     session.reload_extensions();
                     let n = session.hooks().list().len();
@@ -1953,11 +2077,8 @@ fn handle_composer_submit(
                 }
             }
             CommandId::Agents => {
-                if args.trim() == "telemetry" {
-                    state.transcript.push(TranscriptItem::SystemNotice {
-                        text: session.orchestration_telemetry_report(),
-                        is_error: false,
-                    });
+                if args.trim().is_empty() || args.trim() == "telemetry" {
+                    crate::management::open(state, session, crate::management::ManagementTab::Agents);
                 } else {
                     let agents: Vec<String> = session
                         .plugins()
@@ -1982,17 +2103,39 @@ fn handle_composer_submit(
                 }
             }
             CommandId::Mcp => {
-                handle_mcp_command(state, session, args);
+                if args.trim().is_empty() {
+                    crate::management::open(state, session, crate::management::ManagementTab::Mcp);
+                } else {
+                    handle_mcp_command(state, session, args);
+                }
             }
             CommandId::Plugin => {
-                handle_plugin_command(state, session, args);
+                if args.trim().is_empty() {
+                    crate::management::open(state, session, crate::management::ManagementTab::Plugins);
+                } else {
+                    handle_plugin_command(state, session, args);
+                }
             }
             CommandId::Connectors => {
-                handle_connectors_command(state, session, args);
+                if args.trim().is_empty() {
+                    crate::management::open(
+                        state,
+                        session,
+                        crate::management::ManagementTab::Connectors,
+                    );
+                } else {
+                    handle_connectors_command(state, session, args);
+                }
             }
             CommandId::ComputerUse => {
                 let trimmed = args.trim();
-                if trimmed.is_empty() || trimmed == "status" {
+                if trimmed.is_empty() {
+                    crate::management::open(
+                        state,
+                        session,
+                        crate::management::ManagementTab::ComputerUse,
+                    );
+                } else if trimmed == "status" {
                     state.transcript.push(TranscriptItem::SystemNotice {
                         text: session.computer_use_status_report(),
                         is_error: false,
@@ -2058,12 +2201,16 @@ fn handle_composer_submit(
             });
             return false;
         }
-        let out = std::process::Command::new("/bin/sh")
-            .env_clear()
-            .envs(soteria_security::child_env::child_environment())
-            .args(["-c", trimmed])
-            .current_dir(&session.cwd)
-            .output();
+        let out = soteria_security::sandbox::sandboxed_command_std(
+            &session.cwd,
+            "/bin/sh",
+            &["-c", trimmed],
+            true,
+        )
+        .env_clear()
+        .envs(soteria_security::child_env::child_environment())
+        .current_dir(&session.cwd)
+        .output();
         match out {
             Ok(o) => {
                 let combined = format!(

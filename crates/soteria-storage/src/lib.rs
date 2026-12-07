@@ -169,6 +169,10 @@ impl StorageDb {
                 route TEXT NOT NULL, model TEXT NOT NULL, session TEXT NOT NULL,
                 value TEXT NOT NULL, PRIMARY KEY(route,model,session)
             );
+            CREATE TABLE IF NOT EXISTS route_reasoning_overrides (
+                route TEXT PRIMARY KEY,
+                mode TEXT NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS model_preferences (
                 route TEXT NOT NULL,
                 session_id TEXT NOT NULL,
@@ -356,6 +360,43 @@ impl StorageDb {
         }
         tx.execute(sql, params![route, model, session, value])?;
         tx.commit()?;
+        Ok(())
+    }
+
+    pub fn route_reasoning_override(&self, route: &str) -> Result<Option<String>, StorageError> {
+        Ok(self
+            .conn
+            .lock()
+            .expect("db mutex")
+            .query_row(
+                "SELECT mode FROM route_reasoning_overrides WHERE route=?1",
+                [route],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+
+    pub fn save_route_reasoning_override(
+        &self,
+        route: &str,
+        mode: Option<&str>,
+    ) -> Result<(), StorageError> {
+        let conn = self.conn.lock().expect("db mutex");
+        match mode {
+            Some(m) => {
+                conn.execute(
+                    "INSERT INTO route_reasoning_overrides(route,mode) VALUES(?1,?2)
+                     ON CONFLICT(route) DO UPDATE SET mode=excluded.mode",
+                    params![route, m],
+                )?;
+            }
+            None => {
+                conn.execute(
+                    "DELETE FROM route_reasoning_overrides WHERE route=?1",
+                    [route],
+                )?;
+            }
+        }
         Ok(())
     }
 

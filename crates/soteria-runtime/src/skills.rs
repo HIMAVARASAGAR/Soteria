@@ -77,6 +77,14 @@ impl ActiveSkillRegistry {
         Ok(())
     }
 
+    pub fn len(&self) -> usize {
+        self.active.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.active.is_empty()
+    }
+
     pub fn total_tokens(&self) -> u64 {
         self.active.values().map(|s| s.tokens).sum()
     }

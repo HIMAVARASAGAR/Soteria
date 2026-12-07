@@ -55,33 +55,31 @@ fn host_matches_domain(url_str: &str, domain: &str) -> bool {
     host == d || host.ends_with(&format!(".{d}"))
 }
 
-fn filter_exa_blocks(
+fn format_exa_results_with_citations(
     raw: &str,
     allowed_domains: &[String],
     blocked_domains: &[String],
-) -> (String, Vec<String>) {
-    let mut urls = Vec::new();
-    if allowed_domains.is_empty() && blocked_domains.is_empty() {
-        for line in raw.lines() {
-            if let Some(u) = line.strip_prefix("URL: ").map(str::trim)
-                && !u.is_empty()
-            {
-                urls.push(u.to_string());
-            }
-        }
-        return (raw.to_string(), urls);
-    }
-
-    // Exa returns blocks beginning with "Title: ...". Filter per block on its "URL: ..." line.
+) -> (String, Vec<(String, String)>) {
+    let mut sources: Vec<(String, String)> = Vec::new();
+    let mut seen_urls = std::collections::HashSet::new();
     let mut kept_blocks = Vec::new();
     let mut cur_block: Vec<&str> = Vec::new();
-    let mut flush_block = |blk: &mut Vec<&str>| {
+
+    let flush_block = |blk: &mut Vec<&str>,
+                       sources: &mut Vec<(String, String)>,
+                       seen_urls: &mut std::collections::HashSet<String>,
+                       kept_blocks: &mut Vec<String>| {
         if blk.is_empty() {
             return;
         }
         let block_url = blk
             .iter()
-            .find_map(|l| l.strip_prefix("URL: ").map(str::trim));
+            .find_map(|l| l.strip_prefix("URL: ").map(str::trim))
+            .filter(|u| !u.is_empty());
+        let block_title = blk
+            .iter()
+            .find_map(|l| l.strip_prefix("Title: ").map(str::trim))
+            .filter(|t| !t.is_empty());
         let allow = match block_url {
             Some(u) => {
                 let allowed_ok = allowed_domains.is_empty()
@@ -93,22 +91,47 @@ fn filter_exa_blocks(
         };
         if allow {
             if let Some(u) = block_url {
-                urls.push(u.to_string());
+                if seen_urls.insert(u.to_string()) {
+                    sources.push((
+                        block_title.unwrap_or("Untitled source").to_string(),
+                        u.to_string(),
+                    ));
+                    let idx = sources.len();
+                    kept_blocks.push(format!("[Source {idx}]\n{}", blk.join("\n")));
+                }
+            } else {
+                kept_blocks.push(blk.join("\n"));
             }
-            kept_blocks.push(blk.join("\n"));
         }
         blk.clear();
     };
 
     for line in raw.lines() {
         if line.starts_with("Title: ") && !cur_block.is_empty() {
-            flush_block(&mut cur_block);
+            flush_block(
+                &mut cur_block,
+                &mut sources,
+                &mut seen_urls,
+                &mut kept_blocks,
+            );
         }
         cur_block.push(line);
     }
-    flush_block(&mut cur_block);
+    flush_block(
+        &mut cur_block,
+        &mut sources,
+        &mut seen_urls,
+        &mut kept_blocks,
+    );
 
-    (kept_blocks.join("\n\n"), urls)
+    let mut body = kept_blocks.join("\n\n");
+    if !sources.is_empty() {
+        body.push_str("\n\n## Verified Sources\n");
+        for (i, (title, url)) in sources.iter().enumerate() {
+            body.push_str(&format!("[{}] {} — {}\n", i + 1, title, url));
+        }
+    }
+    (body, sources)
 }
 
 pub struct WebSearchTool;
@@ -258,10 +281,13 @@ impl RuntimeTool for WebSearchTool {
 
         match call_res {
             Ok(res) if !res.is_error => {
-                let (filtered, urls) =
-                    filter_exa_blocks(&res.content_text, &allowed_domains, &blocked_domains);
+                let (formatted, sources) = format_exa_results_with_citations(
+                    &res.content_text,
+                    &allowed_domains,
+                    &blocked_domains,
+                );
                 let clean = bound_utf8(
-                    &sanitize_terminal_text(&redact_secrets(&filtered)),
+                    &sanitize_terminal_text(&redact_secrets(&formatted)),
                     MAX_WEB_SEARCH_OUTPUT_BYTES,
                 );
                 let out = if clean.trim().is_empty() {
@@ -273,9 +299,9 @@ impl RuntimeTool for WebSearchTool {
                     output: out,
                     is_error: false,
                     summary: format!(
-                        "WebSearch: {} ({} source URLs)",
+                        "WebSearch: {} ({} verified source(s))",
                         query.chars().take(48).collect::<String>(),
-                        urls.len()
+                        sources.len()
                     ),
                     file_diff: None,
                 }
@@ -365,6 +391,8 @@ impl RuntimeTool for WebFetchTool {
                 file_diff: None,
             };
         }
+        let mut seen = std::collections::HashSet::new();
+        urls.retain(|u| seen.insert(u.clone()));
         urls.truncate(4);
 
         // Enforce SSRF validation before dispatching URLs to any fetch pipeline.
@@ -426,15 +454,22 @@ impl RuntimeTool for WebFetchTool {
         client.close().await;
 
         match res {
-            Ok(r) if !r.is_error => ToolExecutionResult {
-                output: bound_utf8(
+            Ok(r) if !r.is_error => {
+                let mut text = bound_utf8(
                     &sanitize_terminal_text(&redact_secrets(&r.content_text)),
-                    MAX_WEB_FETCH_OUTPUT_BYTES,
-                ),
-                is_error: false,
-                summary: format!("Fetched {} URL(s)", urls.len()),
-                file_diff: None,
-            },
+                    MAX_WEB_FETCH_OUTPUT_BYTES.saturating_sub(512),
+                );
+                text.push_str("\n\n## Verified Sources\n");
+                for (i, u) in urls.iter().enumerate() {
+                    text.push_str(&format!("[{}] {}\n", i + 1, u));
+                }
+                ToolExecutionResult {
+                    output: text,
+                    is_error: false,
+                    summary: format!("Fetched {} verified URL(s)", urls.len()),
+                    file_diff: None,
+                }
+            }
             Ok(r) => ToolExecutionResult {
                 output: sanitize_terminal_text(&r.content_text),
                 is_error: true,
@@ -458,10 +493,16 @@ mod tests {
     #[test]
     fn filters_exa_blocks_by_allowed_and_blocked_domains() {
         let sample = "Title: Docs\nURL: https://docs.rs/ratatui/latest\nHighlights:\nhello\n\nTitle: Blog\nURL: https://spam.example.com/post\nHighlights:\nbuy now\n";
-        let (filtered, urls) =
-            filter_exa_blocks(sample, &["docs.rs".into()], &["spam.example.com".into()]);
-        assert_eq!(urls, vec!["https://docs.rs/ratatui/latest"]);
-        assert!(filtered.contains("docs.rs"));
+        let (filtered, sources) = format_exa_results_with_citations(
+            sample,
+            &["docs.rs".into()],
+            &["spam.example.com".into()],
+        );
+        assert_eq!(
+            sources,
+            vec![("Docs".into(), "https://docs.rs/ratatui/latest".into())]
+        );
+        assert!(filtered.contains("[1] Docs — https://docs.rs/ratatui/latest"));
         assert!(!filtered.contains("spam.example.com"));
     }
 }

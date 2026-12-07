@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 chrono = { workspace = true }
+dirs = { workspace = true }
 globset = { workspace = true }
 hex = { workspace = true }
 regex = { workspace = true }

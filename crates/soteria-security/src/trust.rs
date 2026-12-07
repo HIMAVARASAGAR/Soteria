@@ -47,7 +47,8 @@ impl WorkspaceTrustPolicy {
         )
     }
 
-    /// Evaluates tool access; enforces read-only BEFORE permissive allowlists or bypasses.
+    /// Evaluates tool access; enforces read-only and outside-workspace write bans
+    /// BEFORE permissive allowlists or bypasses.
     pub fn evaluate_tool(
         &self,
         tool_name: &str,
@@ -60,13 +61,23 @@ impl WorkspaceTrustPolicy {
             );
         }
 
-        if let Some(p) = target_path
-            && ensure_contained_path(&self.workspace_root, p).is_err()
-        {
-            if is_tool_read_only && self.is_read_only() {
-                return ToolAuthorization::Deny("Path outside authorized workspace scope");
+        if let Some(p) = target_path {
+            if is_sensitive_credential_path(&self.workspace_root, p) {
+                return ToolAuthorization::Deny(
+                    "Access to sensitive credentials, keys, or authentication stores is blocked by policy.",
+                );
             }
-            return ToolAuthorization::NeedsApproval;
+            if ensure_contained_path(&self.workspace_root, p).is_err() {
+                if !is_tool_read_only {
+                    return ToolAuthorization::Deny(
+                        "Mutations outside the authorized workspace boundary are strictly prohibited (workspace trust never overrides outside-workspace read-only policy).",
+                    );
+                }
+                if self.is_read_only() {
+                    return ToolAuthorization::Deny("Path outside authorized workspace scope");
+                }
+                return ToolAuthorization::NeedsApproval;
+            }
         }
 
         if is_tool_read_only {
@@ -168,6 +179,137 @@ pub fn ensure_contained_path(
     }
 }
 
+/// Sensitive user/host credential directories that must remain protected from tool and shell reads.
+pub fn sensitive_credential_dirs() -> Vec<PathBuf> {
+    let mut dirs_out = Vec::new();
+    let home = dirs::home_dir().or_else(|| std::env::var_os("HOME").map(PathBuf::from));
+    if let Some(home) = home {
+        for rel in [
+            ".ssh",
+            ".aws",
+            ".gnupg",
+            ".kube",
+            ".docker",
+            ".netrc",
+            ".git-credentials",
+            ".npmrc",
+            ".pypirc",
+            ".config/gh",
+            ".config/soteria",
+            ".soteria",
+            ".local/share/keyrings",
+            "Library/Keychains",
+            "Library/Application Support/Google/Chrome",
+        ] {
+            let p = home.join(rel);
+            dirs_out.push(std::fs::canonicalize(&p).unwrap_or_else(|_| normalize_lexical(&p)));
+        }
+    }
+    dirs_out
+}
+
+fn canonicalize_best_effort(workspace_root: &Path, candidate: &Path) -> PathBuf {
+    let base =
+        std::fs::canonicalize(workspace_root).unwrap_or_else(|_| normalize_lexical(workspace_root));
+    let joined = if candidate.is_absolute() {
+        candidate.to_path_buf()
+    } else {
+        base.join(candidate)
+    };
+    if let Ok(c) = std::fs::canonicalize(&joined) {
+        return c;
+    }
+    // Walk up existing ancestor to catch symlinks even on non-existent targets.
+    let mut cursor = joined.as_path();
+    let mut remainder: Vec<std::ffi::OsString> = Vec::new();
+    while std::fs::symlink_metadata(cursor)
+        .is_err_and(|err| err.kind() == std::io::ErrorKind::NotFound)
+    {
+        if let Some(name) = cursor.file_name() {
+            remainder.push(name.to_os_string());
+            if let Some(parent) = cursor.parent() {
+                cursor = parent;
+            } else {
+                break;
+            }
+        } else {
+            break;
+        }
+    }
+    let mut resolved = std::fs::canonicalize(cursor).unwrap_or_else(|_| normalize_lexical(cursor));
+    for part in remainder.into_iter().rev() {
+        resolved.push(part);
+    }
+    normalize_lexical(&resolved)
+}
+
+/// Returns `true` if `candidate` resolves inside a host credential/key directory or secret key file.
+pub fn is_sensitive_credential_path(workspace_root: &Path, candidate: &Path) -> bool {
+    let resolved = canonicalize_best_effort(workspace_root, candidate);
+    let canon_ws =
+        std::fs::canonicalize(workspace_root).unwrap_or_else(|_| normalize_lexical(workspace_root));
+    let inside_ws = resolved.starts_with(&canon_ws);
+
+    for cred in sensitive_credential_dirs() {
+        if resolved.starts_with(&cred) {
+            return true;
+        }
+    }
+
+    if let Some(name) = resolved.file_name().and_then(|s| s.to_str()) {
+        let lower = name.to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "id_rsa"
+                | "id_ed25519"
+                | "id_ecdsa"
+                | "id_dsa"
+                | ".netrc"
+                | ".git-credentials"
+                | ".npmrc"
+                | ".pypirc"
+                | "credentials.json"
+                | "service-account.json"
+        ) {
+            return true;
+        }
+        if !inside_ws
+            && (lower == ".env"
+                || (lower.starts_with(".env.")
+                    && !lower.ends_with(".example")
+                    && !lower.ends_with(".sample"))
+                || lower.ends_with(".pem")
+                || lower.ends_with(".p12")
+                || lower.ends_with(".pfx")
+                || lower.ends_with(".key")
+                || lower.ends_with(".kdbx"))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Resolves a read-only path (allowing non-sensitive outside-workspace inspection when permitted by trust policy,
+/// while strictly rejecting all sensitive credential/key locations).
+pub fn resolve_read_only_path(
+    workspace_root: &Path,
+    candidate: &Path,
+) -> Result<(PathBuf, bool), ContainmentError> {
+    if is_sensitive_credential_path(workspace_root, candidate) {
+        return Err(ContainmentError::EscapesWorkspace(
+            "Sensitive credential or key path blocked by policy".into(),
+        ));
+    }
+    let resolved = canonicalize_best_effort(workspace_root, candidate);
+    let canon_ws = std::fs::canonicalize(workspace_root).map_err(|e| ContainmentError::Io {
+        path: workspace_root.display().to_string(),
+        reason: e.to_string(),
+    })?;
+    let inside = resolved.starts_with(&canon_ws);
+    Ok((resolved, inside))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -217,6 +359,40 @@ mod tests {
 
         let res = ensure_contained_path(&ws, Path::new("escape/flag.txt"));
         assert!(matches!(res, Err(ContainmentError::EscapesWorkspace(_))));
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn trusted_mode_never_overrides_outside_workspace_write_or_credential_ban() {
+        let base = std::env::temp_dir().join(format!("soteria-boundary-{}", std::process::id()));
+        let ws = base.join("ws");
+        let outside = base.join("outside.txt");
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&ws).unwrap();
+        let mut pol = WorkspaceTrustPolicy::new(&ws, TrustMode::Trusted);
+        pol.allow_for_session("Write");
+        pol.allow_for_session("Edit");
+
+        // Outside-workspace writes stay strictly DENIED even in Trusted mode + session allowlist
+        assert!(matches!(
+            pol.evaluate_tool("Write", false, Some(&outside)),
+            ToolAuthorization::Deny(_)
+        ));
+        assert!(matches!(
+            pol.evaluate_tool("Edit", false, Some(&outside)),
+            ToolAuthorization::Deny(_)
+        ));
+        // Safe outside-workspace read triggers approval in Trusted mode
+        assert_eq!(
+            pol.evaluate_tool("Read", true, Some(&outside)),
+            ToolAuthorization::NeedsApproval
+        );
+        // Credential paths stay strictly DENIED even in Trusted mode
+        let cred = base.join("id_ed25519");
+        assert!(matches!(
+            pol.evaluate_tool("Read", true, Some(&cred)),
+            ToolAuthorization::Deny(_)
+        ));
         let _ = fs::remove_dir_all(&base);
     }
 }

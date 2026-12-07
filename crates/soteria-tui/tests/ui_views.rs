@@ -26,6 +26,7 @@ fn base_state(palette: SoteriaPaletteId) -> AppStateSnapshot {
         provider_label: Some("configured".into()),
         reasoning: Default::default(),
         reasoning_status: ReasoningSupportStatus::Unsupported,
+        effort_label: "effort:unavailable".into(),
         model_label: Some("gpt-4o".into()),
         transcript: Vec::new(),
         expanded_tools: HashSet::new(),

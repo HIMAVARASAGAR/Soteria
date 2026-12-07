@@ -158,8 +158,24 @@ pub fn build_hardened_container_args(cfg: &HardenedContainerConfig) -> Result<Ve
 /// Generates a minimal macOS Seatbelt (`sandbox-exec -p`) profile confining writes to `writable_dir`
 /// and blocking outbound network when `allow_network == false`.
 pub fn build_macos_seatbelt_profile(writable_dir: Option<&Path>, allow_network: bool) -> String {
+    let denied = crate::trust::sensitive_credential_dirs();
+    build_macos_seatbelt_profile_with_denies(writable_dir, allow_network, &denied)
+}
+
+pub fn build_macos_seatbelt_profile_with_denies(
+    writable_dir: Option<&Path>,
+    allow_network: bool,
+    denied_read_paths: &[std::path::PathBuf],
+) -> String {
     let mut profile = String::from(
-        "(version 1)\n(deny default)\n(allow process*)\n(allow sysctl-read)\n(allow file-read*)\n",
+        "(version 1)\n(deny default)\n(allow process*)\n(allow sysctl-read)\n(allow mach*)\n(allow ipc*)\n(allow file-read*)\n",
+    );
+    for denied in denied_read_paths {
+        let escaped = denied.display().to_string().replace('"', "\\\"");
+        profile.push_str(&format!("(deny file-read* (subpath \"{escaped}\"))\n"));
+    }
+    profile.push_str(
+        "(allow file-write* (literal \"/dev/null\") (literal \"/dev/tty\") (literal \"/dev/zero\") (literal \"/dev/dtracehelper\"))\n",
     );
     if let Some(dir) = writable_dir {
         let abs = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
@@ -172,6 +188,45 @@ pub fn build_macos_seatbelt_profile(writable_dir: Option<&Path>, allow_network: 
         profile.push_str("(deny network*)\n");
     }
     profile
+}
+
+/// Builds a `tokio::process::Command` confined by macOS Seatbelt (`sandbox-exec`) when available so
+/// writes outside `workspace_root` and reads of sensitive credentials fail at the OS kernel level.
+pub fn sandboxed_command_async(
+    workspace_root: &Path,
+    program: &str,
+    args: &[&str],
+    allow_network: bool,
+) -> tokio::process::Command {
+    if cfg!(target_os = "macos") && Path::new("/usr/bin/sandbox-exec").is_file() {
+        let profile = build_macos_seatbelt_profile(Some(workspace_root), allow_network);
+        let mut cmd = tokio::process::Command::new("/usr/bin/sandbox-exec");
+        cmd.arg("-p").arg(profile).arg(program).args(args);
+        cmd
+    } else {
+        let mut cmd = tokio::process::Command::new(program);
+        cmd.args(args);
+        cmd
+    }
+}
+
+/// Synchronous `std::process::Command` confined identically to `sandboxed_command_async`.
+pub fn sandboxed_command_std(
+    workspace_root: &Path,
+    program: &str,
+    args: &[&str],
+    allow_network: bool,
+) -> std::process::Command {
+    if cfg!(target_os = "macos") && Path::new("/usr/bin/sandbox-exec").is_file() {
+        let profile = build_macos_seatbelt_profile(Some(workspace_root), allow_network);
+        let mut cmd = std::process::Command::new("/usr/bin/sandbox-exec");
+        cmd.arg("-p").arg(profile).arg(program).args(args);
+        cmd
+    } else {
+        let mut cmd = std::process::Command::new(program);
+        cmd.args(args);
+        cmd
+    }
 }
 
 /// Generates Linux Bubblewrap (`bwrap`) sandbox args pinning read-only host mounts and network unsharing.

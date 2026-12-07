@@ -15,13 +15,32 @@ use ratatui::{
 use soteria_providers::{DiscoveredModel, ModelCategory, ReasoningSupportStatus};
 use soteria_runtime::RuntimeSession;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CatalogFilter {
+    Category(ModelCategory),
+    Reasoning,
+    Vision,
+    Tools,
+}
+
+impl CatalogFilter {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Category(cat) => cat.label(),
+            Self::Reasoning => "reasoning",
+            Self::Vision => "vision",
+            Self::Tools => "tools",
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct ModelPicker {
     pub models: Vec<DiscoveredModel>,
     pub query: String,
     pub selected: usize,
     pub status: String,
-    pub category_filter: Option<ModelCategory>,
+    pub category_filter: Option<CatalogFilter>,
 }
 
 impl ModelPicker {
@@ -30,19 +49,39 @@ impl ModelPicker {
         self.models
             .iter()
             .filter(|m| {
-                self.category_filter.is_none_or(|cat| m.category == cat)
+                let filter_ok = match self.category_filter {
+                    None => true,
+                    Some(CatalogFilter::Category(cat)) => m.category == cat,
+                    Some(CatalogFilter::Reasoning) => {
+                        m.capabilities.reasoning == Some(true)
+                            || matches!(m.reasoning_support, ReasoningSupportStatus::Supported)
+                    }
+                    Some(CatalogFilter::Vision) => m.capabilities.vision == Some(true),
+                    Some(CatalogFilter::Tools) => m.capabilities.tools == Some(true),
+                };
+                filter_ok
                     && (query.is_empty()
                         || m.id.to_lowercase().contains(&query)
-                        || m.category.label().contains(&query))
+                        || m.category.label().contains(&query)
+                        || m.capabilities.badges().iter().any(|b| b.contains(&query)))
             })
             .collect()
     }
 
     pub fn cycle_category_filter(&mut self) {
+        use CatalogFilter::*;
+        use ModelCategory::*;
         self.category_filter = match self.category_filter {
-            None => Some(ModelCategory::Chat),
-            Some(ModelCategory::Chat) => Some(ModelCategory::Embedding),
-            Some(ModelCategory::Embedding) => Some(ModelCategory::Unknown),
+            None => Some(Category(Chat)),
+            Some(Category(Chat)) => Some(Reasoning),
+            Some(Reasoning) => Some(Vision),
+            Some(Vision) => Some(Tools),
+            Some(Tools) => Some(Category(Embedding)),
+            Some(Category(Embedding)) => Some(Category(Rerank)),
+            Some(Category(Rerank)) => Some(Category(Image)),
+            Some(Category(Image)) => Some(Category(Video)),
+            Some(Category(Video)) => Some(Category(Safety)),
+            Some(Category(Safety)) => Some(Category(Unknown)),
             Some(_) => None,
         };
         self.selected = 0;
@@ -69,6 +108,7 @@ pub fn activate(state: &mut AppStateSnapshot, session: &RuntimeSession, model: &
             state.model_label = Some(model.clone());
             state.reasoning = session.reasoning_capability();
             state.reasoning_status = session.reasoning_support_status();
+            state.effort_label = session.effort_status_label();
             state.last_tokens = None;
             state.transcript.push(TranscriptItem::SystemNotice {
                 text: format!("Selected model {model}"),
@@ -207,7 +247,8 @@ pub fn render(
     let height = usize::from(rows[1].height).max(1);
     let start = (picker.selected + 1).saturating_sub(height);
     let mut list_lines = Vec::new();
-    let id_col_w = rows[1].width.saturating_sub(32).max(16) as usize;
+    // Reserve: 2 (marker) + 1 + 15 (category+badges) + 1 + 16 (reason status) = 35 cols.
+    let id_col_w = rows[1].width.saturating_sub(36).max(16) as usize;
 
     for (idx, model) in models.iter().enumerate().skip(start).take(height) {
         let sel = idx == picker.selected;
@@ -227,10 +268,10 @@ pub fn render(
             _ => theme.accent,
         };
         let reason_txt = match model.reasoning_support {
-            ReasoningSupportStatus::Supported => "reasoning:yes",
-            ReasoningSupportStatus::Unsupported => "reasoning:no",
-            ReasoningSupportStatus::ProviderControlled => "reasoning:provider",
-            ReasoningSupportStatus::Unknown => "reasoning:unknown",
+            ReasoningSupportStatus::Supported => "reason:yes",
+            ReasoningSupportStatus::Unsupported => "reason:no",
+            ReasoningSupportStatus::ProviderControlled => "reason:provider",
+            ReasoningSupportStatus::Unknown => "reason:unknown",
         };
         let reason_col = match model.reasoning_support {
             ReasoningSupportStatus::Supported => theme.success,
@@ -243,6 +284,12 @@ pub fn render(
             .push((Rect::new(rows[1].x, row_y, rows[1].width, 1), idx));
 
         let truncated_id = crate::render::truncate_chars(&model.id, id_col_w);
+        let cap_badges = model.capabilities.badges().join(",");
+        let cat_display = if cap_badges.is_empty() {
+            model.category.label().to_string()
+        } else {
+            format!("{}:{}", model.category.label(), cap_badges)
+        };
         list_lines.push(Line::from(vec![
             Span::styled(
                 format!("{marker} "),
@@ -257,11 +304,11 @@ pub fn render(
                 Style::default().bg(bg).fg(theme.fg),
             ),
             Span::styled(
-                format!(" {:<7}", model.category.label()),
+                format!(" {:<15}", crate::render::truncate_chars(&cat_display, 15)),
                 Style::default().bg(bg).fg(cat_col),
             ),
             Span::styled(
-                format!(" {reason_txt:<18}"),
+                format!(" {reason_txt:<16}"),
                 Style::default().bg(bg).fg(reason_col),
             ),
         ]));

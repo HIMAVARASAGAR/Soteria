@@ -116,9 +116,16 @@ async fn main() -> Result<()> {
         (TrustMode::UntrustedReadOnly, true)
     };
 
+    let is_slash_print = cli
+        .print
+        .as_deref()
+        .is_some_and(|s| s.trim_start().starts_with('/'));
     let mut startup_notice = None;
-    let saved =
-        soteria_runtime::profiles::saved_provider(&storage, cli.resume.as_deref().unwrap_or(""));
+    let saved = if is_slash_print {
+        Ok(None)
+    } else {
+        soteria_runtime::profiles::saved_provider(&storage, cli.resume.as_deref().unwrap_or(""))
+    };
     let provider: Option<Arc<dyn ProviderAdapter>> = match saved {
         Ok(Some(adapter)) => adapter,
         Ok(None) => ResolvedProviderConfig::from_env()

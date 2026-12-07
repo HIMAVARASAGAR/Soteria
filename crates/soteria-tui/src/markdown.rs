@@ -498,7 +498,13 @@ pub fn render_markdown_lines(
                     if let Some(url) = link_dest.take()
                         && !url.is_empty()
                     {
-                        cur_spans.push(Span::styled(format!(" ({url})"), theme.muted_style()));
+                        let last_text = cur_spans
+                            .last()
+                            .map(|s| s.content.as_ref().trim())
+                            .unwrap_or("");
+                        if last_text != url.trim() {
+                            cur_spans.push(Span::styled(format!(" ({url})"), theme.muted_style()));
+                        }
                     }
                 }
                 TagEnd::TableCell => {

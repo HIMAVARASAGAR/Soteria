@@ -90,28 +90,126 @@ pub fn render_active_overlay(
     hits: &mut HitRegions,
 ) {
     match &state.modal {
-        ModalState::EffortPicker { choices, selected } => {
+        ModalState::EffortPicker {
+            choices,
+            selected,
+            wire_override,
+            wire_selected,
+            editing_wire,
+        } => {
             let inner = overlay_frame(
                 frame,
                 area,
-                "Reasoning effort · ↑↓ choose · Enter apply",
-                60,
-                12,
+                "Reasoning Effort (/effort) · Tab switch section · Enter apply · Esc close",
+                78,
+                20,
                 theme,
             );
-            let lines = choices
-                .iter()
-                .enumerate()
-                .take(inner.height.into())
-                .map(|(i, v)| {
-                    hits.modal_buttons
-                        .push((Rect::new(inner.x, inner.y + i as u16, inner.width, 1), i));
-                    Line::from(format!("{} {v}", if i == *selected { "›" } else { " " }))
-                })
-                .collect::<Vec<_>>();
-            frame.render_widget(Paragraph::new(lines).style(theme.surface_style()), inner);
+            let mut lines = vec![
+                Line::from(vec![
+                    Span::styled("Model: ", theme.muted_style()),
+                    Span::styled(
+                        state.model_label.as_deref().unwrap_or("none").to_string(),
+                        Style::default().bg(theme.surface).fg(theme.accent),
+                    ),
+                    Span::styled("   Active: ", theme.muted_style()),
+                    Span::styled(
+                        state.effort_label.clone(),
+                        Style::default()
+                            .bg(theme.surface)
+                            .fg(theme.fg)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                ]),
+                Line::from(vec![
+                    Span::styled("Status: ", theme.muted_style()),
+                    Span::styled(
+                        state.reasoning_status.label().to_string(),
+                        theme.muted_style(),
+                    ),
+                    Span::styled("   Route wire: ", theme.muted_style()),
+                    Span::styled(
+                        wire_override.label().to_string(),
+                        Style::default().bg(theme.surface).fg(theme.warning),
+                    ),
+                ]),
+                Line::from(""),
+            ];
+
+            if *editing_wire {
+                lines.push(Line::from(Span::styled(
+                    "Select route reasoning wire override (for custom/unknown endpoints):",
+                    Style::default().bg(theme.surface).fg(theme.accent),
+                )));
+                for (i, mode) in soteria_providers::ReasoningWireOverride::ALL
+                    .iter()
+                    .enumerate()
+                {
+                    let row_y = inner.y + lines.len() as u16;
+                    if row_y < inner.y + inner.height {
+                        hits.modal_buttons
+                            .push((Rect::new(inner.x, row_y, inner.width, 1), i));
+                    }
+                    let sel = i == *wire_selected;
+                    lines.push(
+                        Line::from(format!(
+                            "{} {:<20} {}",
+                            if sel { "›" } else { " " },
+                            mode.as_str(),
+                            mode.label()
+                        ))
+                        .style(if sel {
+                            Style::default().bg(theme.selection).fg(theme.fg)
+                        } else {
+                            theme.surface_style()
+                        }),
+                    );
+                }
+            } else if choices.is_empty() {
+                lines.push(Line::from(Span::styled(
+                    "No automatic reasoning controls for this model/route. Press Tab to configure a custom route wire override.",
+                    Style::default().bg(theme.surface).fg(theme.warning),
+                )));
+            } else {
+                lines.push(Line::from(Span::styled(
+                    "Effort levels (Tab to edit custom route wire mode):",
+                    Style::default().bg(theme.surface).fg(theme.accent),
+                )));
+                for (i, v) in choices.iter().enumerate() {
+                    let row_y = inner.y + lines.len() as u16;
+                    if row_y < inner.y + inner.height {
+                        hits.modal_buttons
+                            .push((Rect::new(inner.x, row_y, inner.width, 1), i));
+                    }
+                    let sel = i == *selected;
+                    let note = state.reasoning.display_for(v);
+                    let suffix = if note == *v {
+                        String::new()
+                    } else {
+                        format!("  ({note})")
+                    };
+                    lines.push(
+                        Line::from(format!("{} {v}{suffix}", if sel { "›" } else { " " })).style(
+                            if sel {
+                                Style::default().bg(theme.selection).fg(theme.fg)
+                            } else {
+                                theme.surface_style()
+                            },
+                        ),
+                    );
+                }
+            }
+            frame.render_widget(
+                Paragraph::new(Text::from(lines))
+                    .style(theme.surface_style())
+                    .wrap(Wrap { trim: false }),
+                inner,
+            );
         }
         ModalState::Providers(manager) => manager.render(frame, area, theme, hits),
+        ModalState::Management(modal) => {
+            crate::management::render(frame, area, modal, state, theme, hits)
+        }
         ModalState::ModelPicker(picker) => {
             crate::model_picker::render(frame, area, picker, state, theme, hits)
         }

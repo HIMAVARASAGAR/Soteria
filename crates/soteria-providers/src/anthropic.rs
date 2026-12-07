@@ -158,8 +158,13 @@ impl AnthropicAdapter {
                 .collect();
             payload["tools"] = json!(tools);
         }
-        crate::ReasoningCapability::for_model(self.kind(), self.endpoint(), &req.model)
-            .apply_anthropic(req.reasoning, &mut payload);
+        crate::ReasoningCapability::for_model_with_override(
+            self.kind(),
+            self.endpoint(),
+            &req.model,
+            req.reasoning_override.unwrap_or_default(),
+        )
+        .apply_anthropic(req.reasoning, &mut payload);
         payload
     }
 }

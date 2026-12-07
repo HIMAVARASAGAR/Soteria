@@ -131,6 +131,7 @@ fn render_header(
         ModalState::DiffReview { .. } => "Diff Review",
         ModalState::EffortPicker { .. } => "Reasoning effort",
         ModalState::Providers(_) => "Providers",
+        ModalState::Management(m) => m.tab.title(),
         ModalState::ModelPicker(_) => "Models",
         ModalState::HelpDrawer { .. } => "Help",
         ModalState::None => {
@@ -509,8 +510,8 @@ fn render_footer(
     let mut left_spans = vec![
         Span::styled(model_info, theme.muted_style()),
         Span::styled(
-            format!(" · {}", state.reasoning_status.label()),
-            theme.muted_style(),
+            format!(" · {}", state.effort_label),
+            Style::default().bg(theme.bg).fg(theme.accent),
         ),
         Span::styled(format!(" · {}", state.theme.name), theme.muted_style()),
     ];

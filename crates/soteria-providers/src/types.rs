@@ -283,6 +283,7 @@ pub struct ProviderChatRequest {
     pub tools: Vec<ProviderToolSpec>,
     pub max_tokens: Option<u32>,
     pub reasoning: crate::Reasoning,
+    pub reasoning_override: Option<crate::ReasoningWireOverride>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -414,6 +415,7 @@ pub trait ProviderAdapter: Send + Sync {
                 id,
                 provider: self.kind(),
                 category: crate::ModelCategory::Unknown,
+                capabilities: crate::ModelCapabilities::default(),
                 context_window: None,
                 metadata_source: "list_models",
             })

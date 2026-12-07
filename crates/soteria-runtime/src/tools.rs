@@ -9,9 +9,11 @@ use similar::{ChangeTag, TextDiff};
 use soteria_core::redaction::{redact_secrets, sanitize_terminal_text};
 use soteria_core::workbench::FileOperation;
 use soteria_providers::ProviderToolSpec;
-use soteria_security::trust::ensure_contained_path;
+use soteria_security::sandbox::sandboxed_command_async;
+use soteria_security::trust::{
+    ensure_contained_path, is_sensitive_credential_path, resolve_read_only_path,
+};
 use std::path::{Path, PathBuf};
-use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 
 #[derive(Debug, Clone)]
@@ -194,12 +196,13 @@ impl RuntimeTool for ReadFileTool {
                 "Missing file_path".into(),
             );
         };
-        let resolved = match ensure_contained_path(workspace_root, Path::new(raw_path)) {
-            Ok(p) => p,
-            Err(e) => {
-                return err_res(e.to_string(), "Path blocked".into());
-            }
-        };
+        let (resolved, _inside_ws) =
+            match resolve_read_only_path(workspace_root, Path::new(raw_path)) {
+                Ok(p) => p,
+                Err(e) => {
+                    return err_res(e.to_string(), "Path blocked".into());
+                }
+            };
         match tokio::fs::read_to_string(&resolved).await {
             Ok(content) => {
                 let offset = input
@@ -283,6 +286,9 @@ impl RuntimeTool for GlobTool {
             .flatten()
         {
             if entry.file_type().is_some_and(|ft| ft.is_file())
+                && let Ok(canon_entry) = std::fs::canonicalize(entry.path())
+                && canon_entry.starts_with(&canon_root)
+                && !is_sensitive_credential_path(workspace_root, &canon_entry)
                 && let Ok(rel) = entry.path().strip_prefix(&canon_root)
                 && glob.is_match(rel)
             {
@@ -416,11 +422,9 @@ impl RuntimeTool for BashTool {
             return err_res("Missing `command`".into(), "Missing command".into());
         };
 
-        let mut cmd = Command::new("/bin/sh");
+        let mut cmd = sandboxed_command_async(workspace_root, "/bin/sh", &["-c", command], true);
         cmd.env_clear()
             .envs(soteria_security::child_env::child_environment())
-            .arg("-c")
-            .arg(command)
             .current_dir(workspace_root);
         cmd.kill_on_drop(true);
 
@@ -578,13 +582,20 @@ impl RuntimeTool for GrepTool {
                 return err_res(format!("Invalid regex: {e}"), "Invalid regex".into());
             }
         };
+        let canon_root =
+            std::fs::canonicalize(workspace_root).unwrap_or_else(|_| workspace_root.to_path_buf());
         let mut hits = Vec::new();
-        for entry in ignore::WalkBuilder::new(workspace_root)
+        for entry in ignore::WalkBuilder::new(&canon_root)
             .hidden(false)
             .build()
             .flatten()
         {
             if !entry.file_type().is_some_and(|ft| ft.is_file()) {
+                continue;
+            }
+            if entry.path().canonicalize().is_ok_and(|c| {
+                !c.starts_with(&canon_root) || is_sensitive_credential_path(workspace_root, &c)
+            }) {
                 continue;
             }
             if entry.metadata().is_ok_and(|m| m.len() > 512 * 1024) {
@@ -614,5 +625,85 @@ impl RuntimeTool for GrepTool {
         let count = hits.len();
         let output = bound_tool_output(&sanitize_terminal_text(&hits.join("\n")), 24 * 1024);
         ok_res(output, format!("{count} matches"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn enforces_outside_workspace_write_and_credential_denials() {
+        let base = std::env::temp_dir().join(format!("soteria-tools-sec-{}", uuid::Uuid::new_v4()));
+        let ws = base.join("ws");
+        let outside = base.join("outside.txt");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(&outside, "safe-read-content").unwrap();
+
+        // Direct Write & Edit outside workspace fail containment
+        let w = WriteFileTool
+            .execute(
+                &ws,
+                &json!({"file_path": outside.to_string_lossy(), "content": "hacked"}),
+                CancellationToken::new(),
+            )
+            .await;
+        assert!(w.is_error);
+        let ed = EditFileTool
+            .execute(
+                &ws,
+                &json!({"file_path": outside.to_string_lossy(), "old_string": "safe", "new_string": "evil"}),
+                CancellationToken::new(),
+            )
+            .await;
+        assert!(ed.is_error);
+        assert_eq!(
+            std::fs::read_to_string(&outside).unwrap(),
+            "safe-read-content"
+        );
+
+        // Bash write outside workspace fails under macOS Seatbelt
+        #[cfg(target_os = "macos")]
+        if Path::new("/usr/bin/sandbox-exec").is_file() {
+            let cmd_str = format!("echo evil > {}", outside.display());
+            let b = BashTool
+                .execute(&ws, &json!({"command": cmd_str}), CancellationToken::new())
+                .await;
+            assert!(
+                b.is_error,
+                "Seatbelt must reject outside write: {}",
+                b.output
+            );
+            assert_eq!(
+                std::fs::read_to_string(&outside).unwrap(),
+                "safe-read-content"
+            );
+        }
+
+        // Read on safe non-credential outside file works read-only (policy gates via NeedsApproval in session)
+        let r = ReadFileTool
+            .execute(
+                &ws,
+                &json!({"file_path": outside.to_string_lossy()}),
+                CancellationToken::new(),
+            )
+            .await;
+        assert!(!r.is_error);
+        assert!(r.output.contains("safe-read-content"));
+
+        // Read on credential file fails strictly even with Read tool
+        let cred = base.join("id_ed25519");
+        std::fs::write(&cred, "PRIVATE KEY").unwrap();
+        let cr = ReadFileTool
+            .execute(
+                &ws,
+                &json!({"file_path": cred.to_string_lossy()}),
+                CancellationToken::new(),
+            )
+            .await;
+        assert!(cr.is_error);
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

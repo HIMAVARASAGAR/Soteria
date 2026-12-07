@@ -269,9 +269,16 @@ fn credential(db: &StorageDb, p: &ProviderProfile, r: &Route) -> Result<Option<S
                     "Soteria Provider",
                     &account(db, p)?,
                 )
-                .map_err(
-                    |_| "Provider credential unavailable. Edit the profile to authenticate.",
-                )?;
+                .map_err(|err| {
+                    let code = err.code();
+                    if matches!(code, -128 | -25293 | -25308) {
+                        format!(
+                            "macOS Keychain authorization denied or binary signature changed after rebuild (err {code}). Re-launch and choose 'Always Allow', re-save key in /provider, or use environment credential."
+                        )
+                    } else {
+                        "Provider credential unavailable in Keychain. Edit the profile in /provider to authenticate.".to_string()
+                    }
+                })?;
                 String::from_utf8(key)
                     .map(Some)
                     .map_err(|_| "Invalid provider credential.".into())

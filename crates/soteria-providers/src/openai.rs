@@ -157,11 +157,15 @@ impl OpenAiCompatibleAdapter {
                 .collect();
             payload["tools"] = Value::Array(tools);
         }
-        let controls =
-            crate::ReasoningCapability::for_model(self.kind(), self.endpoint(), &req.model);
+        let controls = crate::ReasoningCapability::for_model_with_override(
+            self.kind(),
+            self.endpoint(),
+            &req.model,
+            req.reasoning_override.unwrap_or_default(),
+        );
         controls.apply(req.reasoning, &mut payload);
         if let Some(max_toks) = req.max_tokens {
-            let field = if matches!(controls, crate::ReasoningCapability::Effort(_)) {
+            let field = if controls.uses_max_completion_tokens() {
                 "max_completion_tokens"
             } else {
                 "max_tokens"
@@ -517,6 +521,7 @@ mod reasoning_contract {
             tools: vec![],
             max_tokens: Some(4096),
             reasoning: Reasoning::Effort("high"),
+            reasoning_override: None,
         };
         let body = adapter.build_payload(&req);
         assert_eq!(body["reasoning_effort"], "high");

@@ -628,6 +628,12 @@ pub enum RuntimeEvent {
         tool_name: String,
         tool_use_id: String,
     },
+    ToolProgress {
+        session_id: String,
+        tool_use_id: String,
+        summary: String,
+        detail_line: Option<String>,
+    },
     ToolCompleted {
         session_id: String,
         tool_use_id: String,

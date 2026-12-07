@@ -165,8 +165,13 @@ impl GeminiAdapter {
                 "maxOutputTokens": req.max_tokens.unwrap_or(4096),
             }
         });
-        crate::ReasoningCapability::for_model(self.kind(), self.endpoint(), &req.model)
-            .apply(req.reasoning, &mut payload);
+        crate::ReasoningCapability::for_model_with_override(
+            self.kind(),
+            self.endpoint(),
+            &req.model,
+            req.reasoning_override.unwrap_or_default(),
+        )
+        .apply(req.reasoning, &mut payload);
         if !system_texts.is_empty() {
             payload["systemInstruction"] = json!({
                 "parts": [{ "text": system_texts.join("\n\n") }]
@@ -417,6 +422,7 @@ mod reasoning_contract {
             tools: vec![],
             max_tokens: Some(4096),
             reasoning: Reasoning::Default,
+            reasoning_override: None,
         };
         let cap = ReasoningCapability::for_model(adapter.kind(), adapter.endpoint(), &req.model);
         assert!(cap.parse("511").is_err());

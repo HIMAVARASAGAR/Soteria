@@ -161,7 +161,8 @@ def run():
             tui.input(b"/effort\r", b"Reasoning effort")
             tui.input(b"\x1b[B\r", b"Reasoning for o3: low")
             tui.input(b"/model gpt-4o\r", b"Selected model")
-            tui.input(b"/effort status\r", b"unavailable for the selected provider")
+            tui.input(b"/effort status\r", b"Reasoning for gpt-4o:")
+            tui.input(b"/thinking status\r", b"unavailable for the selected provider")
         with sqlite3.connect(root / "config/soteria.db") as db:
             assert db.execute("SELECT count(*) FROM provider_profiles").fetchone() == (0,)
             assert db.execute("SELECT count(*) FROM messages").fetchone() == (1,)

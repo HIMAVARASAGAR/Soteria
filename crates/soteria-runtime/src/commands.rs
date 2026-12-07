@@ -59,7 +59,6 @@ pub struct CommandSpec {
 impl CommandSpec {
     pub fn available(&self, capability: ReasoningCapability) -> bool {
         match self.id {
-            CommandId::Effort => matches!(capability, ReasoningCapability::Effort(_)),
             CommandId::Thinking => matches!(capability, ReasoningCapability::Budget { .. }),
             _ => true,
         }
