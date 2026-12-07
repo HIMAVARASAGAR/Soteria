@@ -57,7 +57,9 @@ impl StdioMcpClient {
         env: &HashMap<String, String>,
     ) -> Result<Self, String> {
         let mut cmd = Command::new(command);
-        cmd.args(args)
+        cmd.env_clear()
+            .envs(soteria_security::child_env::child_environment())
+            .args(args)
             .envs(env)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

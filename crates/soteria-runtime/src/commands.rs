@@ -13,6 +13,7 @@ pub enum CommandId {
     Commands,
     Resume,
     ReadOnly,
+    Security,
     Details,
     Clear,
     Exit,
@@ -29,6 +30,14 @@ pub struct CommandSpec {
 }
 
 pub const COMMANDS: &[CommandSpec] = &[
+    CommandSpec {
+        id: CommandId::Security,
+        slash: "/security",
+        aliases: &[],
+        arguments: "[trust|revoke]",
+        label: "Inspect or change workspace trust",
+        category: "Security",
+    },
     CommandSpec {
         id: CommandId::Context,
         slash: "/context",

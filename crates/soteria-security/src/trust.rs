@@ -137,7 +137,9 @@ pub fn ensure_contained_path(
         // Walk up to deepest existing ancestor so symlinks in parent dirs are still caught.
         let mut cursor = joined.as_path();
         let mut remainder: Vec<std::ffi::OsString> = Vec::new();
-        while !cursor.exists() {
+        while std::fs::symlink_metadata(cursor)
+            .is_err_and(|err| err.kind() == std::io::ErrorKind::NotFound)
+        {
             if let Some(name) = cursor.file_name() {
                 remainder.push(name.to_os_string());
                 cursor = cursor.parent().ok_or_else(|| {
@@ -186,6 +188,18 @@ mod tests {
             ToolAuthorization::Allow
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dangling_symlinks_cannot_authorize_new_file_targets() {
+        let base = std::env::temp_dir().join(format!("soteria-dangling-{}", std::process::id()));
+        let ws = base.join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        std::os::unix::fs::symlink(base.join("missing"), ws.join("link")).unwrap();
+        assert!(ensure_contained_path(&ws, Path::new("link")).is_err());
+        assert!(ensure_contained_path(&ws, Path::new("link/file")).is_err());
+        fs::remove_dir_all(base).unwrap();
     }
 
     #[cfg(unix)]

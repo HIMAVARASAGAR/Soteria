@@ -44,6 +44,8 @@ pub fn create_worktree(repo_root: &Path, slug: &str) -> Result<WorktreeHandle, S
     }
     let branch = format!("worktree-{slug}");
     let out = Command::new("git")
+        .env_clear()
+        .envs(soteria_security::child_env::child_environment())
         .args([
             "worktree",
             "add",
@@ -67,6 +69,8 @@ pub fn create_worktree(repo_root: &Path, slug: &str) -> Result<WorktreeHandle, S
 
 pub fn remove_worktree(repo_root: &Path, handle: &WorktreeHandle) -> Result<(), String> {
     let out = Command::new("git")
+        .env_clear()
+        .envs(soteria_security::child_env::child_environment())
         .args([
             "worktree",
             "remove",
@@ -80,6 +84,8 @@ pub fn remove_worktree(repo_root: &Path, handle: &WorktreeHandle) -> Result<(), 
         return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
     }
     let _ = Command::new("git")
+        .env_clear()
+        .envs(soteria_security::child_env::child_environment())
         .args(["branch", "-D", &handle.branch])
         .current_dir(repo_root)
         .output();

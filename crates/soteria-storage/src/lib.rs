@@ -1,6 +1,7 @@
 //! Persistent SQLite store for sessions, messages, semantic events, FTS5 memory, and config/theme preferences.
 
 pub mod memory;
+mod workspace_trust;
 
 pub use memory::{
     MemoryCategory, MemoryIngestItem, MemoryStats, RetrievedMemoryHit, VirtualConversationMemory,
@@ -102,7 +103,11 @@ pub struct StorageDb {
 impl StorageDb {
     pub fn open_in_dir(config_dir: impl AsRef<Path>) -> Result<Self, StorageError> {
         let dir = config_dir.as_ref().to_path_buf();
-        std::fs::create_dir_all(&dir)?;
+        let mut builder = std::fs::DirBuilder::new();
+        builder.recursive(true);
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+        builder.create(&dir)?;
         let db_path = dir.join("soteria.db");
         let conn = Connection::open(&db_path)?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
@@ -128,6 +133,12 @@ impl StorageDb {
     fn init_schema(conn: &Connection) -> Result<(), StorageError> {
         conn.execute_batch(
             "
+            CREATE TABLE IF NOT EXISTS workspace_decisions (
+                path BLOB PRIMARY KEY,
+                identity TEXT NOT NULL,
+                trusted INTEGER NOT NULL CHECK (trusted IN (0, 1))
+            );
+
             CREATE TABLE IF NOT EXISTS sessions (
                 id TEXT PRIMARY KEY,
                 cwd TEXT NOT NULL,

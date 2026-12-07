@@ -116,6 +116,7 @@ impl HitRegions {
 
 pub struct AppStateSnapshot {
     pub theme: RatatuiTheme,
+    pub force_read_only: bool,
     pub trust_mode: TrustMode,
     pub workspace_name: String,
     pub cwd_display: String,
@@ -163,6 +164,7 @@ fn conversation_transcript(session: &RuntimeSession) -> Vec<TranscriptItem> {
 
 pub struct RunTuiOptions {
     pub initial_palette: SoteriaPaletteId,
+    pub force_read_only: bool,
     pub show_trust_dialog: bool,
     pub mouse_enabled: bool,
 }
@@ -188,6 +190,7 @@ pub async fn run_interactive_tui(
 
     let mut state = AppStateSnapshot {
         theme: RatatuiTheme::from_palette(opts.initial_palette, no_color),
+        force_read_only: opts.force_read_only,
         trust_mode: session.trust_mode(),
         workspace_name,
         cwd_display: cwd_str,
@@ -818,27 +821,30 @@ fn activate_trust_choice(
     session: &RuntimeSession,
     idx: usize,
 ) -> bool {
-    match idx {
-        0 => {
-            session.set_trust_mode(TrustMode::ReadOnly);
-            state.trust_mode = TrustMode::ReadOnly;
-            state.modal = ModalState::None;
-            false
-        }
-        1 => {
-            session.set_trust_mode(TrustMode::Trusted);
-            state.trust_mode = TrustMode::Trusted;
-            if let Ok(mut prefs) = session.storage().load_preferences() {
-                prefs
-                    .trusted_workspaces
-                    .insert(session.cwd.display().to_string(), true);
-                let _ = session.storage().save_preferences(&prefs);
-            }
-            state.modal = ModalState::None;
-            false
-        }
-        _ => true,
+    if idx >= 2 {
+        return true;
     }
+    let trusted = idx == 1 && !state.force_read_only;
+    let mode = if trusted {
+        TrustMode::Trusted
+    } else {
+        TrustMode::ReadOnly
+    };
+    session.set_trust_mode(mode);
+    state.trust_mode = mode;
+    state.modal = ModalState::None;
+    match session.storage().remember_workspace(&session.cwd, trusted) {
+        Ok(true) => {}
+        Ok(false) => state.transcript.push(TranscriptItem::SystemNotice {
+            text: "Workspace decision applies to this session only.".into(),
+            is_error: false,
+        }),
+        Err(e) => state.transcript.push(TranscriptItem::SystemNotice {
+            text: format!("Could not persist workspace decision: {e}"),
+            is_error: true,
+        }),
+    }
+    false
 }
 
 fn handle_composer_submit(
@@ -867,6 +873,45 @@ fn handle_composer_submit(
             CommandId::Details => {
                 state.expand_details = !state.expand_details;
             }
+            CommandId::Security => match args {
+                "" => {
+                    let text = format!(
+                        "Workspace access: {:?}. Use /security revoke to forget this workspace, or /security trust to review access.",
+                        session.trust_mode()
+                    );
+                    state.transcript.push(TranscriptItem::SystemNotice {
+                        text,
+                        is_error: false,
+                    });
+                }
+                "trust" if !state.force_read_only => {
+                    state.modal = ModalState::TrustDialog { selected_idx: 0 }
+                }
+                "trust" => state.transcript.push(TranscriptItem::SystemNotice {
+                    text: "This session was launched with --trust-read-only.".into(),
+                    is_error: true,
+                }),
+                "revoke" => {
+                    session.set_trust_mode(TrustMode::ReadOnly);
+                    state.trust_mode = TrustMode::ReadOnly;
+                    match session.storage().forget_workspace(&session.cwd) {
+                        Ok(()) => state.transcript.push(TranscriptItem::SystemNotice {
+                            text: "Workspace trust revoked.".into(),
+                            is_error: false,
+                        }),
+                        Err(e) => state.transcript.push(TranscriptItem::SystemNotice {
+                            text: format!(
+                                "Current session restricted. Could not remove saved trust: {e}"
+                            ),
+                            is_error: true,
+                        }),
+                    }
+                }
+                _ => state.transcript.push(TranscriptItem::SystemNotice {
+                    text: "Usage: /security [trust|revoke]".into(),
+                    is_error: true,
+                }),
+            },
             CommandId::ReadOnly => {
                 let next = TrustMode::ReadOnly;
                 session.set_trust_mode(next);
@@ -1010,6 +1055,8 @@ fn handle_composer_submit(
             return false;
         }
         let out = std::process::Command::new("/bin/sh")
+            .env_clear()
+            .envs(soteria_security::child_env::child_environment())
             .args(["-c", trimmed])
             .current_dir(&session.cwd)
             .output();
@@ -1058,6 +1105,8 @@ fn handle_composer_submit(
 
 fn detect_git_branch(cwd: &std::path::Path) -> Option<String> {
     let out = std::process::Command::new("git")
+        .env_clear()
+        .envs(soteria_security::child_env::child_environment())
         .args(["rev-parse", "--abbrev-ref", "HEAD"])
         .current_dir(cwd)
         .output()

@@ -711,7 +711,6 @@ fn render_config_drawer(
     );
     let entries = [
         ("theme", state.theme.name.clone()),
-        ("trust_mode", format!("{:?}", state.trust_mode)),
         (
             "provider",
             state

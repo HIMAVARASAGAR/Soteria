@@ -11,7 +11,6 @@ use ratatui::{
     widgets::{Block, BorderType, Borders, Clear, Padding, Paragraph, Wrap},
 };
 use soteria_core::{APP_NAME, APP_TAGLINE, APP_VERSION};
-use soteria_security::trust::TrustMode;
 
 pub fn render_app(frame: &mut Frame<'_>, state: &AppStateSnapshot, hits: &mut HitRegions) {
     hits.clear();
@@ -91,26 +90,16 @@ fn render_header(
         }
     };
 
-    let trust_badge = match state.trust_mode {
-        TrustMode::UntrustedReadOnly => Some((" [untrusted]", theme.warning)),
-        TrustMode::ReadOnly => Some((" [read-only]", theme.warning)),
-        TrustMode::Trusted => None,
-    };
-
     let right = match &state.branch {
         Some(b) if area.width >= 76 => format!("{} · {b}", state.workspace_name),
         _ => state.workspace_name.clone(),
     };
 
-    let mut left_spans = vec![
+    let left_spans = vec![
         Span::styled(format!(" {APP_NAME}"), theme.accent_bold()),
         Span::styled(" / ", theme.muted_style()),
         Span::styled(breadcrumb, Style::default().bg(theme.bg).fg(theme.fg)),
     ];
-    if let Some((badge, col)) = trust_badge {
-        left_spans.push(Span::styled(badge, Style::default().bg(theme.bg).fg(col)));
-    }
-
     let header_cols = Layout::default()
         .direction(Direction::Horizontal)
         .constraints([
@@ -168,15 +157,7 @@ fn render_welcome(
         return;
     }
 
-    let trust_desc = match state.trust_mode {
-        TrustMode::Trusted => "trusted workspace",
-        TrustMode::ReadOnly => "read-only inspection",
-        TrustMode::UntrustedReadOnly => "untrusted workspace",
-    };
-    let branch_line = match &state.branch {
-        Some(b) => format!("{b} · {trust_desc}"),
-        None => trust_desc.to_string(),
-    };
+    let branch_line = state.branch.clone().unwrap_or_default();
     let model_line = match (&state.provider_label, &state.model_label) {
         (Some(p), Some(m)) => format!("{m} · {p}"),
         _ => "Deterministic only · No model configured".into(),
@@ -569,21 +550,11 @@ fn render_footer(
         return;
     }
 
-    let (auth_label, auth_color) = match state.trust_mode {
-        TrustMode::Trusted => ("• HOST", theme.success),
-        TrustMode::ReadOnly => ("• HOST · read-only", theme.warning),
-        TrustMode::UntrustedReadOnly => ("• Authority not granted", theme.warning),
-    };
     let model_info = match &state.model_label {
         Some(m) => m.clone(),
         None => "deterministic local".into(),
     };
     let mut left_spans = vec![
-        Span::styled(
-            format!(" {auth_label}"),
-            Style::default().bg(theme.bg).fg(auth_color),
-        ),
-        Span::styled(" · ", theme.muted_style()),
         Span::styled(model_info, theme.muted_style()),
         Span::styled(format!(" · {}", state.theme.name), theme.muted_style()),
     ];
@@ -718,7 +689,7 @@ fn render_trust_modal(
         rows[0],
     );
 
-    let buttons = ["Continue read-only", "Configure trust", "Cancel"];
+    let buttons = ["Continue read-only", "Trust workspace", "Cancel"];
     let mut x_cursor = rows[1].x;
     for (idx, label) in buttons.iter().enumerate() {
         let active = idx == selected_idx;

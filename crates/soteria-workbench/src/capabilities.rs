@@ -91,6 +91,8 @@ pub fn probe_host_capabilities() -> HostCapabilityReport {
 
     let container_ready = container_bin.is_some_and(|bin| {
         Command::new(bin)
+            .env_clear()
+            .envs(soteria_security::child_env::child_environment())
             .args(["info", "--format", "{{.ServerVersion}}"])
             .output()
             .is_ok_and(|o| o.status.success())

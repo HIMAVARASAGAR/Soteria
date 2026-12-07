@@ -15,6 +15,7 @@ use std::collections::HashSet;
 fn base_state(palette: SoteriaPaletteId) -> AppStateSnapshot {
     AppStateSnapshot {
         theme: RatatuiTheme::from_palette(palette, false),
+        force_read_only: false,
         trust_mode: TrustMode::Trusted,
         workspace_name: "demo-ws".into(),
         cwd_display: "/tmp/demo-ws".into(),
@@ -135,7 +136,7 @@ fn renders_all_cp7_overlays_without_panic_and_validates_text_content() {
         selected_idx: 0,
     };
     term.draw(|f| render_app(f, &s, &mut hits)).unwrap();
-    assert!(buffer_text(&term).contains("trust_mode"));
+    assert!(!buffer_text(&term).contains("trust_mode"));
 
     // 5. Help & Conversation
     s.modal = ModalState::None;

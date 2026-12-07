@@ -105,14 +105,13 @@ async fn main() -> Result<()> {
     } else {
         cwd
     };
-    let cwd_key = cwd.display().to_string();
-    let workspace_previously_trusted =
-        prefs.trusted_workspaces.get(&cwd_key).copied() == Some(true);
-
+    let decision = storage.workspace_decision(&cwd)?;
     let (initial_trust, show_trust_dialog) = if cli.trust_read_only {
         (TrustMode::ReadOnly, false)
-    } else if cli.trust_accept || workspace_previously_trusted {
+    } else if cli.trust_accept || decision == Some(true) {
         (TrustMode::Trusted, false)
+    } else if decision == Some(false) {
+        (TrustMode::ReadOnly, false)
     } else {
         (TrustMode::UntrustedReadOnly, true)
     };
@@ -142,6 +141,7 @@ async fn main() -> Result<()> {
         }
 
         let mut rx = session.subscribe();
+        let print_session = session.clone();
         let printer = tokio::spawn(async move {
             let mut stdout = std::io::stdout();
             while let Ok(ev) = rx.recv().await {
@@ -153,6 +153,12 @@ async fn main() -> Result<()> {
                     } => {
                         let _ = stdout.write_all(delta.as_bytes());
                         let _ = stdout.flush();
+                    }
+                    RuntimeEvent::PermissionRequested { request_id, .. } => {
+                        print_session.resolve_permission(
+                            &request_id,
+                            soteria_core::workbench::ApprovalChoice::Deny,
+                        );
                     }
                     RuntimeEvent::TurnCompleted { .. } => break,
                     _ => {}
@@ -174,6 +180,7 @@ async fn main() -> Result<()> {
         session,
         RunTuiOptions {
             initial_palette: palette,
+            force_read_only: cli.trust_read_only,
             show_trust_dialog,
             mouse_enabled: !cli.no_mouse,
         },

@@ -381,7 +381,11 @@ impl RuntimeTool for BashTool {
         };
 
         let mut cmd = Command::new("/bin/sh");
-        cmd.arg("-c").arg(command).current_dir(workspace_root);
+        cmd.env_clear()
+            .envs(soteria_security::child_env::child_environment())
+            .arg("-c")
+            .arg(command)
+            .current_dir(workspace_root);
         cmd.kill_on_drop(true);
 
         let child = tokio::select! {

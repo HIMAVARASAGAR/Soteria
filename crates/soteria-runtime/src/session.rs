@@ -111,6 +111,12 @@ impl RuntimeSession {
 
     pub fn set_trust_mode(&self, mode: TrustMode) {
         let mut g = self.inner.lock().expect("session mutex");
+        if mode != TrustMode::Trusted {
+            g.trust_policy.session_allowed_tools.clear();
+            if let Some(cancel) = &g.active_turn_cancel {
+                cancel.cancel();
+            }
+        }
         g.trust_policy.trust_mode = mode;
         let now = Utc::now().to_rfc3339();
         let _ = self.storage.upsert_session(&SessionRecord {
@@ -697,6 +703,7 @@ impl RuntimeSession {
                     (msg, true, "Unknown tool".into())
                 };
 
+                let tool_output = soteria_core::redaction::redact_secrets(&tool_output);
                 let detail_output = if tool_output.trim().is_empty() {
                     None
                 } else {
