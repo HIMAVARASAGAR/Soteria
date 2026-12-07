@@ -1,6 +1,6 @@
 //! Interactive management UI for MCP servers, plugins, connectors, hooks, ComputerUse, and agents.
 
-use crate::app::{AppStateSnapshot, HitRegions, ModalState, TranscriptItem};
+use crate::app::{AppStateSnapshot, HitRegions, ModalState, ModelDiscoveryOutcome, TranscriptItem};
 use crate::overlays::overlay_frame;
 use crate::render::truncate_chars;
 use crate::theme::RatatuiTheme;
@@ -14,9 +14,17 @@ use ratatui::{
 };
 use soteria_runtime::{
     ConnectorDescriptor, HookRule, LoadedPlugin, McpConnectionStatus, McpServerConfig,
-    McpServerEntryState, PluginAgentDef, RuntimeSession, mcp::StoredOAuthToken,
+    McpServerEntryState, PluginAgentDef, RuntimeSession,
+    computer_use::{
+        ComputerUseQualificationReport, ComputerUseRole, RankedRoleCandidate, RoleCompatibilityTier,
+    },
+    mcp::StoredOAuthToken,
 };
 use soteria_security::trust::TrustMode;
+use soteria_storage::{
+    ComputerUseConfig, ComputerUseQualificationRecord, ComputerUseQualificationStatus,
+    ComputerUseRoleConfig, CoordinateConvention,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ManagementTab {
@@ -58,6 +66,143 @@ pub enum PromptKind {
     PluginInstall,
     ComputerUseRun,
     TaskCreate,
+    SetupCustomEndpoint { role: SetupRoleTarget },
+    SetupCustomModel { role: SetupRoleTarget },
+    SetupReflectionModel,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SetupRoleTarget {
+    Worker,
+    Grounder,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SetupStep {
+    WorkerSource,
+    WorkerModel,
+    GroundingSource,
+    GroundingModel,
+    ReflectionAndCoords,
+    QualifyAndSave,
+}
+
+#[derive(Clone, Debug)]
+pub struct SourceOption {
+    pub label: String,
+    pub profile_id: Option<String>,
+    pub provider_kind: Option<String>,
+    pub endpoint: Option<String>,
+    pub is_custom_endpoint: bool,
+    pub is_reuse_worker: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct ComputerUseSetupWizard {
+    pub step: SetupStep,
+    pub draft: ComputerUseConfig,
+    pub sources: Vec<SourceOption>,
+    pub source_idx: usize,
+    pub worker_candidates: Vec<RankedRoleCandidate>,
+    pub grounding_candidates: Vec<RankedRoleCandidate>,
+    pub model_idx: usize,
+    pub option_idx: usize,
+    pub loading: bool,
+    pub qual_report: Option<ComputerUseQualificationReport>,
+    pub status: String,
+}
+
+enum WizardAsyncAction {
+    Discover {
+        role: ComputerUseRole,
+        role_cfg: Option<ComputerUseRoleConfig>,
+    },
+    Qualify(Box<ComputerUseConfig>),
+}
+
+impl ComputerUseSetupWizard {
+    pub fn new(session: &RuntimeSession) -> Self {
+        let draft = session.computer_use_config();
+        let sources = Self::build_sources(session, false);
+        Self {
+            step: SetupStep::WorkerSource,
+            draft,
+            sources,
+            source_idx: 0,
+            worker_candidates: Vec::new(),
+            grounding_candidates: Vec::new(),
+            model_idx: 0,
+            option_idx: 0,
+            loading: false,
+            qual_report: None,
+            status: "Step 1/6: Choose Worker planner/vision source (profile, session, or local endpoint).".into(),
+        }
+    }
+
+    fn build_sources(session: &RuntimeSession, include_reuse_worker: bool) -> Vec<SourceOption> {
+        let mut out = Vec::new();
+        if include_reuse_worker {
+            out.push(SourceOption {
+                label: "Same provider source as Worker (independent Grounding model)".into(),
+                profile_id: None,
+                provider_kind: None,
+                endpoint: None,
+                is_custom_endpoint: false,
+                is_reuse_worker: true,
+            });
+        }
+        let diag = session.diagnostics();
+        let active_label = match (session.provider_label(), diag.model.as_deref()) {
+            (Some(p), Some(m)) => format!("Active session provider ({p} · current={m})"),
+            (Some(p), None) => format!("Active session provider ({p})"),
+            _ => "Active session provider (none configured)".into(),
+        };
+        out.push(SourceOption {
+            label: active_label,
+            profile_id: None,
+            provider_kind: None,
+            endpoint: None,
+            is_custom_endpoint: false,
+            is_reuse_worker: false,
+        });
+        if let Ok(profiles) = session.storage().profiles() {
+            for p in profiles {
+                out.push(SourceOption {
+                    label: format!("Profile: {} ({} · {})", p.name, p.provider, p.endpoint),
+                    profile_id: Some(p.id),
+                    provider_kind: Some(p.provider),
+                    endpoint: Some(p.endpoint),
+                    is_custom_endpoint: false,
+                    is_reuse_worker: false,
+                });
+            }
+        }
+        out.push(SourceOption {
+            label: "Local Ollama OpenAI-compatible (http://localhost:11434/v1)".into(),
+            profile_id: None,
+            provider_kind: Some("ollama".into()),
+            endpoint: Some("http://localhost:11434/v1".into()),
+            is_custom_endpoint: false,
+            is_reuse_worker: false,
+        });
+        out.push(SourceOption {
+            label: "Local OpenAI-compatible VLM / GUI endpoint (http://127.0.0.1:8000/v1)".into(),
+            profile_id: None,
+            provider_kind: Some("openai".into()),
+            endpoint: Some("http://127.0.0.1:8000/v1".into()),
+            is_custom_endpoint: false,
+            is_reuse_worker: false,
+        });
+        out.push(SourceOption {
+            label: "Custom OpenAI-compatible local/cloud endpoint URL...".into(),
+            profile_id: None,
+            provider_kind: Some("openai".into()),
+            endpoint: None,
+            is_custom_endpoint: true,
+            is_reuse_worker: false,
+        });
+        out
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -79,6 +224,7 @@ pub struct ManagementModal {
     pub status: String,
     pub prompt: Option<(PromptKind, String)>,
     pub snapshot: ManagementSnapshot,
+    pub setup: Option<ComputerUseSetupWizard>,
 }
 
 impl ManagementModal {
@@ -89,9 +235,92 @@ impl ManagementModal {
             status: String::new(),
             prompt: None,
             snapshot: ManagementSnapshot::default(),
+            setup: None,
         };
         modal.refresh(session);
         modal
+    }
+
+    pub fn start_setup(&mut self, session: &RuntimeSession) {
+        self.tab = ManagementTab::ComputerUse;
+        self.prompt = None;
+        self.setup = Some(ComputerUseSetupWizard::new(session));
+    }
+
+    pub fn finish_setup_candidates(
+        &mut self,
+        role: ComputerUseRole,
+        result: Result<Vec<RankedRoleCandidate>, String>,
+    ) {
+        let Some(wiz) = &mut self.setup else {
+            return;
+        };
+        wiz.loading = false;
+        match result {
+            Ok(candidates) => {
+                let count = candidates.len();
+                match role {
+                    ComputerUseRole::Worker => {
+                        wiz.worker_candidates = candidates;
+                        wiz.model_idx = 0;
+                        wiz.status = if count == 0 {
+                            "Provider returned 0 catalog models. Press [c] to type model ID manually.".into()
+                        } else {
+                            format!(
+                                "Step 2/6: Discovered & ranked {count} Worker candidate(s). Press [c] for custom ID."
+                            )
+                        };
+                    }
+                    ComputerUseRole::Grounder | ComputerUseRole::Reflection => {
+                        wiz.grounding_candidates = candidates;
+                        wiz.model_idx = 0;
+                        wiz.status = if count == 0 {
+                            "Provider returned 0 catalog models. Press [c] to type model ID manually.".into()
+                        } else {
+                            format!(
+                                "Step 4/6: Discovered & ranked {count} Grounding candidate(s). Press [c] for custom ID."
+                            )
+                        };
+                    }
+                }
+            }
+            Err(err) => {
+                wiz.status = format!(
+                    "Discovery failed ({err}). Press [c] to enter a model ID manually or [b] to pick another source."
+                );
+            }
+        }
+    }
+
+    pub fn finish_setup_qualification(&mut self, report: ComputerUseQualificationReport) {
+        let Some(wiz) = &mut self.setup else {
+            return;
+        };
+        wiz.loading = false;
+        if wiz.draft.coordinate_convention == CoordinateConvention::Auto
+            && report.record.detected_convention != CoordinateConvention::Auto
+        {
+            wiz.draft.coordinate_convention = report.record.detected_convention;
+        }
+        wiz.draft.qualification = Some(report.record.clone());
+        wiz.status = format!(
+            "Qualification status: {} (coords={}, px_err={}). Review and press [s] or Enter on Save.",
+            report.record.status.label(),
+            report.record.detected_convention.label(),
+            report
+                .record
+                .grounding_accuracy_px
+                .map(|p| format!("{p:.1}px"))
+                .unwrap_or_else(|| "n/a".into()),
+        );
+        wiz.qual_report = Some(report);
+    }
+
+    pub fn fail_setup_async(&mut self, err: &str) {
+        if let Some(wiz) = &mut self.setup {
+            wiz.loading = false;
+            wiz.status = format!("Async operation failed: {err}");
+        }
     }
 
     pub fn refresh(&mut self, session: &RuntimeSession) {
@@ -143,6 +372,12 @@ impl ManagementModal {
     }
 }
 
+pub fn open_computer_use_setup(state: &mut AppStateSnapshot, session: &RuntimeSession) {
+    let mut m = ManagementModal::new(ManagementTab::ComputerUse, session);
+    m.start_setup(session);
+    state.modal = ModalState::Management(Box::new(m));
+}
+
 pub fn open(state: &mut AppStateSnapshot, session: &RuntimeSession, tab: ManagementTab) {
     let m = ManagementModal::new(tab, session);
     state.modal = ModalState::Management(Box::new(m));
@@ -158,6 +393,7 @@ pub fn click(state: &mut AppStateSnapshot, index: usize) {
 pub fn key(state: &mut AppStateSnapshot, session: &RuntimeSession, event: KeyEvent) {
     let mut close_modal = false;
     let mut spawn_notice: Option<(String, bool)> = None;
+    let mut wizard_async: Option<WizardAsyncAction> = None;
 
     let ModalState::Management(modal) = &mut state.modal else {
         return;
@@ -181,6 +417,83 @@ pub fn key(state: &mut AppStateSnapshot, session: &RuntimeSession, event: KeyEve
                 let kind = kind.clone();
                 modal.prompt = None;
                 match kind {
+                    PromptKind::SetupCustomEndpoint { role } if !value.is_empty() => {
+                        if let Some(wiz) = &mut modal.setup {
+                            let rc = ComputerUseRoleConfig {
+                                profile_id: None,
+                                provider_kind: Some("openai".into()),
+                                endpoint: Some(value),
+                                model: String::new(),
+                            };
+                            match role {
+                                SetupRoleTarget::Worker => {
+                                    wiz.draft.worker = Some(rc.clone());
+                                    wiz.step = SetupStep::WorkerModel;
+                                    wiz.worker_candidates.clear();
+                                    wiz.loading = true;
+                                    wiz.status =
+                                        "Discovering models from custom Worker endpoint…".into();
+                                    wizard_async = Some(WizardAsyncAction::Discover {
+                                        role: ComputerUseRole::Worker,
+                                        role_cfg: Some(rc),
+                                    });
+                                }
+                                SetupRoleTarget::Grounder => {
+                                    wiz.draft.grounding = Some(rc.clone());
+                                    wiz.step = SetupStep::GroundingModel;
+                                    wiz.grounding_candidates.clear();
+                                    wiz.loading = true;
+                                    wiz.status =
+                                        "Discovering models from custom Grounding endpoint…".into();
+                                    wizard_async = Some(WizardAsyncAction::Discover {
+                                        role: ComputerUseRole::Grounder,
+                                        role_cfg: Some(rc),
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    PromptKind::SetupCustomModel { role } if !value.is_empty() => {
+                        if let Some(wiz) = &mut modal.setup {
+                            match role {
+                                SetupRoleTarget::Worker => {
+                                    let entry =
+                                        wiz.draft.worker.get_or_insert_with(Default::default);
+                                    entry.model = value;
+                                    wiz.sources =
+                                        ComputerUseSetupWizard::build_sources(session, true);
+                                    wiz.source_idx = 0;
+                                    wiz.step = SetupStep::GroundingSource;
+                                    wiz.status = "Step 3/6: Choose Grounding source (independent provider/model supported).".into();
+                                }
+                                SetupRoleTarget::Grounder => {
+                                    let entry =
+                                        wiz.draft.grounding.get_or_insert_with(Default::default);
+                                    entry.model = value;
+                                    wiz.option_idx = 0;
+                                    wiz.step = SetupStep::ReflectionAndCoords;
+                                    wiz.status =
+                                        "Step 5/6: Configure reflection, coordinates & limits."
+                                            .into();
+                                }
+                            }
+                        }
+                    }
+                    PromptKind::SetupReflectionModel => {
+                        if let Some(wiz) = &mut modal.setup {
+                            if value.is_empty() {
+                                wiz.draft.reflection = None;
+                                wiz.status = "Reflection model reset to share Worker.".into();
+                            } else {
+                                let base = wiz.draft.worker.clone().unwrap_or_default();
+                                wiz.draft.reflection = Some(ComputerUseRoleConfig {
+                                    model: value,
+                                    ..base
+                                });
+                                wiz.status = "Updated independent Reflection model.".into();
+                            }
+                        }
+                    }
                     PromptKind::McpToken { name } => {
                         let mcp = session.mcp().clone();
                         let notice_tx = state.notice_tx.clone();
@@ -343,6 +656,290 @@ pub fn key(state: &mut AppStateSnapshot, session: &RuntimeSession, event: KeyEve
         } else {
             modal.refresh(session);
         }
+        if let Some(action) = wizard_async {
+            dispatch_wizard_async(state, session, action);
+        }
+        return;
+    }
+
+    if modal.tab == ManagementTab::ComputerUse
+        && let Some(wiz) = &mut modal.setup
+    {
+        let mut exit_wizard = false;
+        let mut save_and_exit = false;
+        match wiz.step {
+            SetupStep::WorkerSource | SetupStep::GroundingSource => {
+                let is_grounder = wiz.step == SetupStep::GroundingSource;
+                let len = wiz.sources.len().max(1);
+                match event.code {
+                    KeyCode::Esc => exit_wizard = true,
+                    KeyCode::Char('b') | KeyCode::Left if is_grounder => {
+                        wiz.step = SetupStep::WorkerModel;
+                        wiz.status = "Step 2/6: Select Worker model.".into();
+                    }
+                    KeyCode::Up => wiz.source_idx = (wiz.source_idx + len - 1) % len,
+                    KeyCode::Down => wiz.source_idx = (wiz.source_idx + 1) % len,
+                    KeyCode::Enter => {
+                        if let Some(opt) = wiz.sources.get(wiz.source_idx).cloned() {
+                            if opt.is_custom_endpoint {
+                                modal.prompt = Some((
+                                    PromptKind::SetupCustomEndpoint {
+                                        role: if is_grounder {
+                                            SetupRoleTarget::Grounder
+                                        } else {
+                                            SetupRoleTarget::Worker
+                                        },
+                                    },
+                                    "http://127.0.0.1:8000/v1".into(),
+                                ));
+                            } else {
+                                let rc = if opt.is_reuse_worker {
+                                    wiz.draft.worker.clone().unwrap_or_default()
+                                } else {
+                                    ComputerUseRoleConfig {
+                                        profile_id: opt.profile_id,
+                                        provider_kind: opt.provider_kind,
+                                        endpoint: opt.endpoint,
+                                        model: String::new(),
+                                    }
+                                };
+                                let role = if is_grounder {
+                                    wiz.draft.grounding = Some(rc.clone());
+                                    wiz.step = SetupStep::GroundingModel;
+                                    wiz.grounding_candidates.clear();
+                                    wiz.status =
+                                        "Discovering & ranking Grounding candidates…".into();
+                                    ComputerUseRole::Grounder
+                                } else {
+                                    wiz.draft.worker = Some(rc.clone());
+                                    wiz.step = SetupStep::WorkerModel;
+                                    wiz.worker_candidates.clear();
+                                    wiz.status = "Discovering & ranking Worker candidates…".into();
+                                    ComputerUseRole::Worker
+                                };
+                                wiz.loading = true;
+                                wiz.model_idx = 0;
+                                wizard_async = Some(WizardAsyncAction::Discover {
+                                    role,
+                                    role_cfg: Some(rc),
+                                });
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            SetupStep::WorkerModel | SetupStep::GroundingModel => {
+                let is_grounder = wiz.step == SetupStep::GroundingModel;
+                let list_len = if is_grounder {
+                    wiz.grounding_candidates.len()
+                } else {
+                    wiz.worker_candidates.len()
+                };
+                match event.code {
+                    KeyCode::Esc => exit_wizard = true,
+                    KeyCode::Char('b') | KeyCode::Left => {
+                        wiz.loading = false;
+                        wiz.step = if is_grounder {
+                            SetupStep::GroundingSource
+                        } else {
+                            SetupStep::WorkerSource
+                        };
+                    }
+                    KeyCode::Up if list_len > 0 => {
+                        wiz.model_idx = (wiz.model_idx + list_len - 1) % list_len;
+                    }
+                    KeyCode::Down if list_len > 0 => {
+                        wiz.model_idx = (wiz.model_idx + 1) % list_len;
+                    }
+                    KeyCode::Char('c') => {
+                        modal.prompt = Some((
+                            PromptKind::SetupCustomModel {
+                                role: if is_grounder {
+                                    SetupRoleTarget::Grounder
+                                } else {
+                                    SetupRoleTarget::Worker
+                                },
+                            },
+                            String::new(),
+                        ));
+                    }
+                    KeyCode::Enter => {
+                        let chosen = if is_grounder {
+                            wiz.grounding_candidates
+                                .get(wiz.model_idx)
+                                .map(|c| c.id.clone())
+                        } else {
+                            wiz.worker_candidates
+                                .get(wiz.model_idx)
+                                .map(|c| c.id.clone())
+                        };
+                        if let Some(model_id) = chosen {
+                            if is_grounder {
+                                let entry =
+                                    wiz.draft.grounding.get_or_insert_with(Default::default);
+                                entry.model = model_id;
+                                wiz.option_idx = 0;
+                                wiz.step = SetupStep::ReflectionAndCoords;
+                                wiz.status =
+                                    "Step 5/6: Configure reflection, coordinates & limits.".into();
+                            } else {
+                                let entry = wiz.draft.worker.get_or_insert_with(Default::default);
+                                entry.model = model_id;
+                                wiz.sources = ComputerUseSetupWizard::build_sources(session, true);
+                                wiz.source_idx = 0;
+                                wiz.step = SetupStep::GroundingSource;
+                                wiz.status = "Step 3/6: Choose Grounding provider/source (separate from Worker if desired).".into();
+                            }
+                        } else {
+                            modal.prompt = Some((
+                                PromptKind::SetupCustomModel {
+                                    role: if is_grounder {
+                                        SetupRoleTarget::Grounder
+                                    } else {
+                                        SetupRoleTarget::Worker
+                                    },
+                                },
+                                String::new(),
+                            ));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            SetupStep::ReflectionAndCoords => match event.code {
+                KeyCode::Esc => exit_wizard = true,
+                KeyCode::Char('b') | KeyCode::Left if wiz.option_idx != 3 => {
+                    wiz.step = SetupStep::GroundingModel;
+                }
+                KeyCode::Up => wiz.option_idx = (wiz.option_idx + 4) % 5,
+                KeyCode::Down => wiz.option_idx = (wiz.option_idx + 1) % 5,
+                KeyCode::Char('c') if wiz.option_idx == 1 => {
+                    modal.prompt = Some((PromptKind::SetupReflectionModel, String::new()));
+                }
+                KeyCode::Left if wiz.option_idx == 3 => {
+                    wiz.draft.max_trajectory_length =
+                        wiz.draft.max_trajectory_length.saturating_sub(1).max(1);
+                }
+                KeyCode::Right if wiz.option_idx == 3 => {
+                    wiz.draft.max_trajectory_length = (wiz.draft.max_trajectory_length + 1).min(8);
+                }
+                KeyCode::Enter | KeyCode::Char(' ') => match wiz.option_idx {
+                    0 => wiz.draft.enable_reflection = !wiz.draft.enable_reflection,
+                    1 => {
+                        if wiz.draft.reflection.is_none() {
+                            if let Some(first) = wiz.worker_candidates.first() {
+                                let base = wiz.draft.worker.clone().unwrap_or_default();
+                                wiz.draft.reflection = Some(ComputerUseRoleConfig {
+                                    model: first.id.clone(),
+                                    ..base
+                                });
+                            }
+                        } else {
+                            wiz.draft.reflection = None;
+                        }
+                    }
+                    2 => {
+                        let cur = CoordinateConvention::ALL
+                            .iter()
+                            .position(|c| *c == wiz.draft.coordinate_convention)
+                            .unwrap_or(0);
+                        wiz.draft.coordinate_convention =
+                            CoordinateConvention::ALL[(cur + 1) % CoordinateConvention::ALL.len()];
+                    }
+                    3 => {
+                        wiz.draft.max_steps = match wiz.draft.max_steps {
+                            ..=10 => 15,
+                            11..=15 => 20,
+                            16..=20 => 25,
+                            _ => 10,
+                        };
+                    }
+                    _ => {
+                        wiz.step = SetupStep::QualifyAndSave;
+                        wiz.option_idx = 0;
+                        wiz.loading = true;
+                        wiz.status =
+                            "Step 6/6: Running non-mutating Read-Only Qualification…".into();
+                        if wiz.draft.qualification.is_none() {
+                            wiz.draft.qualification = Some(ComputerUseQualificationRecord {
+                                status: ComputerUseQualificationStatus::Configured,
+                                ..Default::default()
+                            });
+                        }
+                        wizard_async =
+                            Some(WizardAsyncAction::Qualify(Box::new(wiz.draft.clone())));
+                    }
+                },
+                _ => {}
+            },
+            SetupStep::QualifyAndSave => match event.code {
+                KeyCode::Esc => exit_wizard = true,
+                KeyCode::Char('b') | KeyCode::Left => {
+                    wiz.loading = false;
+                    wiz.step = SetupStep::ReflectionAndCoords;
+                }
+                KeyCode::Up => wiz.option_idx = (wiz.option_idx + 2) % 3,
+                KeyCode::Down => wiz.option_idx = (wiz.option_idx + 1) % 3,
+                KeyCode::Char('q') => {
+                    wiz.loading = true;
+                    wiz.status = "Re-running non-mutating Read-Only Qualification…".into();
+                    wizard_async = Some(WizardAsyncAction::Qualify(Box::new(wiz.draft.clone())));
+                }
+                KeyCode::Char('s') => save_and_exit = true,
+                KeyCode::Enter => match wiz.option_idx {
+                    0 => {
+                        wiz.loading = true;
+                        wiz.status = "Re-running non-mutating Read-Only Qualification…".into();
+                        wizard_async =
+                            Some(WizardAsyncAction::Qualify(Box::new(wiz.draft.clone())));
+                    }
+                    1 => save_and_exit = true,
+                    _ => {
+                        wiz.loading = false;
+                        wiz.step = SetupStep::ReflectionAndCoords;
+                    }
+                },
+                _ => {}
+            },
+        }
+        if save_and_exit {
+            let mut cfg = wiz.draft.clone();
+            if cfg.qualification.is_none() {
+                cfg.qualification = Some(ComputerUseQualificationRecord {
+                    status: ComputerUseQualificationStatus::Configured,
+                    ..Default::default()
+                });
+            }
+            match session.save_computer_use_config(&cfg) {
+                Ok(()) => {
+                    modal.status = format!(
+                        "Saved ComputerUse config (Worker={}, Grounder={}, status={}).",
+                        cfg.worker
+                            .as_ref()
+                            .map(|w| w.model.as_str())
+                            .unwrap_or("unset"),
+                        cfg.grounding
+                            .as_ref()
+                            .map(|g| g.model.as_str())
+                            .unwrap_or("unset"),
+                        cfg.qualification
+                            .as_ref()
+                            .map(|q| q.status.label())
+                            .unwrap_or("configured"),
+                    );
+                    exit_wizard = true;
+                }
+                Err(e) => wiz.status = format!("Save failed: {e}"),
+            }
+        }
+        if exit_wizard {
+            modal.setup = None;
+            modal.refresh(session);
+        }
+        if let Some(action) = wizard_async {
+            dispatch_wizard_async(state, session, action);
+        }
         return;
     }
 
@@ -401,6 +998,9 @@ pub fn key(state: &mut AppStateSnapshot, session: &RuntimeSession, event: KeyEve
             }
             _ => {}
         },
+        KeyCode::Char('s') if modal.tab == ManagementTab::ComputerUse => {
+            modal.start_setup(session);
+        }
         KeyCode::Char('p') if modal.tab == ManagementTab::ComputerUse => {
             if state.force_read_only {
                 modal.status = "Blocked: launched with --trust-read-only.".into();
@@ -832,13 +1432,23 @@ pub fn render(
             )));
         }
         ManagementTab::ComputerUse => {
-            for (i, line) in modal.snapshot.computer_use_lines.iter().enumerate() {
-                let sel = i == modal.selected;
-                rows.push(Line::from(truncate_chars(line, max_w)).style(if sel {
-                    Style::default().bg(theme.selection).fg(theme.fg)
-                } else {
-                    theme.surface_style()
-                }));
+            if let Some(wiz) = &modal.setup {
+                render_setup_wizard(
+                    wiz,
+                    sections[1].width as usize,
+                    &mut rows,
+                    &mut detail_lines,
+                    theme,
+                );
+            } else {
+                for (i, line) in modal.snapshot.computer_use_lines.iter().enumerate() {
+                    let sel = i == modal.selected;
+                    rows.push(Line::from(truncate_chars(line, max_w)).style(if sel {
+                        Style::default().bg(theme.selection).fg(theme.fg)
+                    } else {
+                        theme.surface_style()
+                    }));
+                }
             }
         }
         ManagementTab::Agents => {
@@ -885,6 +1495,15 @@ pub fn render(
             PromptKind::PluginInstall => "Install plugin (`<local-path-or-git-url>`): ".into(),
             PromptKind::ComputerUseRun => "Agent-S3 task instruction: ".into(),
             PromptKind::TaskCreate => "New DAG task subject: ".into(),
+            PromptKind::SetupCustomEndpoint { role } => {
+                format!("Custom {:?} endpoint URL: ", role)
+            }
+            PromptKind::SetupCustomModel { role } => {
+                format!("Custom {:?} model ID: ", role)
+            }
+            PromptKind::SetupReflectionModel => {
+                "Custom Reflection model ID (empty = share Worker): ".into()
+            }
         };
         detail_lines.insert(
             0,
@@ -924,7 +1543,11 @@ pub fn render(
         ManagementTab::Connectors => "Enter/c connect · d disconnect · r reload",
         ManagementTab::Hooks => "Enter/e toggle enabled · r reload",
         ManagementTab::ComputerUse => {
-            "Enter/a run Agent-S3 task · p toggle Trust · r refresh probes"
+            if modal.setup.is_some() {
+                "↑↓ navigate · Enter select/next · c custom input · b back · q re-qualify · s save · Esc exit setup"
+            } else {
+                "s guided setup wizard · Enter/a run Agent-S3 task · p toggle Trust · r refresh probes"
+            }
         }
         ManagementTab::Agents => "a create DAG task · r refresh telemetry",
     };
@@ -933,4 +1556,251 @@ pub fn render(
             .style(Style::default().bg(theme.surface).fg(theme.muted)),
         sections[3],
     );
+}
+
+fn dispatch_wizard_async(
+    state: &mut AppStateSnapshot,
+    session: &RuntimeSession,
+    action: WizardAsyncAction,
+) {
+    if let Some(job) = state.model_discovery.take() {
+        job.abort();
+    }
+    let s = session.clone();
+    match action {
+        WizardAsyncAction::Discover { role, role_cfg } => {
+            state.model_discovery = Some(tokio::spawn(async move {
+                let result = s
+                    .discover_computer_use_candidates(role, role_cfg.as_ref())
+                    .await;
+                ModelDiscoveryOutcome::ComputerUseCandidates { role, result }
+            }));
+        }
+        WizardAsyncAction::Qualify(cfg) => {
+            state.model_discovery = Some(tokio::spawn(async move {
+                let rep = s
+                    .qualify_computer_use(&cfg, tokio_util::sync::CancellationToken::new())
+                    .await;
+                ModelDiscoveryOutcome::ComputerUseQualification(rep)
+            }));
+        }
+    }
+}
+
+fn render_setup_wizard(
+    wiz: &ComputerUseSetupWizard,
+    max_w: usize,
+    rows: &mut Vec<Line<'static>>,
+    detail_lines: &mut Vec<Line<'static>>,
+    theme: &RatatuiTheme,
+) {
+    let worker_desc = wiz
+        .draft
+        .worker
+        .as_ref()
+        .map(|w| {
+            if w.model.is_empty() {
+                w.endpoint.as_deref().unwrap_or("active").to_string()
+            } else {
+                w.model.clone()
+            }
+        })
+        .unwrap_or_else(|| "unset".into());
+    let grounder_desc = wiz
+        .draft
+        .grounding
+        .as_ref()
+        .map(|g| {
+            if g.model.is_empty() {
+                g.endpoint.as_deref().unwrap_or("active").to_string()
+            } else {
+                g.model.clone()
+            }
+        })
+        .unwrap_or_else(|| "unset".into());
+    rows.push(Line::from(Span::styled(
+        truncate_chars(
+            &format!(
+                "Agent-S3 Setup · Worker=[{}] · Grounder=[{}] · Coords=[{}]",
+                worker_desc,
+                grounder_desc,
+                wiz.draft.coordinate_convention.label(),
+            ),
+            max_w,
+        ),
+        Style::default()
+            .bg(theme.surface)
+            .fg(theme.accent)
+            .add_modifier(Modifier::BOLD),
+    )));
+
+    match wiz.step {
+        SetupStep::WorkerSource | SetupStep::GroundingSource => {
+            let heading = if wiz.step == SetupStep::GroundingSource {
+                "Step 3/6 — Choose Grounding Provider Source (supports independent local or cloud VLM):"
+            } else {
+                "Step 1/6 — Choose Worker Provider Source:"
+            };
+            rows.push(Line::from(Span::styled(heading, theme.muted_style())));
+            for (i, opt) in wiz.sources.iter().enumerate() {
+                let sel = i == wiz.source_idx;
+                let line = format!("{} {}", if sel { "›" } else { " " }, opt.label);
+                rows.push(Line::from(truncate_chars(&line, max_w)).style(if sel {
+                    Style::default().bg(theme.selection).fg(theme.fg)
+                } else {
+                    theme.surface_style()
+                }));
+            }
+        }
+        SetupStep::WorkerModel | SetupStep::GroundingModel => {
+            let is_grounder = wiz.step == SetupStep::GroundingModel;
+            let list = if is_grounder {
+                &wiz.grounding_candidates
+            } else {
+                &wiz.worker_candidates
+            };
+            rows.push(Line::from(Span::styled(
+                if is_grounder {
+                    "Step 4/6 — Ranked Grounding Candidates (Enter select · [c] custom model ID):"
+                } else {
+                    "Step 2/6 — Ranked Worker Candidates (Enter select · [c] custom model ID):"
+                },
+                theme.muted_style(),
+            )));
+            if wiz.loading {
+                rows.push(Line::from(Span::styled(
+                    "  ⠋ Discovering & ranking candidate models from provider…",
+                    Style::default().bg(theme.surface).fg(theme.warning),
+                )));
+            } else if list.is_empty() {
+                rows.push(Line::from(Span::styled(
+                    "  No discovered models. Press [c] or Enter to enter a custom model ID.",
+                    theme.muted_style(),
+                )));
+            } else {
+                for (i, cand) in list.iter().enumerate() {
+                    let sel = i == wiz.model_idx;
+                    let ctx = cand
+                        .context_window
+                        .map(|c| format!(" ctx={c}"))
+                        .unwrap_or_default();
+                    let line = format!(
+                        "{} [{}] {}{} — {}",
+                        if sel { "›" } else { " " },
+                        cand.tier.badge(),
+                        cand.id,
+                        ctx,
+                        cand.reason
+                    );
+                    let fg = match cand.tier {
+                        RoleCompatibilityTier::KnownGroundingModel
+                        | RoleCompatibilityTier::KnownWorkerCandidate => theme.success,
+                        RoleCompatibilityTier::ExperimentalCandidate => theme.warning,
+                        RoleCompatibilityTier::IncompatibleNoVision => theme.error,
+                        _ => theme.fg,
+                    };
+                    rows.push(Line::from(truncate_chars(&line, max_w)).style(if sel {
+                        Style::default().bg(theme.selection).fg(theme.fg)
+                    } else {
+                        Style::default().bg(theme.surface).fg(fg)
+                    }));
+                }
+            }
+        }
+        SetupStep::ReflectionAndCoords => {
+            rows.push(Line::from(Span::styled(
+                "Step 5/6 — Reflection, Coordinate Calibration & Step Limits:",
+                theme.muted_style(),
+            )));
+            let items = [
+                format!(
+                    "Reflection enabled: {}",
+                    if wiz.draft.enable_reflection {
+                        "yes"
+                    } else {
+                        "no"
+                    }
+                ),
+                format!(
+                    "Reflection model: {} (Enter toggle · c custom)",
+                    wiz.draft
+                        .reflection
+                        .as_ref()
+                        .map(|r| r.model.as_str())
+                        .unwrap_or("same as Worker")
+                ),
+                format!(
+                    "Coordinate convention: {} (Enter cycle)",
+                    wiz.draft.coordinate_convention.label()
+                ),
+                format!(
+                    "Limits: max_steps={} (Enter cycle) · max_trajectory_length={} (←/→ adjust)",
+                    wiz.draft.max_steps, wiz.draft.max_trajectory_length
+                ),
+                "[Next -> Run Non-Mutating Read-Only Qualification]".into(),
+            ];
+            for (i, item) in items.iter().enumerate() {
+                let sel = i == wiz.option_idx;
+                rows.push(
+                    Line::from(truncate_chars(
+                        &format!("{} {}", if sel { "›" } else { " " }, item),
+                        max_w,
+                    ))
+                    .style(if sel {
+                        Style::default().bg(theme.selection).fg(theme.fg)
+                    } else {
+                        theme.surface_style()
+                    }),
+                );
+            }
+        }
+        SetupStep::QualifyAndSave => {
+            let status_badge = wiz
+                .draft
+                .qualification
+                .as_ref()
+                .map(|q| q.status.label())
+                .unwrap_or("configured");
+            rows.push(Line::from(Span::styled(
+                format!("Step 6/6 — Read-Only Qualification & Save (state: {status_badge})"),
+                Style::default()
+                    .bg(theme.surface)
+                    .fg(theme.fg)
+                    .add_modifier(Modifier::BOLD),
+            )));
+            if wiz.loading {
+                rows.push(Line::from(Span::styled(
+                    "  ⠋ Running OS permissions, vision ping, and synthetic 1440x936 grounding probe…",
+                    Style::default().bg(theme.surface).fg(theme.warning),
+                )));
+            } else if let Some(rep) = &wiz.qual_report {
+                for l in &rep.lines {
+                    rows.push(Line::from(truncate_chars(&format!("  {l}"), max_w)));
+                }
+            }
+            let actions = [
+                "[Run / Re-run Read-Only Qualification (safe synthetic probe)]",
+                "[Save ComputerUse Configuration]",
+                "[Back to Reflection & Coordinates]",
+            ];
+            for (i, label) in actions.iter().enumerate() {
+                let sel = i == wiz.option_idx;
+                rows.push(
+                    Line::from(truncate_chars(
+                        &format!("{} {}", if sel { "›" } else { " " }, label),
+                        max_w,
+                    ))
+                    .style(if sel {
+                        Style::default().bg(theme.selection).fg(theme.fg)
+                    } else {
+                        theme.surface_style()
+                    }),
+                );
+            }
+        }
+    }
+    detail_lines.push(Line::from(Span::styled(
+        truncate_chars(&wiz.status, max_w),
+        Style::default().bg(theme.surface).fg(theme.warning),
+    )));
 }

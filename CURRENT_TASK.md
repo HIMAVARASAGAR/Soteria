@@ -19,3 +19,12 @@ Building on `75ced6b`, Phase IV addressed all live evaluation findings from `sot
 - **macOS Keychain & Credential Lifecycle**: Skipped unnecessary Keychain reads on local `-p /command` diagnostics and added explicit macOS ACL CDHash rebuild diagnostics (`-128`, `-25293`, `-25308`) without weakening Keychain storage.
 - **Outside-Workspace Read-Only Boundary & Seatbelt Sandbox**: Enforced strict outside-workspace read-only policy and sensitive host credential denials even in `Trusted` mode across `WorkspaceTrustPolicy`, `ReadFileTool`, `BashTool`, `HookManager`, `CodeAgent`, and `!cmd` via macOS `sandbox-exec`.
 - **Agent-S Grounding, Payload Size & Recovery Hardening**: Disabled thinking + raised `max_tokens` (`512`/`1024` retry + thinking-tail fallback) on grounding calls in `aci.rs`; added `1440px` PNG Sub-filtered downscaling in `desktop_env.rs` (measured `1440x936px`, `374,087 bytes` live PNG on this Mac) and `<= 4` image / `8 MiB` base64 budget pruning in `worker.rs` to stay well below NVIDIA's `26,214,400` byte cap; added premature `agent.done()` rejection, transient grounding/action error recovery, frontmost app focus detection, and live `RuntimeEvent::ToolProgress` visibility in TUI.
+
+# Phase V Implementation Status
+
+Implemented Parts A–E on top of Phase IV (`1522330`, `905bd84`), currently running final verification (Part F):
+- **Part A**: Models.dev catalog cache + unified `ResolvedModelInfo`, Step 5 `1,048,576` / 7-level reasoning parity, `/context` resolved limit & provider-measured token fixes, `/effort` separated from protocol overrides.
+- **Part B**: Upstream Agent-S re-audit (`AGENT_S_TRACEABILITY.md`), independent Worker/Grounder/Reflection role config & ranking, guided `/computer-use setup` wizard (`management.rs`), and non-mutating synthetic-PNG qualification ladder.
+- **Part C**: `CoordinateConvention` calibration (fixing `[0..1000]` normalized vs pixel misses), clean cancellation propagation, reflection-aligned Done & loop recovery guards, and per-role telemetry.
+- **Part D**: Unified multi-step turn flow across live/resume, universal `Ctrl+O` expansion (args/approvals/timing/nested steps/diffs), persisted/live `ToolProgress`, and theme-aware `user_bg` wrapped highlighting across all 8 palettes.
+- **Part E**: Per-turn `provider`/`model` SQLite & fork persistence, `export.rs` per-turn attribution + role metadata + `ToolProgress` formatting, and strict workspace/sandbox/Keychain boundary preservation.

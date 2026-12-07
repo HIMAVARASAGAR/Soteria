@@ -186,6 +186,11 @@ fn wrapped_transcript_bottom_is_always_reachable_and_hitboxes_match_rendered_row
         tool_use_id: "tu_read_1".into(),
         tool_name: "Read".into(),
         summary: "Cargo.toml".into(),
+        arguments: None,
+        progress_lines: Vec::new(),
+        approval_note: None,
+        duration_ms: None,
+        started_at: None,
         detail: Some("1 | [workspace]".into()),
         status_glyph: '✓',
         is_error: false,
@@ -198,6 +203,11 @@ fn wrapped_transcript_bottom_is_always_reachable_and_hitboxes_match_rendered_row
         tool_use_id: "tu_grep_2".into(),
         tool_name: "Grep".into(),
         summary: "4 matches".into(),
+        arguments: None,
+        progress_lines: Vec::new(),
+        approval_note: None,
+        duration_ms: None,
+        started_at: None,
         detail: Some("crates/soteria-tui/src/app.rs:1".into()),
         status_glyph: '✓',
         is_error: false,
@@ -261,6 +271,11 @@ fn wrapped_transcript_bottom_is_always_reachable_and_hitboxes_match_rendered_row
         tool_use_id: "tu1".into(),
         tool_name: "Read".into(),
         summary: "a.rs".into(),
+        arguments: None,
+        progress_lines: Vec::new(),
+        approval_note: None,
+        duration_ms: None,
+        started_at: None,
         detail: None,
         status_glyph: '✓',
         is_error: false,
@@ -273,6 +288,11 @@ fn wrapped_transcript_bottom_is_always_reachable_and_hitboxes_match_rendered_row
         tool_use_id: "tu2".into(),
         tool_name: "Grep".into(),
         summary: "2 matches".into(),
+        arguments: None,
+        progress_lines: Vec::new(),
+        approval_note: None,
+        duration_ms: None,
+        started_at: None,
         detail: None,
         status_glyph: '✓',
         is_error: false,
@@ -292,4 +312,218 @@ fn wrapped_transcript_bottom_is_always_reachable_and_hitboxes_match_rendered_row
     term.draw(|f| render_app(f, &short, &mut hits)).unwrap();
     let stxt = buffer_text(&term);
     assert_eq!(stxt.lines().filter(|l| l.trim() == "soteria").count(), 1);
+}
+
+#[test]
+fn part_d_user_bg_wrapped_highlighting_and_ctrl_o_nested_tool_progress() {
+    for palette in [SoteriaPaletteId::Lavender, SoteriaPaletteId::Paper] {
+        let mut s = base_state(palette);
+        let expected_user_bg = RatatuiTheme::from_palette(palette, false).user_bg;
+        assert_ne!(
+            expected_user_bg,
+            RatatuiTheme::from_palette(palette, false).bg,
+            "user_bg must be visibly distinct from canvas bg for {palette:?}"
+        );
+        s.transcript.push(TranscriptItem::User {
+            text: "First wrapped line with plenty of content that wraps past fifty columns easily\nSecond paragraph line".into(),
+        });
+        s.transcript.push(TranscriptItem::ToolEvent {
+            turn_id: Some("t-cu".into()),
+            tool_use_id: "cu-1".into(),
+            tool_name: "ComputerUse".into(),
+            summary: "Completed search task".into(),
+            arguments: Some("{\"instruction\":\"open chrome\"}".into()),
+            progress_lines: vec![
+                "Step 1: ground(click_at) — coords=(668, 344)".into(),
+                "Step 2: verify(done)".into(),
+            ],
+            approval_note: Some("Approved by user".into()),
+            duration_ms: Some(1420),
+            started_at: None,
+            detail: Some("Task finished cleanly".into()),
+            status_glyph: '✓',
+            is_error: false,
+            is_running: false,
+            expanded: false,
+            streaming_chars: 0,
+        });
+
+        let mut term = Terminal::new(TestBackend::new(60, 26)).unwrap();
+        let mut hits = HitRegions::default();
+        term.draw(|f| render_app(f, &s, &mut hits)).unwrap();
+        let collapsed = buffer_text(&term);
+        assert!(collapsed.contains("ComputerUse"));
+        assert!(collapsed.contains("2 step(s)"));
+        assert!(!collapsed.contains("open chrome"));
+        assert!(!collapsed.contains("coords=(668, 344)"));
+
+        // Verify wrapped user rows carry `expected_user_bg` across trailing columns too.
+        let buf = term.backend().buffer();
+        let mut found_user_bg = 0usize;
+        for y in 0..26u16 {
+            let cell = &buf[(50, y)];
+            if cell.bg == expected_user_bg {
+                found_user_bg += 1;
+            }
+        }
+        assert!(
+            found_user_bg >= 3,
+            "wrapped user lines should keep subtle highlight background across wrapped width for {palette:?}"
+        );
+
+        // Ctrl+O expands arguments, approval/meta, nested steps, and output universally.
+        s.expand_details = true;
+        let mut hits2 = HitRegions::default();
+        term.draw(|f| render_app(f, &s, &mut hits2)).unwrap();
+        let expanded = buffer_text(&term);
+        assert!(expanded.contains("Arguments:"));
+        assert!(expanded.contains("open chrome"));
+        assert!(expanded.contains("Approved by user"));
+        assert!(expanded.contains("elapsed=1420ms"));
+        assert!(expanded.contains("Progress (2 steps):"));
+        assert!(expanded.contains("coords=(668, 344)"));
+        assert!(expanded.contains("Task finished cleanly"));
+    }
+}
+
+#[test]
+fn part_b_guided_computer_use_setup_wizard_renders_candidates_and_qualification() {
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use soteria_runtime::{
+        AgentSessionRuntime,
+        computer_use::{
+            ComputerUseQualificationReport, ComputerUseRole, RankedRoleCandidate,
+            RoleCompatibilityTier,
+        },
+    };
+    use soteria_storage::{
+        ComputerUseQualificationRecord, ComputerUseQualificationStatus, CoordinateConvention,
+        StorageDb,
+    };
+    use soteria_tui::management::{ManagementModal, ManagementTab, SetupStep, key};
+
+    let root = std::env::temp_dir().join(format!(
+        "soteria-cu-wizard-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let ws = root.join("ws");
+    let cfg = root.join("cfg");
+    std::fs::create_dir_all(&ws).unwrap();
+    let db = StorageDb::open_in_dir(&cfg).unwrap();
+    let rt = AgentSessionRuntime::new(db);
+    let session = rt.create_session(&ws, TrustMode::ReadOnly, None).unwrap();
+
+    let mut modal = ManagementModal::new(ManagementTab::ComputerUse, &session);
+    modal.start_setup(&session);
+    assert!(modal.setup.is_some());
+
+    let mut s = base_state(SoteriaPaletteId::Obsidian);
+    s.modal = ModalState::Management(Box::new(modal));
+
+    let mut term = Terminal::new(TestBackend::new(112, 34)).unwrap();
+    let mut hits = HitRegions::default();
+    term.draw(|f| render_app(f, &s, &mut hits)).unwrap();
+    let step1 = buffer_text(&term);
+    assert!(step1.contains("Step 1/6"));
+    assert!(step1.contains("Ollama"));
+
+    // Advance wizard through candidate ranking -> grounding -> reflection/coords -> qualification -> save.
+    if let ModalState::Management(m) = &mut s.modal {
+        let wiz = m.setup.as_mut().unwrap();
+        wiz.step = SetupStep::WorkerModel;
+        m.finish_setup_candidates(
+            ComputerUseRole::Worker,
+            Ok(vec![RankedRoleCandidate {
+                id: "moonshotai/kimi-k2.5".into(),
+                tier: RoleCompatibilityTier::KnownWorkerCandidate,
+                reason: "vision+reasoning planner".into(),
+                context_window: Some(262_144),
+            }]),
+        );
+    }
+    term.draw(|f| render_app(f, &s, &mut hits)).unwrap();
+    let step2 = buffer_text(&term);
+    assert!(step2.contains("WORKER-VISION"));
+    assert!(step2.contains("moonshotai/kimi-k2.5"));
+
+    // Select Worker model -> moves to GroundingSource
+    key(
+        &mut s,
+        &session,
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+    );
+    if let ModalState::Management(m) = &mut s.modal {
+        let wiz = m.setup.as_mut().unwrap();
+        assert_eq!(wiz.step, SetupStep::GroundingSource);
+        wiz.step = SetupStep::GroundingModel;
+        m.finish_setup_candidates(
+            ComputerUseRole::Grounder,
+            Ok(vec![RankedRoleCandidate {
+                id: "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning".into(),
+                tier: RoleCompatibilityTier::ExperimentalCandidate,
+                reason: "NVIDIA multimodal experimental grounder".into(),
+                context_window: Some(256_000),
+            }]),
+        );
+    }
+    term.draw(|f| render_app(f, &s, &mut hits)).unwrap();
+    let step4 = buffer_text(&term);
+    assert!(step4.contains("EXPERIMENTAL"));
+    assert!(step4.contains("nemotron-3-nano-omni-30b-a3b-reasoning"));
+
+    // Select Grounder model -> ReflectionAndCoords
+    key(
+        &mut s,
+        &session,
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+    );
+    if let ModalState::Management(m) = &mut s.modal {
+        assert_eq!(
+            m.setup.as_ref().unwrap().step,
+            SetupStep::ReflectionAndCoords
+        );
+        let wiz = m.setup.as_mut().unwrap();
+        wiz.step = SetupStep::QualifyAndSave;
+        m.finish_setup_qualification(ComputerUseQualificationReport {
+            record: ComputerUseQualificationRecord {
+                status: ComputerUseQualificationStatus::Qualified,
+                worker_latency_ms: Some(120),
+                grounding_latency_ms: Some(95),
+                grounding_accuracy_px: Some(0.5),
+                detected_convention: CoordinateConvention::Normalized1000,
+                verified_at: Some("2026-12-07T00:00:00Z".into()),
+                notes: vec!["Synthetic target passed".into()],
+            },
+            lines: vec!["Grounding error: 0.5px (Normalized1000)".into()],
+        });
+    }
+    term.draw(|f| render_app(f, &s, &mut hits)).unwrap();
+    let step6 = buffer_text(&term);
+    assert!(step6.contains("Step 6/6"));
+    assert!(step6.contains("qualified"));
+    assert!(step6.contains("0.5px"));
+
+    // Save with 's' -> persists independent roles + qualification status into SQLite.
+    key(
+        &mut s,
+        &session,
+        KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE),
+    );
+    let persisted = session.computer_use_config();
+    assert_eq!(
+        persisted.worker.as_ref().unwrap().model,
+        "moonshotai/kimi-k2.5"
+    );
+    assert_eq!(
+        persisted.grounding.as_ref().unwrap().model,
+        "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning"
+    );
+    assert_eq!(
+        persisted.qualification.unwrap().status,
+        ComputerUseQualificationStatus::Qualified
+    );
+    let _ = std::fs::remove_dir_all(&root);
 }

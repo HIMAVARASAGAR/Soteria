@@ -62,26 +62,45 @@ pub fn build_visual_transcript(
             TranscriptItem::User { text } => {
                 in_assistant_turn = false;
                 current_turn_id = None;
+                let user_style = theme.user_bg_style();
+                let user_accent = Style::default()
+                    .bg(theme.user_bg)
+                    .fg(theme.accent)
+                    .add_modifier(Modifier::BOLD);
+                let user_label_style = Style::default()
+                    .bg(theme.user_bg)
+                    .fg(theme.muted)
+                    .add_modifier(Modifier::BOLD);
+                let push_user_highlighted =
+                    |rows: &mut Vec<VisualRow>, line: Line<'static>, w: usize| {
+                        for mut wl in wrap_line_to_width(line, w) {
+                            let pad = w.saturating_sub(wl.width());
+                            if pad > 0 {
+                                wl.spans.push(Span::styled(" ".repeat(pad), user_style));
+                            }
+                            rows.push(VisualRow {
+                                line: wl,
+                                hit: None,
+                            });
+                        }
+                    };
                 push_wrapped(&mut rows, Line::from(""), None);
-                push_wrapped(
+                push_user_highlighted(
                     &mut rows,
-                    Line::from(Span::styled(
-                        "YOU",
-                        theme.muted_style().add_modifier(Modifier::BOLD),
-                    )),
-                    None,
+                    Line::from(vec![
+                        Span::styled("▎ ", user_accent),
+                        Span::styled("YOU", user_label_style),
+                    ]),
+                    w,
                 );
                 for raw_line in text.split('\n') {
-                    push_wrapped(
+                    push_user_highlighted(
                         &mut rows,
                         Line::from(vec![
-                            Span::styled("│ ", Style::default().bg(theme.bg).fg(theme.accent)),
-                            Span::styled(
-                                raw_line.to_string(),
-                                Style::default().bg(theme.bg).fg(theme.fg),
-                            ),
+                            Span::styled("▎ ", user_accent),
+                            Span::styled(raw_line.to_string(), user_style),
                         ]),
-                        None,
+                        w,
                     );
                 }
             }
@@ -153,6 +172,11 @@ pub fn build_visual_transcript(
                 tool_use_id,
                 tool_name,
                 summary,
+                arguments,
+                progress_lines,
+                approval_note,
+                duration_ms,
+                started_at: _,
                 detail,
                 status_glyph,
                 is_error,
@@ -181,15 +205,34 @@ pub fn build_visual_transcript(
                     theme.success
                 };
                 let show_detail = *expanded || state.expand_details;
-                let suffix = if detail.is_some() {
+                let has_expandable = arguments.is_some()
+                    || !progress_lines.is_empty()
+                    || approval_note.is_some()
+                    || duration_ms.is_some()
+                    || detail.is_some();
+                let suffix = if has_expandable {
                     if show_detail { " ▾" } else { " ›" }
                 } else {
                     ""
                 };
+                let timing_tag = duration_ms
+                    .map(|ms| {
+                        if ms >= 1000 {
+                            format!(" · {:.1}s", ms as f64 / 1000.0)
+                        } else {
+                            format!(" · {ms}ms")
+                        }
+                    })
+                    .unwrap_or_default();
+                let steps_tag = if !progress_lines.is_empty() && !show_detail {
+                    format!(" ({} step(s))", progress_lines.len())
+                } else {
+                    String::new()
+                };
                 let live_summary = if *is_running && *streaming_chars > 0 {
                     format!("{summary} ({streaming_chars} chars)")
                 } else {
-                    summary.clone()
+                    format!("{summary}{steps_tag}{timing_tag}")
                 };
                 let hit = Some(TranscriptHit::Tool(tool_use_id.clone()));
                 push_wrapped(
@@ -210,33 +253,113 @@ pub fn build_visual_transcript(
                     ]),
                     hit.clone(),
                 );
-                if show_detail && let Some(d) = detail {
-                    let looks_like_diff = d.contains("\n+++ ")
-                        || d.contains("\n@@ ")
-                        || d.starts_with("Updated ")
-                        || d.starts_with("Wrote ");
-                    if looks_like_diff {
-                        for dl in render_diff_lines(d, theme, theme.surface)
-                            .into_iter()
-                            .take(80)
-                        {
-                            let mut spans = vec![Span::styled(
-                                "    │ ",
-                                Style::default().bg(theme.surface).fg(theme.border),
-                            )];
-                            spans.extend(dl.spans);
-                            push_wrapped(&mut rows, Line::from(spans), hit.clone());
-                        }
-                    } else {
-                        for dl in d.lines().take(60) {
+                if *is_running
+                    && !show_detail
+                    && let Some(latest_step) = progress_lines.last()
+                {
+                    push_wrapped(
+                        &mut rows,
+                        Line::from(Span::styled(
+                            format!("    ↳ {latest_step}"),
+                            Style::default().bg(theme.surface).fg(theme.accent),
+                        )),
+                        hit.clone(),
+                    );
+                }
+                if show_detail {
+                    if let Some(args) = arguments
+                        && !args.trim().is_empty()
+                    {
+                        push_wrapped(
+                            &mut rows,
+                            Line::from(Span::styled(
+                                "    │ Arguments:",
+                                Style::default()
+                                    .bg(theme.surface)
+                                    .fg(theme.accent)
+                                    .add_modifier(Modifier::BOLD),
+                            )),
+                            hit.clone(),
+                        );
+                        for al in args.lines().take(24) {
                             push_wrapped(
                                 &mut rows,
                                 Line::from(Span::styled(
-                                    format!("    │ {dl}"),
+                                    format!("    │   {al}"),
                                     Style::default().bg(theme.surface).fg(theme.muted),
                                 )),
                                 hit.clone(),
                             );
+                        }
+                    }
+                    if approval_note.is_some() || duration_ms.is_some() {
+                        let mut meta_parts = Vec::new();
+                        if let Some(note) = approval_note {
+                            meta_parts.push(note.clone());
+                        }
+                        if let Some(ms) = duration_ms {
+                            meta_parts.push(format!("elapsed={ms}ms"));
+                        }
+                        push_wrapped(
+                            &mut rows,
+                            Line::from(Span::styled(
+                                format!("    │ Meta: {}", meta_parts.join(" · ")),
+                                Style::default().bg(theme.surface).fg(theme.muted),
+                            )),
+                            hit.clone(),
+                        );
+                    }
+                    if !progress_lines.is_empty() {
+                        push_wrapped(
+                            &mut rows,
+                            Line::from(Span::styled(
+                                format!("    │ Progress ({} steps):", progress_lines.len()),
+                                Style::default()
+                                    .bg(theme.surface)
+                                    .fg(theme.accent)
+                                    .add_modifier(Modifier::BOLD),
+                            )),
+                            hit.clone(),
+                        );
+                        for pl in progress_lines.iter().take(48) {
+                            push_wrapped(
+                                &mut rows,
+                                Line::from(Span::styled(
+                                    format!("    │   ↳ {pl}"),
+                                    Style::default().bg(theme.surface).fg(theme.fg),
+                                )),
+                                hit.clone(),
+                            );
+                        }
+                    }
+                    if let Some(d) = detail {
+                        let looks_like_diff = d.contains("\n+++ ")
+                            || d.contains("\n@@ ")
+                            || d.starts_with("Updated ")
+                            || d.starts_with("Wrote ");
+                        if looks_like_diff {
+                            for dl in render_diff_lines(d, theme, theme.surface)
+                                .into_iter()
+                                .take(80)
+                            {
+                                let mut spans = vec![Span::styled(
+                                    "    │ ",
+                                    Style::default().bg(theme.surface).fg(theme.border),
+                                )];
+                                spans.extend(dl.spans);
+                                push_wrapped(&mut rows, Line::from(spans), hit.clone());
+                            }
+                        } else {
+                            for dl in d.lines().take(60) {
+                                push_wrapped(
+                                    &mut rows,
+                                    Line::from(Span::styled(
+                                        format!("    │ {dl}"),
+                                        Style::default().bg(theme.surface).fg(theme.muted),
+                                    )),
+                                    hit.clone(),
+                                );
+                            }
                         }
                     }
                 }

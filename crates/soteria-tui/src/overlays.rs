@@ -93,16 +93,14 @@ pub fn render_active_overlay(
         ModalState::EffortPicker {
             choices,
             selected,
-            wire_override,
-            wire_selected,
-            editing_wire,
+            is_custom_unknown,
         } => {
             let inner = overlay_frame(
                 frame,
                 area,
-                "Reasoning Effort (/effort) · Tab switch section · Enter apply · Esc close",
-                78,
-                20,
+                "Reasoning Effort (/effort) · Up/Down select · Enter apply · Esc close",
+                76,
+                19,
                 theme,
             );
             let mut lines = vec![
@@ -122,83 +120,54 @@ pub fn render_active_overlay(
                     ),
                 ]),
                 Line::from(vec![
-                    Span::styled("Status: ", theme.muted_style()),
+                    Span::styled("Support status: ", theme.muted_style()),
                     Span::styled(
                         state.reasoning_status.label().to_string(),
                         theme.muted_style(),
-                    ),
-                    Span::styled("   Route wire: ", theme.muted_style()),
-                    Span::styled(
-                        wire_override.label().to_string(),
-                        Style::default().bg(theme.surface).fg(theme.warning),
                     ),
                 ]),
                 Line::from(""),
             ];
 
-            if *editing_wire {
+            if *is_custom_unknown {
                 lines.push(Line::from(Span::styled(
-                    "Select route reasoning wire override (for custom/unknown endpoints):",
-                    Style::default().bg(theme.surface).fg(theme.accent),
-                )));
-                for (i, mode) in soteria_providers::ReasoningWireOverride::ALL
-                    .iter()
-                    .enumerate()
-                {
-                    let row_y = inner.y + lines.len() as u16;
-                    if row_y < inner.y + inner.height {
-                        hits.modal_buttons
-                            .push((Rect::new(inner.x, row_y, inner.width, 1), i));
-                    }
-                    let sel = i == *wire_selected;
-                    lines.push(
-                        Line::from(format!(
-                            "{} {:<20} {}",
-                            if sel { "›" } else { " " },
-                            mode.as_str(),
-                            mode.label()
-                        ))
-                        .style(if sel {
-                            Style::default().bg(theme.selection).fg(theme.fg)
-                        } else {
-                            theme.surface_style()
-                        }),
-                    );
-                }
-            } else if choices.is_empty() {
-                lines.push(Line::from(Span::styled(
-                    "No automatic reasoning controls for this model/route. Press Tab to configure a custom route wire override.",
+                    "Capabilities unverified for this route. Choose an explicit level (custom):",
                     Style::default().bg(theme.surface).fg(theme.warning),
                 )));
             } else {
                 lines.push(Line::from(Span::styled(
-                    "Effort levels (Tab to edit custom route wire mode):",
+                    "Supported reasoning levels / token budgets:",
                     Style::default().bg(theme.surface).fg(theme.accent),
                 )));
-                for (i, v) in choices.iter().enumerate() {
-                    let row_y = inner.y + lines.len() as u16;
-                    if row_y < inner.y + inner.height {
-                        hits.modal_buttons
-                            .push((Rect::new(inner.x, row_y, inner.width, 1), i));
-                    }
-                    let sel = i == *selected;
-                    let note = state.reasoning.display_for(v);
-                    let suffix = if note == *v {
-                        String::new()
-                    } else {
-                        format!("  ({note})")
-                    };
-                    lines.push(
-                        Line::from(format!("{} {v}{suffix}", if sel { "›" } else { " " })).style(
-                            if sel {
-                                Style::default().bg(theme.selection).fg(theme.fg)
-                            } else {
-                                theme.surface_style()
-                            },
-                        ),
-                    );
-                }
             }
+            for (i, v) in choices.iter().enumerate() {
+                let row_y = inner.y + lines.len() as u16;
+                if row_y < inner.y + inner.height {
+                    hits.modal_buttons
+                        .push((Rect::new(inner.x, row_y, inner.width, 1), i));
+                }
+                let sel = i == *selected;
+                let suffix = if *is_custom_unknown && *v != "default" {
+                    "  (custom)"
+                } else {
+                    let note = state.reasoning.display_for(v);
+                    if note == *v { "" } else { "  (effective)" }
+                };
+                lines.push(
+                    Line::from(format!("{} {v}{suffix}", if sel { "›" } else { " " })).style(
+                        if sel {
+                            Style::default().bg(theme.selection).fg(theme.fg)
+                        } else {
+                            theme.surface_style()
+                        },
+                    ),
+                );
+            }
+            lines.push(Line::from(""));
+            lines.push(Line::from(Span::styled(
+                "Tip: numeric budget via `/effort <tokens>` · protocol override via `/effort protocol <mode>`",
+                theme.muted_style(),
+            )));
             frame.render_widget(
                 Paragraph::new(Text::from(lines))
                     .style(theme.surface_style())
@@ -479,13 +448,41 @@ fn render_context_inspector(
             ),
             Span::styled(
                 format!(
-                    "{} · window {} · input budget {}",
-                    report.model, report.budget.context_window, report.budget.input_budget
+                    "{} · source: {}",
+                    report.model,
+                    if report.metadata_source.is_empty() {
+                        "unknown"
+                    } else {
+                        &report.metadata_source
+                    }
                 ),
                 Style::default()
                     .bg(theme.surface)
                     .fg(theme.fg)
                     .add_modifier(Modifier::BOLD),
+            ),
+        ]),
+        Line::from(vec![
+            Span::styled(
+                "Limits: ",
+                Style::default().bg(theme.surface).fg(theme.muted),
+            ),
+            Span::styled(
+                format!(
+                    "published {} · effective {} · input budget {} · reserve {}{}",
+                    report
+                        .published_context_window
+                        .map(|n| n.to_string())
+                        .unwrap_or_else(|| "unknown".into()),
+                    report.budget.context_window,
+                    report.budget.input_budget,
+                    report.budget.output_reservation,
+                    report
+                        .user_context_cap
+                        .map(|c| format!(" · user cap {c}"))
+                        .unwrap_or_default()
+                ),
+                Style::default().bg(theme.surface).fg(theme.fg),
             ),
         ]),
         Line::from(vec![
@@ -514,8 +511,14 @@ fn render_context_inspector(
                 Style::default().bg(theme.surface).fg(theme.success),
             ),
         ]),
-        Line::from(""),
     ];
+    for c in &report.conflicts {
+        lines.push(Line::from(Span::styled(
+            format!("Conflict: {c}"),
+            Style::default().bg(theme.surface).fg(theme.warning),
+        )));
+    }
+    lines.push(Line::from(""));
 
     for cat in &report.categories {
         if cat.tokens == 0 && cat.is_deferred {

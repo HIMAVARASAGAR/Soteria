@@ -535,7 +535,13 @@ fn render_footer(
         ModalState::ConfigDrawer { .. } => "/ filter · Esc clear/close ",
         ModalState::None => {
             if state.active_turn_spinner.is_some() {
-                "Esc interrupt · Enter queue · Ctrl+O details "
+                if state.expand_details {
+                    "Esc interrupt · Enter queue · Ctrl+O hide details "
+                } else {
+                    "Esc interrupt · Enter queue · Ctrl+O details "
+                }
+            } else if state.expand_details {
+                "Ctrl+P commands · Ctrl+O hide details · /help "
             } else {
                 "Ctrl+P commands · Ctrl+O details · /help "
             }

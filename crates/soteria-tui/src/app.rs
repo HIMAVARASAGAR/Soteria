@@ -62,6 +62,11 @@ impl ActiveTurnSpinner {
 pub enum ModelDiscoveryOutcome {
     Catalog(Result<Vec<DiscoveredModel>, String>),
     Probe(Result<Vec<String>, String>),
+    ComputerUseCandidates {
+        role: soteria_runtime::computer_use::ComputerUseRole,
+        result: Result<Vec<soteria_runtime::computer_use::RankedRoleCandidate>, String>,
+    },
+    ComputerUseQualification(soteria_runtime::computer_use::ComputerUseQualificationReport),
 }
 
 #[derive(Debug, Clone)]
@@ -82,9 +87,7 @@ pub enum ModalState {
     EffortPicker {
         choices: Vec<&'static str>,
         selected: usize,
-        wire_override: soteria_providers::ReasoningWireOverride,
-        wire_selected: usize,
-        editing_wire: bool,
+        is_custom_unknown: bool,
     },
     Providers(Box<crate::provider_manager::Manager>),
     Management(Box<crate::management::ManagementModal>),
@@ -143,6 +146,11 @@ pub enum TranscriptItem {
         tool_use_id: String,
         tool_name: String,
         summary: String,
+        arguments: Option<String>,
+        progress_lines: Vec<String>,
+        approval_note: Option<String>,
+        duration_ms: Option<u64>,
+        started_at: Option<std::time::Instant>,
         detail: Option<String>,
         status_glyph: char,
         is_error: bool,
@@ -228,26 +236,162 @@ pub enum ConversationChange {
 }
 
 fn conversation_transcript(session: &RuntimeSession) -> Vec<TranscriptItem> {
-    use soteria_providers::ProviderMessage;
-    session
-        .messages()
-        .into_iter()
-        .filter_map(|message| match message {
-            ProviderMessage::User { content } | ProviderMessage::UserMultimodal { content, .. } => {
-                Some(TranscriptItem::User { text: content })
+    use soteria_core::events::SemanticEvent;
+    use std::collections::HashMap;
+
+    let Ok(messages) = session.storage().load_messages(&session.session_id) else {
+        return Vec::new();
+    };
+    let semantic_events = session
+        .storage()
+        .load_semantic_events(&session.session_id)
+        .unwrap_or_default();
+
+    let mut progress_by_tool: HashMap<String, Vec<String>> = HashMap::new();
+    let mut diffs_by_tool: HashMap<String, String> = HashMap::new();
+    for env in semantic_events {
+        match env.event {
+            SemanticEvent::ToolProgress {
+                tool_use_id,
+                summary,
+                detail_line,
+            } => {
+                let line = match detail_line {
+                    Some(d) if !d.trim().is_empty() => format!("{summary} — {d}"),
+                    _ => summary,
+                };
+                progress_by_tool.entry(tool_use_id).or_default().push(line);
             }
-            ProviderMessage::Assistant {
-                content: Some(text),
-                ..
-            } => Some(TranscriptItem::Assistant {
-                turn_id: None,
-                text,
-                thinking: None,
-                thinking_expanded: false,
-            }),
-            _ => None,
-        })
-        .collect()
+            SemanticEvent::FileChanged { change } => {
+                if let (Some(id), Some(diff)) = (change.tool_use_id, change.diff_text) {
+                    diffs_by_tool.insert(id, diff);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut out = Vec::new();
+    let mut turn_counter = 0usize;
+    let mut pending_thinking: Option<String> = None;
+
+    for m in messages {
+        match m.role.as_str() {
+            "user" => {
+                if let Some(th) = pending_thinking.take() {
+                    out.push(TranscriptItem::Assistant {
+                        turn_id: Some(format!("turn-rehydrated-{turn_counter}")),
+                        text: String::new(),
+                        thinking: Some(th),
+                        thinking_expanded: false,
+                    });
+                }
+                turn_counter += 1;
+                out.push(TranscriptItem::User { text: m.content });
+            }
+            "thinking" => {
+                let buf = pending_thinking.get_or_insert_with(String::new);
+                if !buf.is_empty() {
+                    buf.push('\n');
+                }
+                buf.push_str(&m.content);
+            }
+            "assistant" => {
+                let th = pending_thinking.take();
+                if m.content.trim().is_empty() && th.is_none() {
+                    continue;
+                }
+                out.push(TranscriptItem::Assistant {
+                    turn_id: Some(format!("turn-rehydrated-{turn_counter}")),
+                    text: m.content,
+                    thinking: th,
+                    thinking_expanded: false,
+                });
+            }
+            "tool" => {
+                if let Some(th) = pending_thinking.take() {
+                    out.push(TranscriptItem::Assistant {
+                        turn_id: Some(format!("turn-rehydrated-{turn_counter}")),
+                        text: String::new(),
+                        thinking: Some(th),
+                        thinking_expanded: false,
+                    });
+                }
+                if let Ok(val) = serde_json::from_str::<serde_json::Value>(&m.content) {
+                    let tool_use_id = val
+                        .get("tool_use_id")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or_default()
+                        .to_string();
+                    let tool_name = val
+                        .get("tool_name")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("Tool")
+                        .to_string();
+                    let is_error = val
+                        .get("is_error")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    let arguments = val
+                        .get("arguments")
+                        .filter(|v| !v.is_null())
+                        .map(|v| serde_json::to_string_pretty(v).unwrap_or_else(|_| v.to_string()));
+                    let output = val
+                        .get("output")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.trim().is_empty())
+                        .map(str::to_string);
+                    let summary = val
+                        .get("summary")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string)
+                        .unwrap_or_else(|| {
+                            output
+                                .as_deref()
+                                .and_then(|o| o.lines().next())
+                                .map(|l| l.chars().take(72).collect())
+                                .unwrap_or_else(|| {
+                                    if is_error {
+                                        "failed".into()
+                                    } else {
+                                        "completed".into()
+                                    }
+                                })
+                        });
+                    let progress_lines = progress_by_tool.remove(&tool_use_id).unwrap_or_default();
+                    let detail = diffs_by_tool.remove(&tool_use_id).or(output);
+                    out.push(TranscriptItem::ToolEvent {
+                        turn_id: Some(format!("turn-rehydrated-{turn_counter}")),
+                        tool_use_id,
+                        tool_name,
+                        summary,
+                        arguments,
+                        progress_lines,
+                        approval_note: None,
+                        duration_ms: None,
+                        started_at: None,
+                        detail,
+                        status_glyph: if is_error { '×' } else { '✓' },
+                        is_error,
+                        is_running: false,
+                        expanded: false,
+                        streaming_chars: 0,
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if let Some(th) = pending_thinking {
+        out.push(TranscriptItem::Assistant {
+            turn_id: Some(format!("turn-rehydrated-{turn_counter}")),
+            text: String::new(),
+            thinking: Some(th),
+            thinking_expanded: false,
+        });
+    }
+    out
 }
 
 pub struct RunTuiOptions {
@@ -402,11 +546,23 @@ pub async fn run_interactive_tui(
                             }
                         }
                     }
+                    Ok(ModelDiscoveryOutcome::ComputerUseCandidates { role, result }) => {
+                        if let ModalState::Management(modal) = &mut state.modal {
+                            modal.finish_setup_candidates(role, result);
+                        }
+                    }
+                    Ok(ModelDiscoveryOutcome::ComputerUseQualification(report)) => {
+                        if let ModalState::Management(modal) = &mut state.modal {
+                            modal.finish_setup_qualification(report);
+                        }
+                    }
                     Err(join_err) => {
                         if let ModalState::ModelPicker(picker) = &mut state.modal {
                             picker.status = join_err;
                         } else if let ModalState::Providers(manager) = &mut state.modal {
                             manager.finish_probe(Err(join_err));
+                        } else if let ModalState::Management(modal) = &mut state.modal {
+                            modal.fail_setup_async(&join_err);
                         }
                     }
                 }
@@ -442,6 +598,7 @@ pub async fn run_interactive_tui(
 
         if !matches!(state.modal, ModalState::ModelPicker(_))
             && !matches!(&state.modal, ModalState::Providers(manager) if manager.probing)
+            && !matches!(&state.modal, ModalState::Management(modal) if modal.setup.as_ref().is_some_and(|w| w.loading))
             && let Some(job) = state.model_discovery.take()
         {
             job.abort();
@@ -603,6 +760,7 @@ fn apply_runtime_event(state: &mut AppStateSnapshot, ev: RuntimeEvent, session: 
         RuntimeEvent::ToolRequested {
             tool_name,
             tool_use_id,
+            arguments,
             ..
         } => {
             state.transcript.push(TranscriptItem::ToolEvent {
@@ -610,6 +768,11 @@ fn apply_runtime_event(state: &mut AppStateSnapshot, ev: RuntimeEvent, session: 
                 tool_use_id: tool_use_id.clone(),
                 tool_name,
                 summary: "running…".into(),
+                arguments,
+                progress_lines: Vec::new(),
+                approval_note: None,
+                duration_ms: None,
+                started_at: Some(std::time::Instant::now()),
                 detail: None,
                 status_glyph: '•',
                 is_error: false,
@@ -631,20 +794,21 @@ fn apply_runtime_event(state: &mut AppStateSnapshot, ev: RuntimeEvent, session: 
                 if let TranscriptItem::ToolEvent {
                     tool_use_id: id,
                     summary: s,
-                    detail,
+                    progress_lines,
                     is_running,
                     ..
                 } = item
                     && *id == tool_use_id
-                    && *is_running
                 {
-                    *s = summary;
-                    if let Some(line) = detail_line {
-                        let buf = detail.get_or_insert_with(String::new);
-                        if !buf.is_empty() {
-                            buf.push('\n');
-                        }
-                        buf.push_str(&line);
+                    let step_line = match &detail_line {
+                        Some(line) if !line.trim().is_empty() => format!("{summary} — {line}"),
+                        _ => summary.clone(),
+                    };
+                    if progress_lines.last().is_none_or(|prev| prev != &step_line) {
+                        progress_lines.push(step_line);
+                    }
+                    if *is_running {
+                        *s = summary;
                     }
                     break;
                 }
@@ -661,6 +825,8 @@ fn apply_runtime_event(state: &mut AppStateSnapshot, ev: RuntimeEvent, session: 
                 if let TranscriptItem::ToolEvent {
                     tool_use_id: id,
                     summary: s,
+                    duration_ms,
+                    started_at,
                     detail,
                     status_glyph,
                     is_error: err_flag,
@@ -672,6 +838,9 @@ fn apply_runtime_event(state: &mut AppStateSnapshot, ev: RuntimeEvent, session: 
                     *is_running = false;
                     *err_flag = is_error;
                     *status_glyph = if is_error { '×' } else { '✓' };
+                    if duration_ms.is_none() {
+                        *duration_ms = started_at.map(|st| st.elapsed().as_millis() as u64);
+                    }
                     *s = summary.unwrap_or_else(|| {
                         if is_error {
                             "failed".into()
@@ -689,13 +858,45 @@ fn apply_runtime_event(state: &mut AppStateSnapshot, ev: RuntimeEvent, session: 
             }
         }
         RuntimeEvent::PermissionRequested { approval, .. } => {
+            for item in state.transcript.iter_mut().rev() {
+                if let TranscriptItem::ToolEvent {
+                    tool_use_id,
+                    approval_note,
+                    ..
+                } = item
+                    && *tool_use_id == approval.tool_use_id
+                {
+                    *approval_note = Some(format!("Awaiting approval: {}", approval.reason));
+                    break;
+                }
+            }
             state.modal = ModalState::Approval {
                 request: approval,
                 selected_idx: 0,
             };
         }
-        RuntimeEvent::PermissionResolved { .. } => {
-            if matches!(state.modal, ModalState::Approval { .. }) {
+        RuntimeEvent::PermissionResolved { approved, .. } => {
+            if let ModalState::Approval { request, .. } = &state.modal {
+                let target_tool_id = request.tool_use_id.clone();
+                for item in state.transcript.iter_mut().rev() {
+                    if let TranscriptItem::ToolEvent {
+                        tool_use_id,
+                        approval_note,
+                        ..
+                    } = item
+                        && *tool_use_id == target_tool_id
+                    {
+                        *approval_note = Some(
+                            if approved {
+                                "Approved by user"
+                            } else {
+                                "Denied by user"
+                            }
+                            .into(),
+                        );
+                        break;
+                    }
+                }
                 state.modal = ModalState::None;
             }
         }
@@ -852,55 +1053,18 @@ fn handle_key_event(
             return false;
         }
         ModalState::EffortPicker {
-            choices,
-            selected,
-            wire_override: _,
-            wire_selected,
-            editing_wire,
+            choices, selected, ..
         } => {
-            use soteria_providers::ReasoningWireOverride;
             match key.code {
                 KeyCode::Esc => state.modal = ModalState::None,
-                KeyCode::Tab => *editing_wire = !*editing_wire,
-                KeyCode::Up => {
-                    if *editing_wire {
-                        let len = ReasoningWireOverride::ALL.len();
-                        *wire_selected = (*wire_selected + len - 1) % len;
-                    } else if !choices.is_empty() {
-                        *selected = (*selected + choices.len() - 1) % choices.len();
-                    }
+                KeyCode::Up if !choices.is_empty() => {
+                    *selected = (*selected + choices.len() - 1) % choices.len();
                 }
-                KeyCode::Down => {
-                    if *editing_wire {
-                        let len = ReasoningWireOverride::ALL.len();
-                        *wire_selected = (*wire_selected + 1) % len;
-                    } else if !choices.is_empty() {
-                        *selected = (*selected + 1) % choices.len();
-                    }
+                KeyCode::Down if !choices.is_empty() => {
+                    *selected = (*selected + 1) % choices.len();
                 }
                 KeyCode::Enter => {
-                    if *editing_wire {
-                        let mode = ReasoningWireOverride::ALL[*wire_selected];
-                        let w_sel = *wire_selected;
-                        let cmd = format!("/effort mode {}", mode.as_str());
-                        let _ = handle_composer_submit(state, session, cmd, false);
-                        state.reasoning = session.reasoning_capability();
-                        state.reasoning_status = session.reasoning_support_status();
-                        state.effort_label = session.effort_status_label();
-                        let updated_choices = state.reasoning.choices();
-                        let sel = session
-                            .reasoning_value()
-                            .ok()
-                            .and_then(|v| updated_choices.iter().position(|&c| c == v))
-                            .unwrap_or(0);
-                        state.modal = ModalState::EffortPicker {
-                            choices: updated_choices,
-                            selected: sel,
-                            wire_override: mode,
-                            wire_selected: w_sel,
-                            editing_wire: false,
-                        };
-                    } else if let Some(&choice) = choices.get(*selected) {
+                    if let Some(&choice) = choices.get(*selected) {
                         let cmd = format!("/effort {choice}");
                         state.modal = ModalState::None;
                         return handle_composer_submit(state, session, cmd, false);
@@ -1330,28 +1494,13 @@ fn handle_mouse_event(
                 for (rect, idx) in &hits.modal_buttons {
                     if rect.contains((x, y).into()) {
                         match state.modal.clone() {
-                            ModalState::EffortPicker {
-                                choices,
-                                editing_wire,
-                                ..
-                            } => {
-                                if !editing_wire && let Some(value) = choices.get(*idx) {
+                            ModalState::EffortPicker { choices, .. } => {
+                                if let Some(value) = choices.get(*idx) {
                                     state.modal = ModalState::None;
                                     handle_composer_submit(
                                         state,
                                         session,
                                         format!("/effort {value}"),
-                                        false,
-                                    );
-                                } else if editing_wire
-                                    && let Some(mode) =
-                                        soteria_providers::ReasoningWireOverride::ALL.get(*idx)
-                                {
-                                    state.modal = ModalState::None;
-                                    handle_composer_submit(
-                                        state,
-                                        session,
-                                        format!("/effort mode {}", mode.as_str()),
                                         false,
                                     );
                                 }
@@ -1697,24 +1846,37 @@ fn handle_composer_submit(
                 };
             }
             CommandId::Effort if args.is_empty() => {
-                let choices = state.reasoning.choices();
+                let is_custom_unknown =
+                    matches!(state.reasoning, soteria_providers::ReasoningCapability::Unavailable);
+                let choices = match state.reasoning {
+                    soteria_providers::ReasoningCapability::Budget { min, max, disable } => {
+                        let mut out = vec!["default", "auto"];
+                        if disable {
+                            out.push("off");
+                        }
+                        for preset in ["1024", "4096", "8192", "16384", "32768"] {
+                            if let Ok(v) = preset.parse::<u32>()
+                                && (min..=max).contains(&v)
+                            {
+                                out.push(preset);
+                            }
+                        }
+                        out
+                    }
+                    soteria_providers::ReasoningCapability::Unavailable => {
+                        vec!["default", "none", "minimal", "low", "medium", "high", "xhigh", "max"]
+                    }
+                    other => other.choices(),
+                };
                 let selected = session
                     .reasoning_value()
                     .ok()
                     .and_then(|v| choices.iter().position(|&c| c == v))
                     .unwrap_or(0);
-                let wire_override = session.reasoning_wire_override();
-                let wire_selected = soteria_providers::ReasoningWireOverride::ALL
-                    .iter()
-                    .position(|&m| m == wire_override)
-                    .unwrap_or(0);
-                let editing_wire = choices.is_empty();
                 state.modal = ModalState::EffortPicker {
                     choices,
                     selected,
-                    wire_override,
-                    wire_selected,
-                    editing_wire,
+                    is_custom_unknown,
                 };
             }
             CommandId::Effort | CommandId::Thinking => {
@@ -2135,6 +2297,8 @@ fn handle_composer_submit(
                         session,
                         crate::management::ManagementTab::ComputerUse,
                     );
+                } else if trimmed == "setup" {
+                    crate::management::open_computer_use_setup(state, session);
                 } else if trimmed == "status" {
                     state.transcript.push(TranscriptItem::SystemNotice {
                         text: session.computer_use_status_report(),
@@ -2148,7 +2312,7 @@ fn handle_composer_submit(
                         .to_string();
                     if instr.is_empty() {
                         state.transcript.push(TranscriptItem::SystemNotice {
-                            text: "Usage: /computer-use [status|run <instruction>]".into(),
+                            text: "Usage: /computer-use [setup|status|run <instruction>]".into(),
                             is_error: true,
                         });
                     } else {
