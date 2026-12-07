@@ -67,6 +67,29 @@ pub struct RuntimeSession {
     events_tx: broadcast::Sender<RuntimeEvent>,
 }
 
+fn route_key(provider: &dyn ProviderAdapter) -> String {
+    use sha2::{Digest, Sha256};
+    let endpoint = provider.endpoint().unwrap_or("").trim_end_matches('/');
+    format!(
+        "{}:{}",
+        provider.kind().display_name(),
+        hex::encode(Sha256::digest(endpoint.as_bytes()))
+    )
+}
+
+fn validate_model(model: &str) -> Result<(), String> {
+    if model.is_empty()
+        || model.len() > 512
+        || !model
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"-_.:/@+".contains(&c))
+        || model.split('/').any(|part| matches!(part, "" | "." | ".."))
+    {
+        return Err("Invalid model identifier.".into());
+    }
+    Ok(())
+}
+
 impl RuntimeSession {
     pub fn subscribe(&self) -> broadcast::Receiver<RuntimeEvent> {
         self.events_tx.subscribe()
@@ -91,6 +114,37 @@ impl RuntimeSession {
             last_turn_duration_ms: g.last_turn_duration_ms,
             last_error: g.last_error.clone(),
         }
+    }
+
+    pub async fn available_models(&self) -> Result<Vec<String>, String> {
+        let adapter = self
+            .provider
+            .lock()
+            .expect("provider mutex")
+            .clone()
+            .ok_or("Configure a provider first.")?;
+        adapter.list_models().await.map_err(|err| err.to_string())
+    }
+
+    pub fn select_model(&self, model: &str) -> Result<String, String> {
+        let binding = self.provider.lock().expect("provider mutex");
+        let adapter = binding.as_ref().ok_or("Configure a provider first.")?;
+        let model = if model == "default" {
+            adapter.model()
+        } else {
+            model
+        };
+        validate_model(model)?;
+        let mut state = self.inner.lock().expect("session mutex");
+        if state.active_turn_id.is_some() {
+            return Err("Finish the current turn before changing models.".into());
+        }
+        self.storage
+            .save_model_choice(&route_key(adapter.as_ref()), &self.session_id, model, true)
+            .map_err(|e| e.to_string())?;
+        state.model = Some(model.into());
+        state.last_usage = None;
+        Ok(model.into())
     }
 
     pub fn provider_label(&self) -> Option<String> {
@@ -332,17 +386,16 @@ impl RuntimeSession {
 
     /// Executes one full interactive turn (provider stream -> tool calls with policy/approval -> follow-up stream).
     pub async fn submit_user_turn(&self, user_text: &str) -> Result<String, String> {
-        let provider = {
-            let p = self.provider.lock().expect("provider mutex");
-            p.clone()
-        }
-        .ok_or_else(|| ProviderError::Unconfigured.to_string())?;
-
         let turn_id = Uuid::new_v4().to_string();
         let cancel = CancellationToken::new();
         let started = std::time::Instant::now();
 
-        {
+        let (provider, model) = {
+            let binding = self.provider.lock().expect("provider mutex");
+            let provider = binding
+                .as_ref()
+                .cloned()
+                .ok_or_else(|| ProviderError::Unconfigured.to_string())?;
             let mut g = self.inner.lock().expect("session mutex");
             if g.active_turn_id.is_some() {
                 return Err("A turn is already running in this session".into());
@@ -356,7 +409,9 @@ impl RuntimeSession {
             g.messages.push(ProviderMessage::User {
                 content: user_text.to_string(),
             });
-        }
+            let model = g.model.clone().unwrap_or_else(|| provider.model().into());
+            (provider, model)
+        };
         let _ = self.storage.append_message(
             &self.session_id,
             &Uuid::new_v4().to_string(),
@@ -368,12 +423,11 @@ impl RuntimeSession {
             session_id: self.session_id.clone(),
             turn_id: turn_id.clone(),
         });
-        self.set_phase(
-            ExecutionPhase::ProviderWait,
-            Some(provider.model().to_string()),
-        );
+        self.set_phase(ExecutionPhase::ProviderWait, Some(model.clone()));
 
-        let turn_result = self.run_turn_loop(provider, &turn_id, cancel.clone()).await;
+        let turn_result = self
+            .run_turn_loop(provider, &model, &turn_id, cancel.clone())
+            .await;
 
         let duration_ms = started.elapsed().as_millis() as u64;
         let cancelled = cancel.is_cancelled();
@@ -439,6 +493,7 @@ impl RuntimeSession {
     async fn run_turn_loop(
         &self,
         provider: Arc<dyn ProviderAdapter>,
+        model: &str,
         turn_id: &str,
         cancel: CancellationToken,
     ) -> Result<String, String> {
@@ -467,7 +522,7 @@ impl RuntimeSession {
             };
 
             let req = ProviderChatRequest {
-                model: provider.model().to_string(),
+                model: model.to_owned(),
                 messages: messages_snapshot,
                 tools: self.tools.specs(),
                 max_tokens: Some(4096),
@@ -728,7 +783,16 @@ impl RuntimeSession {
                     g.messages.push(ProviderMessage::Tool {
                         tool_call_id: tc.id,
                         name: tc.name,
-                        content: tool_output,
+                        content:
+                            soteria_security::untrusted::format_untrusted_data_channel_for_model(
+                                &soteria_security::untrusted::wrap_untrusted_external_content(
+                                    &tc_name,
+                                    Some("text/plain"),
+                                    &tool_output,
+                                    soteria_core::workbench::TrustLevel::UntrustedExternal,
+                                ),
+                            ),
+
                         is_error,
                     });
                 }
@@ -789,6 +853,23 @@ impl AgentSessionRuntime {
         &self.storage
     }
 
+    fn model_for_session(
+        &self,
+        provider: Option<&Arc<dyn ProviderAdapter>>,
+        session_id: &str,
+    ) -> Result<Option<String>, String> {
+        let Some(adapter) = provider else {
+            return Ok(None);
+        };
+        let model = self
+            .storage
+            .preferred_model(&route_key(adapter.as_ref()), session_id)
+            .map_err(|err| err.to_string())?
+            .unwrap_or_else(|| adapter.model().into());
+        validate_model(&model)?;
+        Ok(Some(model))
+    }
+
     pub fn create_session(
         &self,
         cwd: impl Into<PathBuf>,
@@ -798,7 +879,7 @@ impl AgentSessionRuntime {
         let cwd_path = cwd.into();
         let session_id = Uuid::new_v4().to_string();
         let now = Utc::now().to_rfc3339();
-        let model = provider.as_ref().map(|p| p.model().to_string());
+        let model = self.model_for_session(provider.as_ref(), &session_id)?;
         let provider_label = provider
             .as_ref()
             .map(|p| p.kind().display_name().to_string());
@@ -815,6 +896,12 @@ impl AgentSessionRuntime {
                 updated_at: now,
             })
             .map_err(|e| e.to_string())?;
+
+        if let (Some(adapter), Some(model)) = (&provider, &model) {
+            self.storage
+                .save_model_choice(&route_key(adapter.as_ref()), &session_id, model, false)
+                .map_err(|err| err.to_string())?;
+        }
 
         self.storage
             .append_semantic_event(
@@ -960,7 +1047,7 @@ impl AgentSessionRuntime {
             })
             .collect();
 
-        let model = provider.as_ref().map(|p| p.model().to_string());
+        let model = self.model_for_session(provider.as_ref(), session_id)?;
         let provider_label = provider
             .as_ref()
             .map(|p| p.kind().display_name().to_string());

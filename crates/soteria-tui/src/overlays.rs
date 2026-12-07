@@ -89,6 +89,9 @@ pub fn render_active_overlay(
     hits: &mut HitRegions,
 ) {
     match &state.modal {
+        ModalState::ModelPicker(picker) => {
+            crate::model_picker::render(frame, area, picker, state, theme, hits)
+        }
         ModalState::CommandPalette {
             query,
             selected_idx,
@@ -125,7 +128,7 @@ pub fn render_active_overlay(
     }
 }
 
-fn overlay_frame(
+pub(crate) fn overlay_frame(
     frame: &mut Frame<'_>,
     area: Rect,
     title: &str,

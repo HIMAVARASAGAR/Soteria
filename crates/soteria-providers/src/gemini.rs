@@ -28,6 +28,7 @@ impl GeminiAdapter {
             .filter(|k| !k.trim().is_empty())
             .ok_or(ProviderError::Unconfigured)?;
         let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(std::time::Duration::from_secs(15))
             .build()
             .map_err(|e| ProviderError::Transport(e.to_string()))?;
@@ -171,6 +172,20 @@ impl ProviderAdapter for GeminiAdapter {
         &self.model
     }
 
+    fn endpoint(&self) -> Option<&str> {
+        Some(&self.base_url)
+    }
+
+    async fn list_models(&self) -> Result<Vec<String>, ProviderError> {
+        crate::discover_models(&ResolvedProviderConfig {
+            kind: self.kind(),
+            model: self.model.clone(),
+            base_url: Some(self.base_url.clone()),
+            api_key: Some(self.api_key.clone()),
+        })
+        .await
+    }
+
     async fn stream_chat(
         &self,
         req: ProviderChatRequest,
@@ -179,8 +194,8 @@ impl ProviderAdapter for GeminiAdapter {
     ) -> Result<(), ProviderError> {
         let model_path = req.model.strip_prefix("models/").unwrap_or(&req.model);
         let url = format!(
-            "{}/v1beta/models/{model_path}:streamGenerateContent?alt=sse&key={}",
-            self.base_url, self.api_key
+            "{}/v1beta/models/{model_path}:streamGenerateContent?alt=sse",
+            self.base_url
         );
         let payload = self.build_payload(&req);
 
@@ -189,7 +204,11 @@ impl ProviderAdapter for GeminiAdapter {
             if cancel.is_cancelled() {
                 return Err(ProviderError::Cancelled);
             }
-            let builder = self.client.post(&url).json(&payload);
+            let builder = self
+                .client
+                .post(&url)
+                .header("x-goog-api-key", &self.api_key)
+                .json(&payload);
             let sent = tokio::select! {
                 _ = cancel.cancelled() => return Err(ProviderError::Cancelled),
                 res = builder.send() => res,

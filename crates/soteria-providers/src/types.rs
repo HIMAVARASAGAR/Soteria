@@ -38,7 +38,7 @@ impl ProviderKind {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct ResolvedProviderConfig {
     pub kind: ProviderKind,
     pub model: String,
@@ -46,11 +46,52 @@ pub struct ResolvedProviderConfig {
     pub api_key: Option<String>,
 }
 
+impl std::fmt::Debug for ResolvedProviderConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ResolvedProviderConfig")
+            .field("kind", &self.kind)
+            .finish_non_exhaustive()
+    }
+}
+
 impl ResolvedProviderConfig {
     /// Resolves provider configuration strictly from explicit environment/config.
     /// Never injects hidden gateways (`opengateway.gitlawb.com`) or performs silent cross-provider fallback.
     pub fn from_env() -> Option<Self> {
-        let vars: Vec<(String, String)> = std::env::vars().collect();
+        let vars: Vec<_> = [
+            "CLAUDE_CODE_USE_GITHUB",
+            "GITHUB_TOKEN",
+            "GH_TOKEN",
+            "GITHUB_MODEL",
+            "GITHUB_MODELS_BASE_URL",
+            "CLAUDE_CODE_USE_MISTRAL",
+            "MISTRAL_API_KEY",
+            "MISTRAL_MODEL",
+            "MISTRAL_BASE_URL",
+            "CLAUDE_CODE_USE_OPENAI",
+            "OPENAI_BASE_URL",
+            "OPENAI_API_BASE",
+            "OPENAI_MODEL",
+            "OPENAI_API_KEY",
+            "ANTHROPIC_API_KEY",
+            "ANTHROPIC_BASE_URL",
+            "ANTHROPIC_MODEL",
+            "CLAUDE_CODE_USE_GEMINI",
+            "GEMINI_API_KEY",
+            "GOOGLE_API_KEY",
+            "GEMINI_MODEL",
+            "GEMINI_BASE_URL",
+            "CLAUDE_CODE_USE_OLLAMA",
+            "OLLAMA_HOST",
+            "OLLAMA_MODEL",
+        ]
+        .into_iter()
+        .filter_map(|key| {
+            std::env::var(key)
+                .ok()
+                .map(|value| (key.to_string(), value))
+        })
+        .collect();
         Self::from_pairs(&vars)
     }
 
@@ -75,7 +116,7 @@ impl ResolvedProviderConfig {
         };
 
         if truthy("CLAUDE_CODE_USE_GITHUB")
-            && let Some(key) = non_empty("GITHUB_TOKEN").or_else(|| non_empty("OPENAI_API_KEY"))
+            && let Some(key) = non_empty("GITHUB_TOKEN").or_else(|| non_empty("GH_TOKEN"))
         {
             return Some(Self {
                 kind: ProviderKind::GitHubModels,
@@ -113,7 +154,9 @@ impl ResolvedProviderConfig {
                 .or_else(|| non_empty("OPENAI_API_BASE"))
                 .unwrap_or_else(|| "https://api.openai.com/v1".into());
             let api_key = non_empty("OPENAI_API_KEY");
-            let is_local = base_url.contains("127.0.0.1") || base_url.contains("localhost");
+            let is_local = url::Url::parse(&base_url).is_ok_and(|url| {
+                matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"))
+            });
             if api_key.is_some() || is_local {
                 return Some(Self {
                     kind: ProviderKind::OpenAiCompatible,
@@ -182,128 +225,7 @@ pub fn build_provider_adapter(
     }
 }
 
-/// Discovers available models from explicit configured provider endpoints (`GET /models` or Ollama `/api/tags`).
-pub async fn discover_models(cfg: &ResolvedProviderConfig) -> Result<Vec<String>, ProviderError> {
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(10))
-        .build()
-        .map_err(|e| ProviderError::Transport(e.to_string()))?;
-
-    match cfg.kind {
-        ProviderKind::Anthropic => {
-            let base = cfg
-                .base_url
-                .as_deref()
-                .unwrap_or("https://api.anthropic.com")
-                .trim_end_matches('/');
-            let url = format!("{base}/v1/models");
-            let mut req = client.get(&url).header("anthropic-version", "2023-06-01");
-            if let Some(ref key) = cfg.api_key {
-                req = req.header("x-api-key", key);
-            }
-            let resp = req
-                .send()
-                .await
-                .map_err(|e| ProviderError::Transport(e.to_string()))?;
-            if !resp.status().is_success() {
-                return Err(ProviderError::Http {
-                    status: resp.status().as_u16(),
-                    message: format!("Model discovery failed at {url}"),
-                });
-            }
-            let v: Value = resp
-                .json()
-                .await
-                .map_err(|e| ProviderError::Protocol(e.to_string()))?;
-            Ok(v.get("data")
-                .and_then(|d| d.as_array())
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|item| {
-                            item.get("id").and_then(|s| s.as_str()).map(String::from)
-                        })
-                        .collect()
-                })
-                .unwrap_or_default())
-        }
-        ProviderKind::Gemini => {
-            let base = cfg
-                .base_url
-                .as_deref()
-                .unwrap_or("https://generativelanguage.googleapis.com")
-                .trim_end_matches('/');
-            let key = cfg.api_key.as_deref().unwrap_or("");
-            let url = format!("{base}/v1beta/models?key={key}");
-            let resp = client
-                .get(&url)
-                .send()
-                .await
-                .map_err(|e| ProviderError::Transport(e.to_string()))?;
-            if !resp.status().is_success() {
-                return Err(ProviderError::Http {
-                    status: resp.status().as_u16(),
-                    message: "Gemini model discovery failed".into(),
-                });
-            }
-            let v: Value = resp
-                .json()
-                .await
-                .map_err(|e| ProviderError::Protocol(e.to_string()))?;
-            Ok(v.get("models")
-                .and_then(|d| d.as_array())
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|item| {
-                            item.get("name")
-                                .and_then(|s| s.as_str())
-                                .map(|s| s.strip_prefix("models/").unwrap_or(s).to_string())
-                        })
-                        .collect()
-                })
-                .unwrap_or_default())
-        }
-        ProviderKind::OpenAiCompatible
-        | ProviderKind::Ollama
-        | ProviderKind::GitHubModels
-        | ProviderKind::Mistral => {
-            let base = cfg
-                .base_url
-                .as_deref()
-                .unwrap_or("https://api.openai.com/v1")
-                .trim_end_matches('/');
-            let url = format!("{base}/models");
-            let mut req = client.get(&url);
-            if let Some(ref key) = cfg.api_key {
-                req = req.bearer_auth(key);
-            }
-            let resp = req
-                .send()
-                .await
-                .map_err(|e| ProviderError::Transport(e.to_string()))?;
-            if !resp.status().is_success() {
-                return Err(ProviderError::Http {
-                    status: resp.status().as_u16(),
-                    message: format!("Model discovery failed at {url}"),
-                });
-            }
-            let v: Value = resp
-                .json()
-                .await
-                .map_err(|e| ProviderError::Protocol(e.to_string()))?;
-            Ok(v.get("data")
-                .and_then(|d| d.as_array())
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|item| {
-                            item.get("id").and_then(|s| s.as_str()).map(String::from)
-                        })
-                        .collect()
-                })
-                .unwrap_or_default())
-        }
-        ProviderKind::DeterministicOnly => Ok(Vec::new()),
-    }
-}
+pub use crate::discovery::discover_models;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ToolCallItem {
@@ -424,6 +346,15 @@ impl ProviderError {
 pub trait ProviderAdapter: Send + Sync {
     fn kind(&self) -> ProviderKind;
     fn model(&self) -> &str;
+    fn endpoint(&self) -> Option<&str> {
+        None
+    }
+
+    async fn list_models(&self) -> Result<Vec<String>, ProviderError> {
+        Err(ProviderError::Protocol(
+            "Model discovery is unavailable for this provider".into(),
+        ))
+    }
 
     async fn stream_chat(
         &self,

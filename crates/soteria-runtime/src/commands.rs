@@ -2,6 +2,7 @@
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CommandId {
+    Model,
     Context,
     Compact,
     Theme,
@@ -30,6 +31,14 @@ pub struct CommandSpec {
 }
 
 pub const COMMANDS: &[CommandSpec] = &[
+    CommandSpec {
+        id: CommandId::Model,
+        slash: "/model",
+        aliases: &[],
+        arguments: "[model|default|refresh]",
+        label: "Discover models or select a model for the active provider",
+        category: "Providers",
+    },
     CommandSpec {
         id: CommandId::Security,
         slash: "/security",

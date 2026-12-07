@@ -29,6 +29,7 @@ impl OpenAiCompatibleAdapter {
         kind: ProviderKind,
     ) -> Result<Self, ProviderError> {
         let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(std::time::Duration::from_secs(15))
             .build()
             .map_err(|e| ProviderError::Transport(e.to_string()))?;
@@ -153,6 +154,20 @@ impl ProviderAdapter for OpenAiCompatibleAdapter {
 
     fn model(&self) -> &str {
         &self.model
+    }
+
+    fn endpoint(&self) -> Option<&str> {
+        Some(&self.base_url)
+    }
+
+    async fn list_models(&self) -> Result<Vec<String>, ProviderError> {
+        crate::discover_models(&ResolvedProviderConfig {
+            kind: self.kind(),
+            model: self.model.clone(),
+            base_url: Some(self.base_url.clone()),
+            api_key: self.api_key.clone(),
+        })
+        .await
     }
 
     async fn stream_chat(

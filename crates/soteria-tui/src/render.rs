@@ -78,6 +78,7 @@ fn render_header(
         ModalState::SessionPicker { .. } => "Sessions",
         ModalState::ConfigDrawer { .. } => "Config",
         ModalState::DiffReview { .. } => "Diff Review",
+        ModalState::ModelPicker(_) => "Models",
         ModalState::HelpDrawer { .. } => "Help",
         ModalState::None => {
             if state.active_turn_spinner.is_some() {

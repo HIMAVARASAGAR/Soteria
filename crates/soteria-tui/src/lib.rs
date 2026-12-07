@@ -1,6 +1,7 @@
 //! Pure Ratatui + Crossterm presentation layer bound to Soteria themes and runtime snapshots.
 
 pub mod app;
+mod model_picker;
 pub mod overlays;
 pub mod render;
 pub mod terminal;

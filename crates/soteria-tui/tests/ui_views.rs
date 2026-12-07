@@ -28,6 +28,7 @@ fn base_state(palette: SoteriaPaletteId) -> AppStateSnapshot {
         active_turn_spinner: None,
         input: String::new(),
         conversation_change: None,
+        model_discovery: None,
         completion_index: 0,
         input_cursor_cols: 0,
         scroll_from_bottom: 0,

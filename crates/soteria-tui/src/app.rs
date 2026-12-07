@@ -39,6 +39,7 @@ pub enum ModalState {
         query: String,
         selected_idx: usize,
     },
+    ModelPicker(crate::model_picker::ModelPicker),
     ThemeStudio {
         saved_id: SoteriaPaletteId,
         selected_idx: usize,
@@ -129,6 +130,7 @@ pub struct AppStateSnapshot {
     pub active_turn_spinner: Option<(String, String)>,
     pub input: String,
     pub conversation_change: Option<ConversationChange>,
+    pub model_discovery: Option<tokio::task::JoinHandle<Result<Vec<String>, String>>>,
     pub completion_index: usize,
     pub input_cursor_cols: usize,
     pub scroll_from_bottom: u16,
@@ -203,6 +205,7 @@ pub async fn run_interactive_tui(
         active_turn_spinner: None,
         input: String::new(),
         conversation_change: None,
+        model_discovery: None,
         completion_index: 0,
         input_cursor_cols: 0,
         scroll_from_bottom: 0,
@@ -241,8 +244,26 @@ pub async fn run_interactive_tui(
                     apply_runtime_event(&mut state, rt_ev, &session);
                 }
             }
+            result = async {
+                match &mut state.model_discovery {
+                    Some(job) => job.await.map_err(|err| err.to_string()).and_then(|v| v),
+                    None => std::future::pending().await,
+                }
+            } => {
+                state.model_discovery = None;
+                if let ModalState::ModelPicker(picker) = &mut state.modal {
+                    match result {
+                        Ok(models) => {
+                            picker.status = format!("{} models returned by the provider", models.len());
+                            picker.models = models;
+                            picker.selected = 0;
+                        }
+                        Err(err) => picker.status = err,
+                    }
+                }
+            }
             Some(new_modal) = modal_rx.recv() => {
-                state.modal = new_modal;
+                if matches!(state.modal, ModalState::None) { state.modal = new_modal; }
             }
             term_ev = reader.next() => {
                 match term_ev {
@@ -259,6 +280,11 @@ pub async fn run_interactive_tui(
                     Some(Err(_)) | None => break,
                 }
             }
+        }
+        if !matches!(state.modal, ModalState::ModelPicker(_))
+            && let Some(job) = state.model_discovery.take()
+        {
+            job.abort();
         }
         if let Some(change) = state.conversation_change.take() {
             let id = match &change {
@@ -491,6 +517,10 @@ fn handle_key_event(
                 }
                 _ => {}
             }
+            return false;
+        }
+        ModalState::ModelPicker(_) => {
+            crate::model_picker::key(state, session, key);
             return false;
         }
         ModalState::CommandPalette {
@@ -770,6 +800,16 @@ fn handle_mouse_event(
             for (rect, idx) in &hits.modal_buttons {
                 if rect.contains((x, y).into()) {
                     match state.modal.clone() {
+                        ModalState::ModelPicker(_) => {
+                            if let ModalState::ModelPicker(picker) = &mut state.modal {
+                                picker.selected = *idx;
+                            }
+                            crate::model_picker::key(
+                                state,
+                                session,
+                                crossterm::event::KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+                            );
+                        }
                         ModalState::TrustDialog { .. } => {
                             *should_quit = activate_trust_choice(state, session, *idx);
                         }
@@ -955,6 +995,12 @@ fn handle_composer_submit(
                     selected_idx: 0,
                 };
             }
+            CommandId::Model => match args {
+                "" | "refresh" => crate::model_picker::refresh(state,session),
+                "help" | "-h" | "--help" => state.transcript.push(TranscriptItem::SystemNotice {text:"/model opens the catalog. /model <id> selects an identifier. /model default restores the configured model.".into(),is_error:false}),
+                "list" | "show" | "display" | "current" | "view" | "get" | "check" | "describe" | "print" | "version" | "about" | "status" | "?" => state.transcript.push(TranscriptItem::SystemNotice {text:format!("Current model: {}",session.diagnostics().model.as_deref().unwrap_or("none")),is_error:false}),
+                model => crate::model_picker::activate(state,session,model),
+            },
             CommandId::Context => {
                 state.modal = ModalState::ContextInspector {
                     report: session.context_usage(),

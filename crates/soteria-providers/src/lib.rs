@@ -1,6 +1,7 @@
 //! Normalized LLM provider adapters, error classification, retry/backoff, and explicit configuration validation.
 
 pub mod anthropic;
+mod discovery;
 pub mod error_classify;
 pub mod gemini;
 pub mod openai;

@@ -133,6 +133,12 @@ impl StorageDb {
     fn init_schema(conn: &Connection) -> Result<(), StorageError> {
         conn.execute_batch(
             "
+            CREATE TABLE IF NOT EXISTS model_preferences (
+                route TEXT NOT NULL,
+                session_id TEXT NOT NULL,
+                model TEXT NOT NULL,
+                PRIMARY KEY (route, session_id)
+            );
             CREATE TABLE IF NOT EXISTS workspace_decisions (
                 path BLOB PRIMARY KEY,
                 identity TEXT NOT NULL,
@@ -219,6 +225,38 @@ impl StorageDb {
                 rec.updated_at
             ],
         )?;
+        Ok(())
+    }
+
+    pub fn preferred_model(
+        &self,
+        route: &str,
+        session: &str,
+    ) -> Result<Option<String>, StorageError> {
+        Ok(self.conn.lock().expect("db mutex").query_row(
+            "SELECT model FROM model_preferences WHERE route=?1 AND session_id IN (?2,'') ORDER BY (session_id=?2) DESC LIMIT 1",
+            params![route,session], |row| row.get(0)).optional()?)
+    }
+
+    pub fn save_model_choice(
+        &self,
+        route: &str,
+        session: &str,
+        model: &str,
+        persist_default: bool,
+    ) -> Result<(), StorageError> {
+        let mut conn = self.conn.lock().expect("db mutex");
+        let tx = conn.transaction()?;
+        let sql = "INSERT INTO model_preferences(route,session_id,model) VALUES (?1,?2,?3) ON CONFLICT(route,session_id) DO UPDATE SET model=excluded.model";
+        if persist_default {
+            tx.execute(sql, params![route, "", model])?;
+        }
+        tx.execute(sql, params![route, session, model])?;
+        tx.execute(
+            "UPDATE sessions SET model=?2 WHERE id=?1",
+            params![session, model],
+        )?;
+        tx.commit()?;
         Ok(())
     }
 

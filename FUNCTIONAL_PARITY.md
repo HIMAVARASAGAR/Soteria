@@ -202,3 +202,5 @@ Source: src/integrations/generated/integrationArtifacts.generated.ts, PROVIDER_P
 | clear, reset, new | Fresh session ID and runtime context, previous conversation preserved in SQLite | Hook and background task handling |
 | resume, continue | Same-workspace selection, UUID lookup and attachment, visible user and assistant history. Direct lookup also removes the 200-recent-session cutoff from CLI restore. | Named sessions, related worktrees, tool history and per-session model restoration |
 | theme, themes | Picker and command argument share dispatch, theme persists | Full original settings and custom theme editing |
+| model | Search and select a discovered ID, select a custom ID, reset to configured default, refresh or inspect. Runtime request and restart/restore tests cover endpoint isolation. | Profile-aware catalogs, extended metadata, organization policies and broader provider support |
+| workspace trust | First-use decisions, persistence, revalidation at startup, inspection and revocation, hidden ordinary indicators | Native Terminal.app qualification, non-Unix persistent identity |
