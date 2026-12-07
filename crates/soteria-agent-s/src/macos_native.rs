@@ -26,12 +26,6 @@ pub struct FrontmostAppInfo {
     pub bundle_id: String,
 }
 
-#[derive(Debug, Clone)]
-pub struct MacActionOutcome {
-    pub channel: String,
-    pub focus_restored: bool,
-}
-
 #[cfg(target_os = "macos")]
 unsafe extern "C" {
     fn soteria_macos_frontmost_app(
@@ -43,6 +37,8 @@ unsafe extern "C" {
     fn soteria_macos_find_window(
         app_query: *const std::ffi::c_char,
         isolate_agent_browser: std::ffi::c_int,
+        pinned_pid: i32,
+        pinned_wid: u32,
         out_wid: *mut u32,
         out_pid: *mut std::ffi::c_int,
         out_x: *mut f64,
@@ -52,56 +48,12 @@ unsafe extern "C" {
         title_buf: *mut std::ffi::c_char,
         title_cap: std::ffi::c_int,
     ) -> std::ffi::c_int;
-    fn soteria_macos_launch_agent_browser(
-        profile_dir: *const std::ffi::c_char,
-        initial_url: *const std::ffi::c_char,
-        err_buf: *mut std::ffi::c_char,
-        err_cap: std::ffi::c_int,
-    ) -> std::ffi::c_int;
     fn soteria_macos_read_ax_text(
         pid: std::ffi::c_int,
         wid: u32,
         max_chars: std::ffi::c_int,
         out_buf: *mut std::ffi::c_char,
         out_cap: std::ffi::c_int,
-    ) -> std::ffi::c_int;
-    fn soteria_macos_click(
-        pid: std::ffi::c_int,
-        screen_x: f64,
-        screen_y: f64,
-        num_clicks: std::ffi::c_int,
-        button: std::ffi::c_int,
-        allow_global: std::ffi::c_int,
-        channel_buf: *mut std::ffi::c_char,
-        channel_cap: std::ffi::c_int,
-        out_focus_restored: *mut std::ffi::c_int,
-    ) -> std::ffi::c_int;
-    fn soteria_macos_type_text(
-        pid: std::ffi::c_int,
-        opt_x: f64,
-        opt_y: f64,
-        has_xy: std::ffi::c_int,
-        text_utf8: *const std::ffi::c_char,
-        overwrite: std::ffi::c_int,
-        enter_key: std::ffi::c_int,
-        allow_global: std::ffi::c_int,
-        channel_buf: *mut std::ffi::c_char,
-        channel_cap: std::ffi::c_int,
-        out_focus_restored: *mut std::ffi::c_int,
-    ) -> std::ffi::c_int;
-    fn soteria_macos_key_and_scroll(
-        pid: std::ffi::c_int,
-        is_scroll: std::ffi::c_int,
-        x: f64,
-        y: f64,
-        dx: i32,
-        dy: i32,
-        keycode: i32,
-        cg_flags: u64,
-        allow_global: std::ffi::c_int,
-        channel_buf: *mut std::ffi::c_char,
-        channel_cap: std::ffi::c_int,
-        out_focus_restored: *mut std::ffi::c_int,
     ) -> std::ffi::c_int;
     fn soteria_macos_cu_hud_run() -> std::ffi::c_int;
 }
@@ -135,7 +87,11 @@ pub fn frontmost_app() -> Option<FrontmostAppInfo> {
     }
 }
 
-pub fn find_window(app_query: &str, isolate_agent_browser: bool) -> Option<TargetWindowInfo> {
+pub fn find_window(
+    app_query: &str,
+    isolate_agent_browser: bool,
+    pinned: Option<&TargetWindowInfo>,
+) -> Option<TargetWindowInfo> {
     #[cfg(target_os = "macos")]
     {
         let c_query = CString::new(app_query).ok()?;
@@ -150,6 +106,8 @@ pub fn find_window(app_query: &str, isolate_agent_browser: bool) -> Option<Targe
             soteria_macos_find_window(
                 c_query.as_ptr(),
                 i32::from(isolate_agent_browser),
+                pinned.map_or(0, |w| w.pid),
+                pinned.map_or(0, |w| w.window_id),
                 &mut wid,
                 &mut pid,
                 &mut x,
@@ -178,36 +136,8 @@ pub fn find_window(app_query: &str, isolate_agent_browser: bool) -> Option<Targe
     }
     #[cfg(not(target_os = "macos"))]
     {
-        let _ = (app_query, isolate_agent_browser);
+        let _ = (app_query, isolate_agent_browser, pinned);
         None
-    }
-}
-
-pub fn launch_agent_browser(profile_dir: &Path, initial_url: Option<&str>) -> Result<i32, String> {
-    #[cfg(target_os = "macos")]
-    {
-        let p = CString::new(profile_dir.to_string_lossy().as_ref()).map_err(|e| e.to_string())?;
-        let u = CString::new(initial_url.unwrap_or("")).map_err(|e| e.to_string())?;
-        let mut err = vec![0i8; 512];
-        let pid = unsafe {
-            soteria_macos_launch_agent_browser(p.as_ptr(), u.as_ptr(), err.as_mut_ptr(), 512)
-        };
-        if pid <= 0 {
-            let msg = unsafe { CStr::from_ptr(err.as_ptr()) }
-                .to_string_lossy()
-                .into_owned();
-            return Err(if msg.is_empty() {
-                "Failed launching isolated agent browser".into()
-            } else {
-                msg
-            });
-        }
-        Ok(pid)
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _ = (profile_dir, initial_url);
-        Err("Isolated AgentBrowser is currently implemented for macOS only.".into())
     }
 }
 
@@ -231,215 +161,6 @@ pub fn read_ax_text(pid: i32, wid: u32, max_chars: usize) -> Option<String> {
     {
         let _ = (pid, wid, max_chars);
         None
-    }
-}
-
-pub fn click(
-    pid: i32,
-    screen_x: f64,
-    screen_y: f64,
-    num_clicks: i32,
-    button: i32,
-    allow_global: bool,
-) -> Result<MacActionOutcome, String> {
-    #[cfg(target_os = "macos")]
-    {
-        let mut chan = vec![0i8; 64];
-        let mut restored = 0i32;
-        let rc = unsafe {
-            soteria_macos_click(
-                pid,
-                screen_x,
-                screen_y,
-                num_clicks,
-                button,
-                i32::from(allow_global),
-                chan.as_mut_ptr(),
-                64,
-                &mut restored,
-            )
-        };
-        let channel = unsafe { CStr::from_ptr(chan.as_ptr()) }
-            .to_string_lossy()
-            .into_owned();
-        if rc != 0 {
-            return Err(format!("Native macOS click blocked/failed ({channel})"));
-        }
-        Ok(MacActionOutcome {
-            channel,
-            focus_restored: restored != 0,
-        })
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _ = (pid, screen_x, screen_y, num_clicks, button, allow_global);
-        Err("macOS native bridge unavailable".into())
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-pub fn type_text(
-    pid: i32,
-    opt_xy: Option<(f64, f64)>,
-    text: &str,
-    overwrite: bool,
-    enter_key: bool,
-    allow_global: bool,
-) -> Result<MacActionOutcome, String> {
-    #[cfg(target_os = "macos")]
-    {
-        let c_text = CString::new(text).map_err(|e| e.to_string())?;
-        let mut chan = vec![0i8; 64];
-        let mut restored = 0i32;
-        let (has_xy, x, y) = match opt_xy {
-            Some((px, py)) => (1, px, py),
-            None => (0, 0.0, 0.0),
-        };
-        let rc = unsafe {
-            soteria_macos_type_text(
-                pid,
-                x,
-                y,
-                has_xy,
-                c_text.as_ptr(),
-                i32::from(overwrite),
-                i32::from(enter_key),
-                i32::from(allow_global),
-                chan.as_mut_ptr(),
-                64,
-                &mut restored,
-            )
-        };
-        let channel = unsafe { CStr::from_ptr(chan.as_ptr()) }
-            .to_string_lossy()
-            .into_owned();
-        if rc != 0 {
-            return Err(format!("Native macOS type failed ({channel})"));
-        }
-        Ok(MacActionOutcome {
-            channel,
-            focus_restored: restored != 0,
-        })
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _ = (pid, opt_xy, text, overwrite, enter_key, allow_global);
-        Err("macOS native bridge unavailable".into())
-    }
-}
-
-pub fn map_macos_hotkey(keys: &[String]) -> Option<(i32, u64)> {
-    const CMD_MASK: u64 = 1 << 20; // kCGEventFlagMaskCommand
-    const SHIFT_MASK: u64 = 1 << 17; // kCGEventFlagMaskShift
-    const ALT_MASK: u64 = 1 << 19; // kCGEventFlagMaskAlternate
-    const CTRL_MASK: u64 = 1 << 18; // kCGEventFlagMaskControl
-
-    let mut flags = 0u64;
-    let mut main_code: Option<i32> = None;
-    for k in keys {
-        match k.trim().to_ascii_lowercase().as_str() {
-            "cmd" | "command" | "win" | "super" => flags |= CMD_MASK,
-            "shift" => flags |= SHIFT_MASK,
-            "alt" | "option" => flags |= ALT_MASK,
-            "ctrl" | "control" => flags |= CTRL_MASK,
-            "enter" | "return" => main_code = Some(36),
-            "tab" => main_code = Some(48),
-            "space" => main_code = Some(49),
-            "delete" | "backspace" => main_code = Some(51),
-            "esc" | "escape" => main_code = Some(53),
-            "left" => main_code = Some(123),
-            "right" => main_code = Some(124),
-            "down" => main_code = Some(125),
-            "up" => main_code = Some(126),
-            "a" => main_code = Some(0),
-            "b" => main_code = Some(11),
-            "c" => main_code = Some(8),
-            "d" => main_code = Some(2),
-            "e" => main_code = Some(14),
-            "f" => main_code = Some(3),
-            "g" => main_code = Some(5),
-            "h" => main_code = Some(4),
-            "i" => main_code = Some(34),
-            "j" => main_code = Some(38),
-            "k" => main_code = Some(40),
-            "l" => main_code = Some(37),
-            "m" => main_code = Some(46),
-            "n" => main_code = Some(45),
-            "o" => main_code = Some(31),
-            "p" => main_code = Some(35),
-            "q" => main_code = Some(12),
-            "r" => main_code = Some(15),
-            "s" => main_code = Some(1),
-            "t" => main_code = Some(17),
-            "u" => main_code = Some(32),
-            "v" => main_code = Some(9),
-            "w" => main_code = Some(13),
-            "x" => main_code = Some(7),
-            "y" => main_code = Some(16),
-            "z" => main_code = Some(6),
-            _ => return None,
-        }
-    }
-    main_code.map(|kc| (kc, flags))
-}
-
-#[allow(clippy::too_many_arguments)]
-pub fn key_or_scroll(
-    pid: i32,
-    is_scroll: bool,
-    x: f64,
-    y: f64,
-    dx: i32,
-    dy: i32,
-    keycode: i32,
-    cg_flags: u64,
-    allow_global: bool,
-) -> Result<MacActionOutcome, String> {
-    #[cfg(target_os = "macos")]
-    {
-        let mut chan = vec![0i8; 64];
-        let mut restored = 0i32;
-        let rc = unsafe {
-            soteria_macos_key_and_scroll(
-                pid,
-                i32::from(is_scroll),
-                x,
-                y,
-                dx,
-                dy,
-                keycode,
-                cg_flags,
-                i32::from(allow_global),
-                chan.as_mut_ptr(),
-                64,
-                &mut restored,
-            )
-        };
-        let channel = unsafe { CStr::from_ptr(chan.as_ptr()) }
-            .to_string_lossy()
-            .into_owned();
-        if rc != 0 {
-            return Err(format!("Native macOS key/scroll failed ({channel})"));
-        }
-        Ok(MacActionOutcome {
-            channel,
-            focus_restored: restored != 0,
-        })
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _ = (
-            pid,
-            is_scroll,
-            x,
-            y,
-            dx,
-            dy,
-            keycode,
-            cg_flags,
-            allow_global,
-        );
-        Err("macOS native bridge unavailable".into())
     }
 }
 
@@ -485,10 +206,7 @@ impl LiveOverlayHud {
             return;
         };
         // Avoid spawning inside unit test binaries unless explicitly `--cu-hud` is supported
-        if exe
-            .file_name()
-            .is_some_and(|n| !n.to_string_lossy().starts_with("soteria"))
-        {
+        if exe.file_name().is_some_and(|n| n != "soteria") {
             return;
         }
         if let Ok(child) = Command::new(exe)
@@ -532,6 +250,17 @@ impl LiveOverlayHud {
         }
         let _ = writeln!(stdin, "{}", obj);
         let _ = stdin.flush();
+    }
+
+    pub fn refresh_frame(&self, path: Option<&Path>) {
+        let mut child = self.child.lock().expect("hud child");
+        if let Some(stdin) = child.as_mut().and_then(|c| c.stdin.as_mut()) {
+            let _ = writeln!(
+                stdin,
+                "{}",
+                serde_json::json!({"type": "frame", "image_path": path})
+            );
+        }
     }
 
     pub fn close(&self) {

@@ -818,17 +818,17 @@ impl RuntimeSession {
         });
         specs.push(ProviderToolSpec {
             name: "ComputerUse".into(),
-            description: "Execute an Agent-S3 desktop GUI + CodeAgent task. Prefers isolated background AgentBrowser or window-scoped AX/PID interaction with live preview and FocusGuard when targeting an application; requires non-empty `instruction`, Trusted workspace mode, vision-capable model, and OS Screen Recording/Accessibility permissions. Do NOT call merely to answer capability questions.".into(),
+            description: "Inspect one approved application window with Agent-S3. Window pixels may be sent to the configured vision providers. On the host, input, launching apps and scripts are blocked. Chrome targets the isolated AgentBrowser profile. Use only for an explicit window inspection request.".into(),
             parameters: serde_json::json!({
                 "type": "object",
                 "properties": {
                     "instruction": { "type": "string", "description": "Non-empty task goal for the Agent-S3 computer-use agent." },
                     "max_steps": { "type": "integer", "description": "Maximum GUI/code steps (1-25)." },
-                    "enable_code_agent": { "type": "boolean", "description": "Allow CodeAgent Python/Bash execution." },
-                    "target_app": { "type": "string", "description": "Optional target app name (e.g. 'Google Chrome', 'agent-browser', 'Safari') for window-scoped capture and non-intrusive background control." },
+                    "enable_code_agent": { "type": "boolean", "description": "Host window inspection does not support code execution." },
+                    "target_app": { "type": "string", "description": "Exact target app name (e.g. 'Google Chrome', 'agent-browser', 'Safari') for window-scoped capture and non-intrusive background control." },
                     "background": { "type": "boolean", "description": "Prefer non-intrusive background/isolated window mode without hijacking the user's desktop cursor or session (default: true when target_app/browser task)." }
                 },
-                "required": ["instruction"]
+                "required": ["instruction", "target_app"]
             }),
         });
         specs.extend(self.mcp.connected_tool_specs());
@@ -836,7 +836,28 @@ impl RuntimeSession {
     }
 
     pub fn computer_use_config(&self) -> soteria_storage::ComputerUseConfig {
-        self.storage.load_computer_use_config().unwrap_or_default()
+        let mut cfg = self.storage.load_computer_use_config().unwrap_or_default();
+        if let Some(q) = &cfg.qualification
+            && (q.configuration_key.is_none()
+                || q.configuration_key != self.computer_use_qualification_key(&cfg))
+        {
+            cfg.qualification = None;
+        }
+        cfg
+    }
+
+    pub fn computer_use_qualification_key(
+        &self,
+        cfg: &soteria_storage::ComputerUseConfig,
+    ) -> Option<String> {
+        let provider = self.provider.lock().expect("provider mutex").clone();
+        let model = self.inner.lock().expect("session mutex").model.clone();
+        crate::computer_use::qualification_key(
+            &self.storage,
+            provider.as_ref(),
+            model.as_deref(),
+            cfg,
+        )
     }
 
     pub fn save_computer_use_config(
@@ -983,7 +1004,7 @@ impl RuntimeSession {
         format!(
             "Agent-S Computer Use (Soteria Agent-S3)\n\
 OS: {} | Logical Screen: {} | Chrome installed: {}\n\
-Runtime Trust: {:?} | Boundary Note: Host GUI acts on live display (NOT filesystem-confined to cwd)\n\
+Runtime Trust: {:?} | Boundary Note: Host window observation is read-only; live host input is disabled\n\
 Worker role: {worker_desc} | Grounding role: {grounder_desc} | Coord: {}\n\
 Qualification: {qual_line}\n\
 Vision compatibility: {vision_compat}\n\
@@ -1022,13 +1043,42 @@ Operational HID: {hid_state} | Overall host readiness: {}",
                 "not-installed"
             },
             if operational && self.trust_mode() == TrustMode::Trusted {
-                "OPERATIONAL (subject to vision model & user approval)"
+                "READY for scoped window observation"
             } else if operational {
                 "HOST READY (blocked by ReadOnly trust; switch to Trusted + approve)"
             } else {
                 "BLOCKED (missing binary or OS permission)"
             }
         )
+    }
+
+    /// An explicitly named window can be read locally without sending pixels to a provider.
+    pub async fn inspect_computer_window(&self, target: &str) -> Result<String, String> {
+        use soteria_agent_s::{ComputerEnvironment, GroundedCommand, HostDesktopEnvironment};
+        if self.trust_mode() != TrustMode::Trusted || target.trim().is_empty() {
+            return Err(
+                "Window inspection requires a trusted workspace and an explicit application name."
+                    .into(),
+            );
+        }
+        let env = HostDesktopEnvironment::with_options(
+            &self.cwd,
+            false,
+            Some(target.trim().to_owned()),
+            true,
+        );
+        env.notify_hud(1, 1, "Reading target window", None);
+        let started = std::time::Instant::now();
+        let result = env
+            .execute_grounded(&GroundedCommand::ReadPage { max_chars: 6000 })
+            .await;
+        env.close_hud();
+        result.map(|text| {
+            format!(
+                "{target} · {} ms · local window read\n{text}",
+                started.elapsed().as_millis()
+            )
+        })
     }
 
     pub async fn run_computer_use_task(
@@ -1106,11 +1156,8 @@ Operational HID: {hid_state} | Overall host readiness: {}",
             Some(&worker_model),
             cu_cfg.grounding.as_ref(),
         )?;
-        if cu_cfg.grounding.is_none()
-            && let Ok(env_gm) = std::env::var("SOTERIA_GROUNDING_MODEL")
-            && !env_gm.trim().is_empty()
-        {
-            ground_model = env_gm.trim().to_string();
+        if let Some(model) = crate::computer_use::grounding_model_override(&cu_cfg) {
+            ground_model = model;
         }
         let (reflection_provider, reflection_model) = crate::computer_use::resolve_role_adapter(
             &self.storage,
@@ -1145,11 +1192,21 @@ Operational HID: {hid_state} | Overall host readiness: {}",
                 None
             }
         });
-        let resolved_bg = background.unwrap_or_else(|| resolved_target.is_some());
+        let resolved_target =
+            resolved_target.ok_or("Blocked: specify the application to observe")?;
+        let resolved_target = if matches!(
+            resolved_target.trim().to_ascii_lowercase().as_str(),
+            "google chrome" | "chrome" | "google-chrome"
+        ) {
+            "agent-browser".to_string()
+        } else {
+            resolved_target
+        };
+        let resolved_bg = background.unwrap_or(true);
         let env = soteria_agent_s::HostDesktopEnvironment::with_options(
             &self.cwd,
             enable_code_agent,
-            resolved_target,
+            Some(resolved_target),
             resolved_bg,
         );
         let eff_convention = if cu_cfg.coordinate_convention
@@ -1207,19 +1264,18 @@ Operational HID: {hid_state} | Overall host readiness: {}",
                 }
             }
         });
-        let res = tokio::select! {
-            _ = cancel.cancelled() => Err("ComputerUse run cancelled by user".to_string()),
-            out = agent.run_task_with_roles(
+        let res = agent
+            .run_task_with_roles(
                 instruction,
                 worker_provider.as_ref(),
                 ground_provider.as_ref(),
                 reflection_provider.as_ref(),
                 &env,
                 &approver,
-                cancel.clone(),
+                cancel,
                 Some(prog_tx),
-            ) => out,
-        };
+            )
+            .await;
         let _ = forwarder.await;
         res
     }
@@ -1482,7 +1538,7 @@ Active workspace (cwd): {}\n\
 - Provider / Model: {} / {} | Reasoning: {}\n\
 - Trust mode: {:?} | Workspace edits/Bash: {}\n\
 - Outside-workspace boundary: STRICTLY READ-ONLY outside cwd; never write/edit/delete or execute host mutations outside cwd, and never read host credentials/keys/secrets.\n\
-- Built-in tools: Read, Glob, Grep, WebSearch, WebFetch, RuntimeStatus (read-only); Edit, Write, Bash; ComputerUse ({cu_readiness}; {cu_note}; note: live GUI actions are not filesystem-confined to cwd).\n\
+- Built-in tools: Read, Glob, Grep, WebSearch, WebFetch, RuntimeStatus (read-only); Edit, Write, Bash; ComputerUse ({cu_readiness}; {cu_note}; host observation only; UI input requires an isolated backend).\n\
 - Extensions: {connected_mcp} connected MCP server(s) ({mcp_tool_count} tool(s)), {plugin_count} enabled plugin(s), {hook_count} hook rule(s), {active_skill_count} active skill(s).\n\
 \n\
 ## Execution & Honesty Rules\n\
@@ -2115,7 +2171,7 @@ Active workspace (cwd): {}\n\
         match section {
             "computer-use" => self.computer_use_status_report(),
             "security" => format!(
-                "Trust: {:?}\nWorkspace: {}\nOutside-workspace boundary: STRICT READ-ONLY (mutations and credential/key reads outside cwd blocked; ComputerUse desktop GUI acts on live host display without FS confinement).",
+                "Trust: {:?}\nWorkspace: {}\nOutside-workspace boundary: STRICT READ-ONLY (mutations and credential/key reads outside cwd blocked; ComputerUse host window observation is read-only).",
                 self.trust_mode(),
                 self.cwd.display()
             ),
@@ -2681,12 +2737,20 @@ Active workspace (cwd): {}\n\
                                             );
                                             let body = serde_json::to_string_pretty(&rep)
                                                 .unwrap_or_else(|_| summary.clone());
-                                            self.emit_semantic(SemanticEvent::ToolCompleted {
-                                                tool_use_id: tc.id.clone(),
-                                                tool_name: Some("ComputerUse".into()),
-                                                summary: Some(summary.clone()),
-                                            });
-                                            (body, false, summary)
+                                            let incomplete = rep.completion_status != "DONE";
+                                            if incomplete {
+                                                self.emit_semantic(SemanticEvent::ToolFailed {
+                                                    tool_use_id: tc.id.clone(),
+                                                    error: body.clone(),
+                                                });
+                                            } else {
+                                                self.emit_semantic(SemanticEvent::ToolCompleted {
+                                                    tool_use_id: tc.id.clone(),
+                                                    tool_name: Some("ComputerUse".into()),
+                                                    summary: Some(summary.clone()),
+                                                });
+                                            }
+                                            (body, incomplete, summary)
                                         }
                                         Err(err) => {
                                             self.emit_semantic(SemanticEvent::ToolFailed {
@@ -2866,10 +2930,23 @@ Active workspace (cwd): {}\n\
         arguments: &serde_json::Value,
         cancel: &CancellationToken,
     ) -> Result<Result<(), String>, ProviderError> {
+        let policy_name = if tool_name == "ComputerUse" {
+            format!(
+                "ComputerUse:{}",
+                arguments
+                    .get("target_app")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_lowercase()
+            )
+        } else {
+            tool_name.to_owned()
+        };
         let auth = {
             let g = self.inner.lock().expect("session mutex");
             g.trust_policy
-                .evaluate_tool(tool_name, is_read_only, target)
+                .evaluate_tool(&policy_name, is_read_only, target)
         };
         match auth {
             ToolAuthorization::Allow => Ok(Ok(())),
@@ -2894,7 +2971,7 @@ Active workspace (cwd): {}\n\
                     g.pending_approvals.insert(
                         req_id.clone(),
                         PendingApprovalEntry {
-                            tool_name: tool_name.to_string(),
+                            tool_name: policy_name,
                             tool_use_id: tool_use_id.to_string(),
                             tx,
                         },

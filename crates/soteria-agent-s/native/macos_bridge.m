@@ -13,7 +13,7 @@
 #include <sys/sysctl.h>
 #include <unistd.h>
 
-extern void CGEventPostToPid(pid_t pid, CGEventRef event);
+
 
 static void copy_cstr(NSString *src, char *buf, int cap) {
     if (!buf || cap <= 0) return;
@@ -35,22 +35,6 @@ static id ax_attr(AXUIElementRef el, CFStringRef attr) {
     AXError err = AXUIElementCopyAttributeValue(el, attr, &val);
     if (err != kAXErrorSuccess || !val) return nil;
     return (__bridge_transfer id)val;
-}
-
-static NSArray<NSString *> *ax_action_names(AXUIElementRef el) {
-    if (!el) return @[];
-    CFArrayRef names = NULL;
-    if (AXUIElementCopyActionNames(el, &names) != kAXErrorSuccess || !names) {
-        return @[];
-    }
-    return (__bridge_transfer NSArray<NSString *> *)names;
-}
-
-static BOOL ax_is_settable(AXUIElementRef el, CFStringRef attr) {
-    if (!el) return NO;
-    Boolean settable = false;
-    if (AXUIElementIsAttributeSettable(el, attr, &settable) != kAXErrorSuccess) return NO;
-    return settable ? YES : NO;
 }
 
 static NSArray<NSString *> *process_args(pid_t pid) {
@@ -82,44 +66,10 @@ static NSArray<NSString *> *process_args(pid_t pid) {
     return out;
 }
 
-static BOOL pid_is_agent_browser(pid_t pid, NSString *profile_hint) {
-    NSArray<NSString *> *args = process_args(pid);
-    for (NSString *a in args) {
-        if ([a containsString:@"--user-data-dir="]) {
-            if (profile_hint && profile_hint.length > 0 && [a containsString:profile_hint]) {
-                return YES;
-            }
-            if ([a containsString:@"Soteria/AgentBrowser"]) {
-                return YES;
-            }
-        }
-    }
-    return NO;
-}
-
-static BOOL user_hid_recently_active(void) {
-    CGEventType events[] = {
-        kCGEventLeftMouseDown, kCGEventRightMouseDown, kCGEventKeyDown, kCGEventFlagsChanged
-    };
-    for (size_t i = 0; i < sizeof(events) / sizeof(events[0]); i++) {
-        double age = CGEventSourceSecondsSinceLastEventType(kCGEventSourceStateHIDSystemState, events[i]);
-        if (isfinite(age) && age >= 0.0 && age < 0.35) {
-            return YES;
-        }
-    }
-    return NO;
-}
-
-static int restore_focus_if_stolen(pid_t prior_pid, pid_t target_pid) {
-    if (prior_pid <= 0 || prior_pid == target_pid) return 0;
-    NSRunningApplication *front = [NSWorkspace sharedWorkspace].frontmostApplication;
-    if (!front || front.processIdentifier == prior_pid) return 0;
-    if (user_hid_recently_active()) return 0;
-    NSRunningApplication *prior = [NSRunningApplication runningApplicationWithProcessIdentifier:prior_pid];
-    if (!prior || prior.terminated) return 0;
-    [prior activateWithOptions:0];
-    usleep(60000);
-    return 1;
+static BOOL pid_is_agent_browser(pid_t pid) {
+    NSString *profile = [NSHomeDirectory() stringByAppendingPathComponent:@"Library/Application Support/Soteria/AgentBrowser"];
+    NSString *arg = [@"--user-data-dir=" stringByAppendingString:profile];
+    return [process_args(pid) containsObject:arg];
 }
 
 int soteria_macos_frontmost_app(char *name_buf, int name_cap, char *bundle_buf, int bundle_cap) {
@@ -137,7 +87,7 @@ int soteria_macos_frontmost_app(char *name_buf, int name_cap, char *bundle_buf, 
 }
 
 int soteria_macos_find_window(const char *app_query,
-                              int isolate_agent_browser,
+                              int isolate_agent_browser, int pinned_pid, uint32_t pinned_wid,
                               uint32_t *out_wid,
                               int *out_pid,
                               double *out_x,
@@ -147,36 +97,37 @@ int soteria_macos_find_window(const char *app_query,
                               char *title_buf,
                               int title_cap) {
     @autoreleasepool {
-        if (!app_query) return -1;
+        if (!app_query || !*app_query) return -1;
         NSString *query = [[NSString stringWithUTF8String:app_query] lowercaseString];
-        BOOL want_agent_browser = (isolate_agent_browser != 0) || [query containsString:@"agent-browser"];
+        BOOL want_agent_browser = (isolate_agent_browser != 0) || [query isEqualToString:@"agent-browser"];
 
         NSMutableSet<NSNumber *> *matching_pids = [NSMutableSet set];
         for (NSRunningApplication *app in [NSWorkspace sharedWorkspace].runningApplications) {
             if (app.terminated) continue;
             NSString *name = [(app.localizedName ?: @"") lowercaseString];
             NSString *bundle = [(app.bundleIdentifier ?: @"") lowercaseString];
-            BOOL is_chrome = [bundle isEqualToString:@"com.google.chrome"] || [name containsString:@"chrome"];
+            BOOL is_chrome = [bundle isEqualToString:@"com.google.chrome"];
             if (want_agent_browser) {
-                if (is_chrome && pid_is_agent_browser(app.processIdentifier, nil)) {
+                if (is_chrome && pid_is_agent_browser(app.processIdentifier)) {
                     [matching_pids addObject:@(app.processIdentifier)];
                 }
             } else {
-                if (is_chrome && pid_is_agent_browser(app.processIdentifier, nil)) {
+                if (is_chrome && pid_is_agent_browser(app.processIdentifier)) {
                     // Never hijack agent browser unless explicitly requested.
                     continue;
                 }
-                if ([name containsString:query] || [bundle containsString:query]) {
+                if ([name isEqualToString:query] || [bundle isEqualToString:query]) {
                     [matching_pids addObject:@(app.processIdentifier)];
                 }
             }
         }
-        if (matching_pids.count == 0) return -1;
+        if (matching_pids.count != 1) return -1;
 
         CFArrayRef listRef = CGWindowListCopyWindowInfo(
             kCGWindowListOptionAll | kCGWindowListExcludeDesktopElements,
             kCGNullWindowID);
         NSArray<NSDictionary *> *list = (__bridge_transfer NSArray<NSDictionary *> *)listRef;
+        BOOL found = NO;
         for (NSDictionary *info in list) {
             NSNumber *pidNum = info[(id)kCGWindowOwnerPID];
             if (!pidNum || ![matching_pids containsObject:pidNum]) continue;
@@ -189,6 +140,10 @@ int soteria_macos_find_window(const char *app_query,
             }
             if (bounds.size.width < 80.0 || bounds.size.height < 80.0) continue;
 
+            uint32_t wid = [info[(id)kCGWindowNumber] unsignedIntValue];
+            if (pinned_wid && (wid != pinned_wid || pidNum.intValue != pinned_pid)) continue;
+            if (found) return -1; // Several windows require a more specific selection.
+            found = YES;
             if (out_wid) *out_wid = (uint32_t)[info[(id)kCGWindowNumber] unsignedIntValue];
             if (out_pid) *out_pid = [pidNum intValue];
             if (out_x) *out_x = bounds.origin.x;
@@ -196,98 +151,8 @@ int soteria_macos_find_window(const char *app_query,
             if (out_w) *out_w = bounds.size.width;
             if (out_h) *out_h = bounds.size.height;
             copy_cstr(info[(id)kCGWindowName] ?: @"", title_buf, title_cap);
-            return 0;
         }
-        return -1;
-    }
-}
-
-int soteria_macos_launch_agent_browser(const char *profile_dir,
-                                       const char *initial_url,
-                                       char *err_buf,
-                                       int err_cap) {
-    @autoreleasepool {
-        if (!profile_dir) {
-            copy_cstr(@"Missing profile directory", err_buf, err_cap);
-            return -1;
-        }
-        NSString *profile = [NSString stringWithUTF8String:profile_dir];
-        for (NSRunningApplication *app in [NSWorkspace sharedWorkspace].runningApplications) {
-            if (!app.terminated &&
-                [app.bundleIdentifier isEqualToString:@"com.google.Chrome"] &&
-                pid_is_agent_browser(app.processIdentifier, profile)) {
-                return (int)app.processIdentifier;
-            }
-        }
-
-        NSFileManager *fm = [NSFileManager defaultManager];
-        if (![fm fileExistsAtPath:profile]) {
-            NSError *mkErr = nil;
-            [fm createDirectoryAtPath:profile
-                withIntermediateDirectories:YES
-                                 attributes:@{NSFilePosixPermissions : @0700}
-                                      error:&mkErr];
-            NSString *localState = [profile stringByAppendingPathComponent:@"Local State"];
-            if (![fm fileExistsAtPath:localState]) {
-                NSData *stateJson = [NSJSONSerialization
-                    dataWithJSONObject:@{@"profile" : @{@"info_cache" : @{@"Default" : @{@"name" : @"Soteria Agent", @"is_using_default_name" : @NO}}}}
-                               options:0
-                                 error:nil];
-                if (stateJson) [stateJson writeToFile:localState atomically:YES];
-            }
-        }
-
-        NSRunningApplication *prior = [NSWorkspace sharedWorkspace].frontmostApplication;
-        pid_t prior_pid = prior ? prior.processIdentifier : 0;
-
-        NSMutableArray<NSString *> *args = [NSMutableArray arrayWithObjects:
-            @"-na", @"Google Chrome", @"-g", @"--args",
-            [NSString stringWithFormat:@"--user-data-dir=%@", profile],
-            @"--no-first-run",
-            @"--no-default-browser-check",
-            @"--disable-backgrounding-occluded-windows",
-            @"--disable-renderer-backgrounding",
-            @"--disable-background-timer-throttling",
-            @"--force-renderer-accessibility=complete",
-            nil];
-        if (initial_url && strlen(initial_url) > 0) {
-            [args addObject:[NSString stringWithUTF8String:initial_url]];
-        }
-
-        NSTask *task = [[NSTask alloc] init];
-        task.executableURL = [NSURL fileURLWithPath:@"/usr/bin/open"];
-        task.arguments = args;
-        task.standardOutput = [NSFileHandle fileHandleWithNullDevice];
-        task.standardError = [NSFileHandle fileHandleWithNullDevice];
-        NSError *launchErr = nil;
-        if (![task launchAndReturnError:&launchErr]) {
-            copy_cstr(launchErr.localizedDescription ?: @"open failed", err_buf, err_cap);
-            return -1;
-        }
-        [task waitUntilExit];
-        if (task.terminationStatus != 0) {
-            copy_cstr(@"Failed launching isolated Google Chrome instance", err_buf, err_cap);
-            return -1;
-        }
-
-        pid_t found_pid = -1;
-        for (int i = 0; i < 40; i++) {
-            uint32_t wid = 0;
-            int pid = 0;
-            if (soteria_macos_find_window("agent-browser", 1, &wid, &pid, NULL, NULL, NULL, NULL, NULL, 0) == 0 && pid > 0) {
-                found_pid = pid;
-                break;
-            }
-            usleep(100000);
-        }
-        if (found_pid > 0 && prior_pid > 0 && prior_pid != found_pid) {
-            restore_focus_if_stolen(prior_pid, found_pid);
-        }
-        if (found_pid <= 0) {
-            copy_cstr(@"Launched isolated Chrome instance but no visible window appeared within 4s", err_buf, err_cap);
-            return -1;
-        }
-        return (int)found_pid;
+        return found ? 0 : -1;
     }
 }
 
@@ -406,21 +271,19 @@ int soteria_macos_read_ax_text(int pid, uint32_t wid, int max_chars, char *out_b
         AXUIElementRef root = AXUIElementCreateApplication((pid_t)pid);
         if (!root) return -1;
         AXUIElementSetMessagingTimeout(root, 1.5f);
-        AXUIElementSetAttributeValue(root, CFSTR("AXManualAccessibility"), kCFBooleanTrue);
-        AXUIElementSetAttributeValue(root, CFSTR("AXEnhancedUserInterface"), kCFBooleanTrue);
-
-        AXUIElementRef target = ax_attr(root, kAXFocusedWindowAttribute)
-            ? (__bridge AXUIElementRef)ax_attr(root, kAXFocusedWindowAttribute)
-            : NULL;
-        id windowsObj = ax_attr(root, kAXWindowsAttribute);
+        // Some apps publish AXWindowNumber. If there is no exact ID mapping,
+        // use OCR of the pinned CG window rather than guessing from focus/order.
+        NSArray *windows = ax_attr(root, kAXWindowsAttribute);
         AXUIElementRef winRef = NULL;
-        if ([windowsObj isKindOfClass:[NSArray class]] && [(NSArray *)windowsObj count] > 0) {
-            winRef = (__bridge AXUIElementRef)[(NSArray *)windowsObj firstObject];
-        } else if (target) {
-            winRef = target;
-        } else {
-            winRef = root;
+        for (id window in windows) {
+            AXUIElementRef candidate = (__bridge AXUIElementRef)window;
+            NSNumber *number = ax_attr(candidate, CFSTR("AXWindowNumber"));
+            if (wid && [number isKindOfClass:NSNumber.class] && number.unsignedIntValue == wid) {
+                winRef = candidate;
+                break;
+            }
         }
+        if (!winRef) { CFRelease(root); return -1; }
 
         CFAbsoluteTime deadline = CFAbsoluteTimeGetCurrent() + 1.2;
         int web_probe_visited = 0;
@@ -442,270 +305,6 @@ int soteria_macos_read_ax_text(int pid, uint32_t wid, int max_chars, char *out_b
         NSString *joined = [lines componentsJoinedByString:@"\n"];
         copy_cstr(joined, out_buf, out_cap);
         return lines.count > 0 ? 0 : -1;
-    }
-}
-
-static BOOL try_ax_press_at(pid_t pid, double x, double y) {
-    if (pid <= 0 || !AXIsProcessTrusted()) return NO;
-    AXUIElementRef app = AXUIElementCreateApplication(pid);
-    if (!app) return NO;
-    AXUIElementSetMessagingTimeout(app, 0.8f);
-    AXUIElementRef hit = NULL;
-    AXError err = AXUIElementCopyElementAtPosition(app, (float)x, (float)y, &hit);
-    if (err != kAXErrorSuccess || !hit) {
-        CFRelease(app);
-        return NO;
-    }
-
-    AXUIElementRef cur = hit;
-    CFRetain(cur);
-    BOOL did_act = NO;
-    for (int hop = 0; hop < 4 && cur; hop++) {
-        NSString *role = ax_attr(cur, kAXRoleAttribute);
-        NSString *subrole = ax_attr(cur, kAXSubroleAttribute);
-        if ([subrole isEqualToString:(__bridge NSString *)kAXSecureTextFieldSubrole]) {
-            break;
-        }
-        if ([role isEqualToString:(__bridge NSString *)kAXTextFieldRole] ||
-            [role isEqualToString:(__bridge NSString *)kAXTextAreaRole] ||
-            [role isEqualToString:(__bridge NSString *)kAXComboBoxRole]) {
-            if (ax_is_settable(cur, kAXFocusedAttribute) &&
-                AXUIElementSetAttributeValue(cur, kAXFocusedAttribute, kCFBooleanTrue) == kAXErrorSuccess) {
-                did_act = YES;
-                break;
-            }
-        }
-        NSArray<NSString *> *actions = ax_action_names(cur);
-        if ([actions containsObject:(__bridge NSString *)kAXPressAction]) {
-            AXError pErr = AXUIElementPerformAction(cur, kAXPressAction);
-            if (pErr == kAXErrorSuccess) {
-                did_act = YES;
-                break;
-            }
-        }
-        if (ax_is_settable(cur, kAXSelectedAttribute) &&
-            AXUIElementSetAttributeValue(cur, kAXSelectedAttribute, kCFBooleanTrue) == kAXErrorSuccess) {
-            did_act = YES;
-            break;
-        }
-        if ([role isEqualToString:(__bridge NSString *)kAXWindowRole] ||
-            [role isEqualToString:(__bridge NSString *)kAXApplicationRole]) {
-            break;
-        }
-        id parentObj = ax_attr(cur, kAXParentAttribute);
-        CFRelease(cur);
-        if (!parentObj) {
-            cur = NULL;
-            break;
-        }
-        cur = (__bridge AXUIElementRef)parentObj;
-        CFRetain(cur);
-    }
-    if (cur) CFRelease(cur);
-    CFRelease(hit);
-    CFRelease(app);
-    return did_act;
-}
-
-static void post_pid_or_global_mouse(pid_t pid, double x, double y, int num_clicks, int button, BOOL to_pid) {
-    CGPoint pt = CGPointMake(x, y);
-    CGEventType down = kCGEventLeftMouseDown;
-    CGEventType up = kCGEventLeftMouseUp;
-    CGMouseButton btn = kCGMouseButtonLeft;
-    if (button == 1) {
-        down = kCGEventRightMouseDown;
-        up = kCGEventRightMouseUp;
-        btn = kCGMouseButtonRight;
-    } else if (button == 2) {
-        down = kCGEventOtherMouseDown;
-        up = kCGEventOtherMouseUp;
-        btn = kCGMouseButtonCenter;
-    }
-    if (!to_pid) {
-        CGWarpMouseCursorPosition(pt);
-    }
-    int count = num_clicks > 0 ? num_clicks : 1;
-    for (int c = 1; c <= count; c++) {
-        CGEventRef evDown = CGEventCreateMouseEvent(NULL, down, pt, btn);
-        CGEventSetIntegerValueField(evDown, kCGMouseEventClickState, c);
-        if (to_pid && pid > 0) CGEventPostToPid(pid, evDown); else CGEventPost(kCGHIDEventTap, evDown);
-        CFRelease(evDown);
-        usleep(25000);
-
-        CGEventRef evUp = CGEventCreateMouseEvent(NULL, up, pt, btn);
-        CGEventSetIntegerValueField(evUp, kCGMouseEventClickState, c);
-        if (to_pid && pid > 0) CGEventPostToPid(pid, evUp); else CGEventPost(kCGHIDEventTap, evUp);
-        CFRelease(evUp);
-        usleep(30000);
-    }
-}
-
-int soteria_macos_click(int pid,
-                        double screen_x,
-                        double screen_y,
-                        int num_clicks,
-                        int button,
-                        int allow_global,
-                        char *channel_buf,
-                        int channel_cap,
-                        int *out_focus_restored) {
-    @autoreleasepool {
-        if (out_focus_restored) *out_focus_restored = 0;
-        NSRunningApplication *prior = [NSWorkspace sharedWorkspace].frontmostApplication;
-        pid_t prior_pid = prior ? prior.processIdentifier : 0;
-
-        if (pid > 0 && num_clicks <= 1 && button == 0 && try_ax_press_at((pid_t)pid, screen_x, screen_y)) {
-            int restored = restore_focus_if_stolen(prior_pid, (pid_t)pid);
-            if (out_focus_restored) *out_focus_restored = restored;
-            copy_cstr(@"AXDirect", channel_buf, channel_cap);
-            return 0;
-        }
-        if (pid > 0) {
-            post_pid_or_global_mouse((pid_t)pid, screen_x, screen_y, num_clicks, button, YES);
-            usleep(60000);
-            int restored = restore_focus_if_stolen(prior_pid, (pid_t)pid);
-            if (out_focus_restored) *out_focus_restored = restored;
-            copy_cstr(@"PidEvent", channel_buf, channel_cap);
-            return 0;
-        }
-        if (!allow_global) {
-            copy_cstr(@"BlockedBackgroundOnly", channel_buf, channel_cap);
-            return -1;
-        }
-        post_pid_or_global_mouse(0, screen_x, screen_y, num_clicks, button, NO);
-        copy_cstr(@"ForegroundHID", channel_buf, channel_cap);
-        return 0;
-    }
-}
-
-static void post_key_event(pid_t pid, CGKeyCode keycode, CGEventFlags flags, const UniChar *u_chars, size_t u_len, BOOL to_pid) {
-    CGEventRef down = CGEventCreateKeyboardEvent(NULL, keycode, true);
-    if (flags) CGEventSetFlags(down, flags);
-    if (u_chars && u_len > 0) CGEventKeyboardSetUnicodeString(down, u_len, u_chars);
-    if (to_pid && pid > 0) CGEventPostToPid(pid, down); else CGEventPost(kCGHIDEventTap, down);
-    CFRelease(down);
-    usleep(12000);
-
-    CGEventRef up = CGEventCreateKeyboardEvent(NULL, keycode, false);
-    if (flags) CGEventSetFlags(up, flags);
-    if (u_chars && u_len > 0) CGEventKeyboardSetUnicodeString(up, u_len, u_chars);
-    if (to_pid && pid > 0) CGEventPostToPid(pid, up); else CGEventPost(kCGHIDEventTap, up);
-    CFRelease(up);
-    usleep(12000);
-}
-
-int soteria_macos_type_text(int pid,
-                            double opt_x,
-                            double opt_y,
-                            int has_xy,
-                            const char *text_utf8,
-                            int overwrite,
-                            int enter_key,
-                            int allow_global,
-                            char *channel_buf,
-                            int channel_cap,
-                            int *out_focus_restored) {
-    @autoreleasepool {
-        if (out_focus_restored) *out_focus_restored = 0;
-        NSRunningApplication *prior = [NSWorkspace sharedWorkspace].frontmostApplication;
-        pid_t prior_pid = prior ? prior.processIdentifier : 0;
-        BOOL to_pid = (pid > 0);
-        if (!to_pid && !allow_global) {
-            copy_cstr(@"BlockedBackgroundOnly", channel_buf, channel_cap);
-            return -1;
-        }
-
-        if (has_xy) {
-            char tmp_chan[64] = {0};
-            int dummy = 0;
-            soteria_macos_click(pid, opt_x, opt_y, 1, 0, allow_global, tmp_chan, sizeof(tmp_chan), &dummy);
-            usleep(80000);
-        }
-
-        BOOL used_ax_value = NO;
-        NSString *nsText = text_utf8 ? [NSString stringWithUTF8String:text_utf8] : @"";
-        if (to_pid && overwrite && nsText.length > 0 && AXIsProcessTrusted()) {
-            AXUIElementRef app = AXUIElementCreateApplication((pid_t)pid);
-            AXUIElementRef focused = app ? (__bridge AXUIElementRef)ax_attr(app, kAXFocusedUIElementAttribute) : NULL;
-            if (focused && ax_is_settable(focused, kAXValueAttribute)) {
-                NSString *sub = ax_attr(focused, kAXSubroleAttribute);
-                if (![sub isEqualToString:(__bridge NSString *)kAXSecureTextFieldSubrole]) {
-                    if (AXUIElementSetAttributeValue(focused, kAXValueAttribute, (__bridge CFStringRef)nsText) == kAXErrorSuccess) {
-                        used_ax_value = YES;
-                    }
-                }
-            }
-            if (app) CFRelease(app);
-        }
-
-        if (!used_ax_value) {
-            if (overwrite) {
-                post_key_event((pid_t)pid, (CGKeyCode)0 /* 'a' */, kCGEventFlagMaskCommand, NULL, 0, to_pid);
-                post_key_event((pid_t)pid, (CGKeyCode)51 /* Delete */, 0, NULL, 0, to_pid);
-                usleep(40000);
-            }
-            NSUInteger len = nsText.length;
-            NSUInteger offset = 0;
-            while (offset < len) {
-                NSUInteger chunk = MIN((NSUInteger)16, len - offset);
-                UniChar buf[16];
-                [nsText getCharacters:buf range:NSMakeRange(offset, chunk)];
-                post_key_event((pid_t)pid, (CGKeyCode)0, 0, buf, chunk, to_pid);
-                offset += chunk;
-            }
-        }
-        if (enter_key) {
-            usleep(30000);
-            post_key_event((pid_t)pid, (CGKeyCode)36 /* Return */, 0, NULL, 0, to_pid);
-        }
-        if (to_pid) {
-            int restored = restore_focus_if_stolen(prior_pid, (pid_t)pid);
-            if (out_focus_restored) *out_focus_restored = restored;
-            copy_cstr(used_ax_value ? @"AXSetValue+PidReturn" : @"PidEvent", channel_buf, channel_cap);
-        } else {
-            copy_cstr(@"ForegroundHID", channel_buf, channel_cap);
-        }
-        return 0;
-    }
-}
-
-int soteria_macos_key_and_scroll(int pid,
-                                 int is_scroll,
-                                 double x,
-                                 double y,
-                                 int32_t dx,
-                                 int32_t dy,
-                                 int32_t keycode,
-                                 uint64_t cg_flags,
-                                 int allow_global,
-                                 char *channel_buf,
-                                 int channel_cap,
-                                 int *out_focus_restored) {
-    @autoreleasepool {
-        if (out_focus_restored) *out_focus_restored = 0;
-        NSRunningApplication *prior = [NSWorkspace sharedWorkspace].frontmostApplication;
-        pid_t prior_pid = prior ? prior.processIdentifier : 0;
-        BOOL to_pid = (pid > 0);
-        if (!to_pid && !allow_global) {
-            copy_cstr(@"BlockedBackgroundOnly", channel_buf, channel_cap);
-            return -1;
-        }
-        if (is_scroll) {
-            if (!to_pid) CGWarpMouseCursorPosition(CGPointMake(x, y));
-            CGEventRef ev = CGEventCreateScrollWheelEvent(NULL, kCGScrollEventUnitLine, 2, dy, dx);
-            if (to_pid) CGEventPostToPid((pid_t)pid, ev); else CGEventPost(kCGHIDEventTap, ev);
-            CFRelease(ev);
-        } else {
-            post_key_event((pid_t)pid, (CGKeyCode)keycode, (CGEventFlags)cg_flags, NULL, 0, to_pid);
-        }
-        if (to_pid) {
-            int restored = restore_focus_if_stolen(prior_pid, (pid_t)pid);
-            if (out_focus_restored) *out_focus_restored = restored;
-            copy_cstr(@"PidEvent", channel_buf, channel_cap);
-        } else {
-            copy_cstr(@"ForegroundHID", channel_buf, channel_cap);
-        }
-        return 0;
     }
 }
 
@@ -752,7 +351,7 @@ int soteria_macos_key_and_scroll(int pid,
     NSScreen *screen = [NSScreen mainScreen];
     NSRect sf = screen ? screen.visibleFrame : NSMakeRect(0, 0, 1440, 900);
 
-    NSRect pillRect = NSMakeRect(NSMaxX(sf) - 340.0, NSMinY(sf) + 20.0, 320.0, 118.0);
+    NSRect pillRect = NSMakeRect(NSMaxX(sf) - 442.0, NSMinY(sf) + 16.0, 426.0, 304.0);
     self.pillPanel = [[NSPanel alloc] initWithContentRect:pillRect
                                                 styleMask:NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel
                                                   backing:NSBackingStoreBuffered
@@ -764,7 +363,7 @@ int soteria_macos_key_and_scroll(int pid,
     self.pillPanel.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces | NSWindowCollectionBehaviorFullScreenAuxiliary | NSWindowCollectionBehaviorIgnoresCycle;
     self.pillPanel.hasShadow = YES;
 
-    NSVisualEffectView *glass = [[NSVisualEffectView alloc] initWithFrame:NSMakeRect(0, 0, 320, 118)];
+    NSVisualEffectView *glass = [[NSVisualEffectView alloc] initWithFrame:NSMakeRect(0, 0, 426, 304)];
     glass.material = NSVisualEffectMaterialPopover;
     glass.blendingMode = NSVisualEffectBlendingModeBehindWindow;
     glass.state = NSVisualEffectStateActive;
@@ -772,7 +371,7 @@ int soteria_macos_key_and_scroll(int pid,
     glass.layer.cornerRadius = 12.0;
     glass.layer.masksToBounds = YES;
 
-    self.previewImage = [[NSImageView alloc] initWithFrame:NSMakeRect(10, 10, 128, 98)];
+    self.previewImage = [[NSImageView alloc] initWithFrame:NSMakeRect(8, 64, 410, 232)];
     self.previewImage.imageScaling = NSImageScaleProportionallyUpOrDown;
     self.previewImage.wantsLayer = YES;
     self.previewImage.layer.cornerRadius = 6.0;
@@ -780,12 +379,12 @@ int soteria_macos_key_and_scroll(int pid,
     [glass addSubview:self.previewImage];
 
     self.titleLabel = [NSTextField labelWithString:@"Soteria Agent-S"];
-    self.titleLabel.frame = NSMakeRect(148, 86, 162, 20);
+    self.titleLabel.frame = NSMakeRect(12, 40, 402, 20);
     self.titleLabel.font = [NSFont systemFontOfSize:12 weight:NSFontWeightSemibold];
     [glass addSubview:self.titleLabel];
 
     self.detailLabel = [NSTextField wrappingLabelWithString:@"Starting..."];
-    self.detailLabel.frame = NSMakeRect(148, 14, 162, 68);
+    self.detailLabel.frame = NSMakeRect(12, 6, 402, 32);
     self.detailLabel.font = [NSFont monospacedSystemFontOfSize:10.5 weight:NSFontWeightRegular];
     self.detailLabel.textColor = [NSColor secondaryLabelColor];
     [glass addSubview:self.detailLabel];
@@ -840,15 +439,15 @@ int soteria_macos_key_and_scroll(int pid,
         [self.ghostPanel orderOut:nil];
         return;
     }
+    NSString *imgPath = cmd[@"image_path"];
+    if ([imgPath isKindOfClass:NSString.class]) {
+        self.previewImage.image = [[NSImage alloc] initWithContentsOfFile:imgPath];
+    }
+    if ([type isEqualToString:@"frame"]) return;
     NSString *title = cmd[@"title"] ?: @"Soteria Agent-S";
     NSString *detail = cmd[@"detail"] ?: @"Running";
     self.titleLabel.stringValue = title;
     self.detailLabel.stringValue = detail;
-    NSString *imgPath = cmd[@"image_path"];
-    if ([imgPath isKindOfClass:[NSString class]] && imgPath.length > 0) {
-        NSImage *img = [[NSImage alloc] initWithContentsOfFile:imgPath];
-        if (img) self.previewImage.image = img;
-    }
     [self.pillPanel orderFrontRegardless];
 
     NSNumber *cx = cmd[@"cursor_x"];

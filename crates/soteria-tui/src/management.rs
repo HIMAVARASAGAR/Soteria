@@ -122,7 +122,8 @@ enum WizardAsyncAction {
 
 impl ComputerUseSetupWizard {
     pub fn new(session: &RuntimeSession) -> Self {
-        let draft = session.computer_use_config();
+        let mut draft = session.computer_use_config();
+        draft.qualification = None;
         let sources = Self::build_sources(session, false);
         Self {
             step: SetupStep::WorkerSource,
@@ -292,16 +293,23 @@ impl ManagementModal {
         }
     }
 
-    pub fn finish_setup_qualification(&mut self, report: ComputerUseQualificationReport) {
+    pub fn finish_setup_qualification(
+        &mut self,
+        session: &RuntimeSession,
+        report: ComputerUseQualificationReport,
+    ) {
         let Some(wiz) = &mut self.setup else {
             return;
         };
-        wiz.loading = false;
-        if wiz.draft.coordinate_convention == CoordinateConvention::Auto
-            && report.record.detected_convention != CoordinateConvention::Auto
-        {
-            wiz.draft.coordinate_convention = report.record.detected_convention;
+        if wiz.step != SetupStep::QualifyAndSave {
+            return;
         }
+        if report.record.configuration_key.is_some()
+            && report.record.configuration_key != session.computer_use_qualification_key(&wiz.draft)
+        {
+            return;
+        }
+        wiz.loading = false;
         wiz.draft.qualification = Some(report.record.clone());
         wiz.status = format!(
             "Qualification status: {} (coords={}, px_err={}). Review and press [s] or Enter on Save.",
@@ -620,11 +628,11 @@ pub fn key(state: &mut AppStateSnapshot, session: &RuntimeSession, event: KeyEve
                             let msg = match res {
                                 Ok(rep) => (
                                     format!(
-                                        "Agent-S3 completed ({}) in {} step(s).",
+                                        "Agent-S3 {} · {} step(s).",
                                         rep.completion_status,
                                         rep.steps.len()
                                     ),
-                                    false,
+                                    rep.completion_status != "DONE",
                                 ),
                                 Err(e) => (format!("Agent-S3 failed: {e}"), true),
                             };
@@ -881,12 +889,8 @@ pub fn key(state: &mut AppStateSnapshot, session: &RuntimeSession, event: KeyEve
                         wiz.loading = true;
                         wiz.status =
                             "Step 6/6: Running non-mutating Read-Only Qualification…".into();
-                        if wiz.draft.qualification.is_none() {
-                            wiz.draft.qualification = Some(ComputerUseQualificationRecord {
-                                status: ComputerUseQualificationStatus::Configured,
-                                ..Default::default()
-                            });
-                        }
+                        wiz.draft.qualification = None;
+                        wiz.qual_report = None;
                         wizard_async =
                             Some(WizardAsyncAction::Qualify(Box::new(wiz.draft.clone())));
                     }
@@ -898,6 +902,8 @@ pub fn key(state: &mut AppStateSnapshot, session: &RuntimeSession, event: KeyEve
                 KeyCode::Char('b') | KeyCode::Left => {
                     wiz.loading = false;
                     wiz.step = SetupStep::ReflectionAndCoords;
+                    wiz.draft.qualification = None;
+                    wiz.qual_report = None;
                 }
                 KeyCode::Up => wiz.option_idx = (wiz.option_idx + 2) % 3,
                 KeyCode::Down => wiz.option_idx = (wiz.option_idx + 1) % 3,
@@ -923,7 +929,7 @@ pub fn key(state: &mut AppStateSnapshot, session: &RuntimeSession, event: KeyEve
                 _ => {}
             },
         }
-        if save_and_exit {
+        if save_and_exit && !wiz.loading {
             let mut cfg = wiz.draft.clone();
             if cfg.qualification.is_none() {
                 cfg.qualification = Some(ComputerUseQualificationRecord {

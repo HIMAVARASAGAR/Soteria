@@ -130,6 +130,8 @@ pub struct ComputerUseRoleConfig {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct ComputerUseQualificationRecord {
+    #[serde(default)]
+    pub configuration_key: Option<String>,
     pub status: ComputerUseQualificationStatus,
     pub worker_latency_ms: Option<u64>,
     pub grounding_latency_ms: Option<u64>,

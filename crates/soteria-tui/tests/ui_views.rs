@@ -487,18 +487,23 @@ fn part_b_guided_computer_use_setup_wizard_renders_candidates_and_qualification(
         );
         let wiz = m.setup.as_mut().unwrap();
         wiz.step = SetupStep::QualifyAndSave;
-        m.finish_setup_qualification(ComputerUseQualificationReport {
-            record: ComputerUseQualificationRecord {
-                status: ComputerUseQualificationStatus::Qualified,
-                worker_latency_ms: Some(120),
-                grounding_latency_ms: Some(95),
-                grounding_accuracy_px: Some(0.5),
-                detected_convention: CoordinateConvention::Normalized1000,
-                verified_at: Some("2026-12-07T00:00:00Z".into()),
-                notes: vec!["Synthetic target passed".into()],
+        let configuration_key = session.computer_use_qualification_key(&wiz.draft);
+        m.finish_setup_qualification(
+            &session,
+            ComputerUseQualificationReport {
+                record: ComputerUseQualificationRecord {
+                    status: ComputerUseQualificationStatus::Qualified,
+                    configuration_key,
+                    worker_latency_ms: Some(120),
+                    grounding_latency_ms: Some(95),
+                    grounding_accuracy_px: Some(0.5),
+                    detected_convention: CoordinateConvention::Normalized1000,
+                    verified_at: Some("2026-12-07T00:00:00Z".into()),
+                    notes: vec!["Synthetic target passed".into()],
+                },
+                lines: vec!["Grounding error: 0.5px (Normalized1000)".into()],
             },
-            lines: vec!["Grounding error: 0.5px (Normalized1000)".into()],
-        });
+        );
     }
     term.draw(|f| render_app(f, &s, &mut hits)).unwrap();
     let step6 = buffer_text(&term);

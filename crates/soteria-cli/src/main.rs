@@ -166,6 +166,14 @@ async fn main() -> Result<()> {
 
     if let Some(prompt) = cli.print {
         if prompt.trim_start().starts_with('/') {
+            if let Some(target) = prompt.trim().strip_prefix("/computer-use inspect ") {
+                let text = session
+                    .inspect_computer_window(target.trim())
+                    .await
+                    .map_err(anyhow::Error::msg)?;
+                println!("{text}");
+                return Ok(());
+            }
             let report = soteria_runtime::commands::print_command(&session, prompt.trim_start())
                 .map_err(anyhow::Error::msg)?;
             println!("{}", report.trim_end());

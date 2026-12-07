@@ -553,7 +553,7 @@ pub async fn run_interactive_tui(
                     }
                     Ok(ModelDiscoveryOutcome::ComputerUseQualification(report)) => {
                         if let ModalState::Management(modal) = &mut state.modal {
-                            modal.finish_setup_qualification(report);
+                            modal.finish_setup_qualification(&session, report);
                         }
                     }
                     Err(join_err) => {
@@ -2299,6 +2299,16 @@ fn handle_composer_submit(
                     );
                 } else if trimmed == "setup" {
                     crate::management::open_computer_use_setup(state, session);
+                } else if let Some(target) = trimmed.strip_prefix("inspect ") {
+                    let target = target.trim().to_owned();
+                    let session = session.clone();
+                    let notices = state.notice_tx.clone();
+                    tokio::spawn(async move {
+                        let result = session.inspect_computer_window(&target).await;
+                        if let Some(tx) = notices {
+                            let _ = tx.send(match result { Ok(text) => (text, false), Err(err) => (err, true) });
+                        }
+                    });
                 } else if trimmed == "status" {
                     state.transcript.push(TranscriptItem::SystemNotice {
                         text: session.computer_use_status_report(),
@@ -2334,11 +2344,11 @@ fn handle_composer_submit(
                             let (msg, is_err) = match res {
                                 Ok(rep) => (
                                     format!(
-                                        "Agent-S3 completed ({}) in {} step(s).",
+                                        "Agent-S3 {} · {} step(s).",
                                         rep.completion_status,
                                         rep.steps.len()
                                     ),
-                                    false,
+                                    rep.completion_status != "DONE",
                                 ),
                                 Err(e) => (format!("Agent-S3 failed: {e}"), true),
                             };

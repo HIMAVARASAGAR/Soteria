@@ -4,8 +4,7 @@
 use crate::profiles;
 use soteria_agent_s::{
     CoordinateConvention as AgentConvention, GroundingConfig, Observation, RgbaCanvas,
-    extract_grounding_coords_with_convention, ground_element_coords_with_telemetry,
-    probe_host_computer_use,
+    ground_element_coords_with_telemetry, probe_host_computer_use,
 };
 use soteria_providers::{
     CapabilityResolveInput, ModelCategory, ProviderAdapter, ProviderImageInput, ProviderKind,
@@ -301,6 +300,62 @@ pub struct ComputerUseQualificationReport {
     pub lines: Vec<String>,
 }
 
+/// Bind measurements to the configured and inherited model routes without
+/// reading any credentials. Changes to a referenced profile invalidate the key.
+pub fn qualification_key(
+    db: &StorageDb,
+    fallback: Option<&Arc<dyn ProviderAdapter>>,
+    model: Option<&str>,
+    cfg: &ComputerUseConfig,
+) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    let profiles = db.profiles().ok()?;
+    let mut referenced = Vec::new();
+    for role in [&cfg.worker, &cfg.grounding].into_iter().flatten() {
+        if let Some(id) = &role.profile_id {
+            let profile = profiles.iter().find(|p| &p.id == id)?;
+            referenced.push((&profile.provider, &profile.endpoint, &profile.model));
+        }
+    }
+    let inherited = cfg
+        .worker
+        .as_ref()
+        .is_none_or(|r| r.profile_id.is_none() && r.endpoint.is_none());
+    let route = inherited
+        .then(|| {
+            fallback.map(|p| {
+                (
+                    p.kind().display_name(),
+                    p.endpoint(),
+                    model.unwrap_or(p.model()),
+                )
+            })
+        })
+        .flatten();
+    let key = serde_json::to_vec(&(
+        &cfg.worker,
+        &cfg.grounding,
+        referenced,
+        route,
+        cfg.grounding_width,
+        cfg.grounding_height,
+        cfg.coordinate_convention,
+        grounding_model_override(cfg),
+    ))
+    .ok()?;
+    Some(hex::encode(Sha256::digest(key)))
+}
+
+pub fn grounding_model_override(cfg: &ComputerUseConfig) -> Option<String> {
+    if cfg.grounding.is_some() {
+        return None;
+    }
+    std::env::var("SOTERIA_GROUNDING_MODEL")
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+}
+
 /// Runs non-mutating ComputerUse qualification (`B6`):
 /// 1. OS permissions & native desktop probe
 /// 2. Role resolution (`worker`, `grounding`, optional `reflection`)
@@ -362,6 +417,8 @@ pub async fn qualify_computer_use_config(
         return ComputerUseQualificationReport { record: rec, lines };
     };
 
+    let ground_model = grounding_model_override(cfg).unwrap_or(ground_model);
+    let configuration_key = qualification_key(db, fallback_provider, fallback_model, cfg);
     lines.push(format!(
         "Worker: {} / {} | Grounder: {} / {}",
         worker_provider.kind().display_name(),
@@ -439,7 +496,7 @@ pub async fn qualify_computer_use_config(
 
     let mut grounding_latency_ms = None;
     let mut grounding_accuracy_px = None;
-    let mut detected_convention = cfg.coordinate_convention;
+    let detected_convention = cfg.coordinate_convention;
     let mut grounding_qualified = false;
 
     match g_res {
@@ -454,43 +511,11 @@ pub async fn qualify_computer_use_config(
                     tel.latency_ms
                 ));
             } else {
-                // Probe alternative coordinate convention calibration if configured/auto missed target
-                let raw_text = format!("{gx}, {gy}");
-                for cand in [
-                    CoordinateConvention::Normalized1000,
-                    CoordinateConvention::ImagePixels,
-                    CoordinateConvention::UnitFloat,
-                ] {
-                    if let Ok((cx, cy)) = extract_grounding_coords_with_convention(
-                        &raw_text,
-                        sw,
-                        sh,
-                        sw,
-                        sh,
-                        &ground_model,
-                        to_agent_convention(cand),
-                    ) {
-                        let d2 = (((cx - target_x).pow(2) + (cy - target_y).pow(2)) as f64).sqrt();
-                        if d2 < dist && d2 <= 140.0 {
-                            detected_convention = cand;
-                            grounding_accuracy_px = Some(d2);
-                            grounding_qualified = true;
-                            lines.push(format!(
-                                "Synthetic grounding calibrated `{}` in {} ms -> ({cx}, {cy}), error {d2:.1}px",
-                                cand.label(),
-                                tel.latency_ms
-                            ));
-                            break;
-                        }
-                    }
-                }
-                if !grounding_qualified {
-                    let msg = format!(
-                        "Synthetic grounding off-target: got ({gx}, {gy}) vs target ({target_x}, {target_y}) ({dist:.1}px error)"
-                    );
-                    notes.push(msg.clone());
-                    lines.push(msg);
-                }
+                let msg = format!(
+                    "Synthetic grounding off-target: got ({gx}, {gy}) vs target ({target_x}, {target_y}) ({dist:.1}px error)"
+                );
+                notes.push(msg.clone());
+                lines.push(msg);
             }
         }
         Err(e) => {
@@ -500,9 +525,7 @@ pub async fn qualify_computer_use_config(
         }
     }
 
-    let status = if grounding_qualified && host_ok && trust_mode == TrustMode::Trusted {
-        ComputerUseQualificationStatus::Operational
-    } else if grounding_qualified {
+    let status = if grounding_qualified {
         if !host_ok {
             notes.push("Host OS permissions or capture/HID dependency incomplete.".into());
         } else if trust_mode != TrustMode::Trusted {
@@ -523,6 +546,7 @@ pub async fn qualify_computer_use_config(
     ComputerUseQualificationReport {
         record: ComputerUseQualificationRecord {
             status,
+            configuration_key,
             worker_latency_ms,
             grounding_latency_ms,
             grounding_accuracy_px,
