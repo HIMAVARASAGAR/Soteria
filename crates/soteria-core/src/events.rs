@@ -664,6 +664,20 @@ pub enum RuntimeEvent {
         session_id: String,
         message: String,
     },
+    ProviderFailure {
+        session_id: String,
+        category: String,
+        status: Option<u16>,
+        message: String,
+        hint: Option<String>,
+        retryable: bool,
+        raw_detail: Option<String>,
+        recovery_actions: Vec<String>,
+    },
+    QueueUpdated {
+        session_id: String,
+        queued_prompts: Vec<String>,
+    },
     SessionDisposed {
         session_id: String,
     },

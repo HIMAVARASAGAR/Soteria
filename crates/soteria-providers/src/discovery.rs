@@ -1,8 +1,50 @@
-//! Provider-authenticated, read-only catalog requests.
-use crate::{ProviderError, ProviderKind, ResolvedProviderConfig};
+//! Provider-authenticated, read-only catalog requests with metadata-backed categorization.
+use crate::{
+    ProviderError, ProviderKind, ReasoningCapability, ReasoningSupportStatus,
+    ResolvedProviderConfig,
+};
 use reqwest::{Client, RequestBuilder};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashSet;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelCategory {
+    Chat,
+    Embedding,
+    Rerank,
+    Image,
+    Video,
+    Audio,
+    Safety,
+    Unknown,
+}
+
+impl ModelCategory {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Chat => "chat",
+            Self::Embedding => "embed",
+            Self::Rerank => "rerank",
+            Self::Image => "image",
+            Self::Video => "video",
+            Self::Audio => "audio",
+            Self::Safety => "safety",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiscoveredModel {
+    pub id: String,
+    pub provider: ProviderKind,
+    pub category: ModelCategory,
+    pub context_window: Option<u64>,
+    pub reasoning_support: ReasoningSupportStatus,
+    pub metadata_source: &'static str,
+}
 
 fn request(
     client: &Client,
@@ -58,32 +100,140 @@ fn request(
     Ok(req)
 }
 
+fn category_from_metadata(kind: ProviderKind, row: &Value) -> (ModelCategory, &'static str) {
+    if kind == ProviderKind::Gemini {
+        if let Some(methods) = row
+            .get("supportedGenerationMethods")
+            .and_then(|v| v.as_array())
+        {
+            let strs: Vec<&str> = methods.iter().filter_map(|m| m.as_str()).collect();
+            if strs.contains(&"generateContent") {
+                return (ModelCategory::Chat, "supportedGenerationMethods");
+            }
+            if strs
+                .iter()
+                .any(|m| m.contains("embedContent") || m.contains("Embed"))
+            {
+                return (ModelCategory::Embedding, "supportedGenerationMethods");
+            }
+            if strs.iter().any(|m| m.contains("Video")) {
+                return (ModelCategory::Video, "supportedGenerationMethods");
+            }
+            if strs.iter().any(|m| m.contains("Image") || *m == "predict") {
+                return (ModelCategory::Image, "supportedGenerationMethods");
+            }
+        }
+        return (ModelCategory::Unknown, "none");
+    }
+
+    if kind == ProviderKind::Anthropic {
+        if row.get("type").and_then(|v| v.as_str()) == Some("model") {
+            return (ModelCategory::Chat, "anthropic-models-api");
+        }
+        return (ModelCategory::Unknown, "none");
+    }
+
+    // OpenAI-compatible / OpenRouter / Mistral / NVIDIA NIM / Ollama explicit metadata fields only.
+    if let Some(modality) = row
+        .pointer("/architecture/modality")
+        .or_else(|| row.get("modality"))
+        .and_then(|v| v.as_str())
+    {
+        let m = modality.to_ascii_lowercase();
+        if m.contains("->text") || m.contains("text->") {
+            return (ModelCategory::Chat, "architecture.modality");
+        }
+        if m.contains("image") {
+            return (ModelCategory::Image, "architecture.modality");
+        }
+    }
+
+    for field in ["type", "model_type", "task", "pipeline_tag"] {
+        if let Some(val) = row.get(field).and_then(|v| v.as_str()) {
+            let lower = val.to_ascii_lowercase();
+            if lower.contains("embed") {
+                return (ModelCategory::Embedding, field);
+            }
+            if lower.contains("rerank") {
+                return (ModelCategory::Rerank, field);
+            }
+            if lower.contains("image") || lower.contains("diffusion") {
+                return (ModelCategory::Image, field);
+            }
+            if lower.contains("video") {
+                return (ModelCategory::Video, field);
+            }
+            if lower.contains("audio") || lower.contains("speech") || lower.contains("asr") {
+                return (ModelCategory::Audio, field);
+            }
+            if lower.contains("guard") || lower.contains("safety") || lower.contains("moderation") {
+                return (ModelCategory::Safety, field);
+            }
+            if lower.contains("chat") || lower.contains("completion") || lower == "llm" {
+                return (ModelCategory::Chat, field);
+            }
+        }
+    }
+
+    if let Some(caps) = row.get("capabilities").and_then(|v| v.as_object()) {
+        if caps.get("completion_chat").and_then(|v| v.as_bool()) == Some(true)
+            || caps.get("chat").and_then(|v| v.as_bool()) == Some(true)
+        {
+            return (ModelCategory::Chat, "capabilities");
+        }
+        if caps.get("embeddings").and_then(|v| v.as_bool()) == Some(true) {
+            return (ModelCategory::Embedding, "capabilities");
+        }
+    }
+
+    if kind == ProviderKind::Ollama && row.get("details").is_some() {
+        return (ModelCategory::Chat, "ollama-tags");
+    }
+
+    (ModelCategory::Unknown, "none")
+}
+
+fn context_window_from_metadata(row: &Value) -> Option<u64> {
+    row.get("context_length")
+        .or_else(|| row.get("inputTokenLimit"))
+        .or_else(|| row.get("max_context_length"))
+        .or_else(|| row.pointer("/top_provider/context_length"))
+        .and_then(|v| v.as_u64())
+}
+
 fn models_page(
-    kind: ProviderKind,
+    cfg: &ResolvedProviderConfig,
     value: &Value,
-) -> Result<(Vec<String>, Option<String>), ProviderError> {
+) -> Result<(Vec<DiscoveredModel>, Option<String>), ProviderError> {
+    let kind = cfg.kind;
     let named = matches!(kind, ProviderKind::Gemini | ProviderKind::Ollama);
     let rows = value[if named { "models" } else { "data" }]
         .as_array()
         .ok_or_else(|| ProviderError::Protocol("Missing model catalog array".into()))?;
-    let ids = rows
+    let models = rows
         .iter()
-        .filter(|row| {
-            kind != ProviderKind::Gemini
-                || row["supportedGenerationMethods"]
-                    .as_array()
-                    .is_none_or(|methods| methods.iter().any(|m| m == "generateContent"))
-        })
-        .filter_map(|row| row[if named { "name" } else { "id" }].as_str())
-        .map(|id| {
-            if kind == ProviderKind::Gemini {
-                id.strip_prefix("models/").unwrap_or(id)
+        .filter_map(|row| {
+            let raw_id = row[if named { "name" } else { "id" }].as_str()?;
+            let id = if kind == ProviderKind::Gemini {
+                raw_id.strip_prefix("models/").unwrap_or(raw_id)
             } else {
-                id
+                raw_id
+            };
+            if id.is_empty() || id.len() > 512 || id.chars().any(char::is_control) {
+                return None;
             }
+            let (category, metadata_source) = category_from_metadata(kind, row);
+            let reasoning_support =
+                ReasoningCapability::support_status(kind, cfg.base_url.as_deref(), id);
+            Some(DiscoveredModel {
+                id: id.to_owned(),
+                provider: kind,
+                category,
+                context_window: context_window_from_metadata(row),
+                reasoning_support,
+                metadata_source,
+            })
         })
-        .filter(|id| !id.is_empty() && id.len() <= 512 && !id.chars().any(char::is_control))
-        .map(str::to_owned)
         .collect();
     let cursor = match kind {
         ProviderKind::Gemini => value["nextPageToken"].as_str(),
@@ -94,10 +244,12 @@ fn models_page(
         ),
         _ => None,
     };
-    Ok((ids, cursor.filter(|s| !s.is_empty()).map(str::to_owned)))
+    Ok((models, cursor.filter(|s| !s.is_empty()).map(str::to_owned)))
 }
 
-pub async fn discover_models(cfg: &ResolvedProviderConfig) -> Result<Vec<String>, ProviderError> {
+pub async fn discover_model_catalog(
+    cfg: &ResolvedProviderConfig,
+) -> Result<Vec<DiscoveredModel>, ProviderError> {
     if cfg.kind == ProviderKind::DeterministicOnly {
         return Ok(vec![]);
     }
@@ -116,13 +268,17 @@ pub async fn discover_models(cfg: &ResolvedProviderConfig) -> Result<Vec<String>
             .await
             .map_err(|e| ProviderError::Transport(e.without_url().to_string()))?;
         if !resp.status().is_success() {
+            let status = resp.status().as_u16();
+            let headers = resp.headers().clone();
+            let url = resp.url().to_string();
+            let body = resp.text().await.unwrap_or_default();
+            let msg = if body.trim().is_empty() {
+                "Model discovery failed"
+            } else {
+                &body
+            };
             return Err(ProviderError::from_classified(
-                crate::classify_http_failure(
-                    resp.status().as_u16(),
-                    "Model discovery failed",
-                    resp.url().as_str(),
-                    Some(resp.headers()),
-                ),
+                crate::classify_http_failure(status, msg, &url, Some(&headers)),
             ));
         }
         let mut body = Vec::new();
@@ -140,8 +296,12 @@ pub async fn discover_models(cfg: &ResolvedProviderConfig) -> Result<Vec<String>
         }
         let page = serde_json::from_slice(&body)
             .map_err(|_| ProviderError::Protocol("Invalid model catalog JSON".into()))?;
-        let (ids, next) = models_page(cfg.kind, &page)?;
-        models.extend(ids.into_iter().filter(|id| seen.insert(id.clone())));
+        let (items, next) = models_page(cfg, &page)?;
+        for item in items {
+            if seen.insert(item.id.clone()) {
+                models.push(item);
+            }
+        }
         let Some(next) = next else { return Ok(models) };
         if !pages.insert(next.clone()) {
             break;
@@ -151,6 +311,18 @@ pub async fn discover_models(cfg: &ResolvedProviderConfig) -> Result<Vec<String>
     Err(ProviderError::Protocol(
         "Model catalog pagination limit or repeated cursor".into(),
     ))
+}
+
+pub async fn discover_models(cfg: &ResolvedProviderConfig) -> Result<Vec<String>, ProviderError> {
+    let catalog = discover_model_catalog(cfg).await?;
+    Ok(catalog
+        .into_iter()
+        .filter(|m| {
+            cfg.kind != ProviderKind::Gemini
+                || matches!(m.category, ModelCategory::Chat | ModelCategory::Unknown)
+        })
+        .map(|m| m.id)
+        .collect())
 }
 
 #[cfg(test)]
@@ -176,9 +348,12 @@ mod tests {
             "/api/tags"
         );
         assert_eq!(
-            models_page(cfg.kind, &json!({"models":[{"name":"local:latest"}]}))
+            models_page(&cfg, &json!({"models":[{"name":"local:latest"}]}))
                 .unwrap()
-                .0,
+                .0
+                .into_iter()
+                .map(|m| m.id)
+                .collect::<Vec<_>>(),
             ["local:latest"]
         );
         let cfg = ResolvedProviderConfig {
@@ -194,9 +369,20 @@ mod tests {
         assert_eq!(req.headers()["x-goog-api-key"], "test-marker");
         assert_eq!(req.url().query(), Some("pageToken=next"));
         assert!(!format!("{cfg:?}").contains("test-marker"));
-        let (models,next) = models_page(cfg.kind,&json!({"models":[{"name":"models/embed","supportedGenerationMethods":["embedContent"]},{"name":"models/chat","supportedGenerationMethods":["generateContent"]}],"nextPageToken":"next"})).unwrap();
-        assert_eq!(models, ["chat"]);
+        let (models, next) = models_page(
+            &cfg,
+            &json!({
+                "models":[
+                    {"name":"models/embed","supportedGenerationMethods":["embedContent"]},
+                    {"name":"models/chat","supportedGenerationMethods":["generateContent"]}
+                ],
+                "nextPageToken":"next"
+            }),
+        )
+        .unwrap();
+        assert_eq!(models[0].category, ModelCategory::Embedding);
+        assert_eq!(models[1].category, ModelCategory::Chat);
         assert_eq!(next.as_deref(), Some("next"));
-        assert!(models_page(cfg.kind, &json!({})).is_err());
+        assert!(models_page(&cfg, &json!({})).is_err());
     }
 }

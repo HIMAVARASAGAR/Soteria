@@ -1,0 +1,437 @@
+//! Authoritative turn-grouped transcript layout, exact grapheme-width wrapping,
+//! scroll-bound calculation, and pixel-accurate mouse hit regions.
+
+use crate::app::{AppStateSnapshot, TranscriptItem};
+use crate::markdown::{render_diff_lines, render_markdown_lines};
+use crate::theme::RatatuiTheme;
+use ratatui::style::{Modifier, Style};
+use ratatui::text::{Line, Span};
+use soteria_core::APP_NAME;
+use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::UnicodeWidthStr;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TranscriptHit {
+    Tool(String),
+    Thinking(usize),
+    Diagnostic(usize),
+}
+
+#[derive(Debug, Clone)]
+pub struct VisualRow {
+    pub line: Line<'static>,
+    pub hit: Option<TranscriptHit>,
+}
+
+pub struct VisualTranscript {
+    pub rows: Vec<VisualRow>,
+}
+
+impl VisualTranscript {
+    pub fn total_rows(&self) -> usize {
+        self.rows.len()
+    }
+
+    pub fn max_scroll(&self, viewport_height: usize) -> usize {
+        self.rows.len().saturating_sub(viewport_height)
+    }
+}
+
+pub fn build_visual_transcript(
+    state: &AppStateSnapshot,
+    theme: &RatatuiTheme,
+    width: usize,
+) -> VisualTranscript {
+    let w = width.max(10);
+    let mut rows: Vec<VisualRow> = Vec::new();
+    let mut in_assistant_turn = false;
+    let mut current_turn_id: Option<&str> = None;
+
+    let push_wrapped =
+        |rows: &mut Vec<VisualRow>, line: Line<'static>, hit: Option<TranscriptHit>| {
+            for wrapped in wrap_line_to_width(line, w) {
+                rows.push(VisualRow {
+                    line: wrapped,
+                    hit: hit.clone(),
+                });
+            }
+        };
+
+    for (idx, item) in state.transcript.iter().enumerate() {
+        match item {
+            TranscriptItem::User { text } => {
+                in_assistant_turn = false;
+                current_turn_id = None;
+                push_wrapped(&mut rows, Line::from(""), None);
+                push_wrapped(
+                    &mut rows,
+                    Line::from(Span::styled(
+                        "YOU",
+                        theme.muted_style().add_modifier(Modifier::BOLD),
+                    )),
+                    None,
+                );
+                for raw_line in text.split('\n') {
+                    push_wrapped(
+                        &mut rows,
+                        Line::from(vec![
+                            Span::styled("│ ", Style::default().bg(theme.bg).fg(theme.accent)),
+                            Span::styled(
+                                raw_line.to_string(),
+                                Style::default().bg(theme.bg).fg(theme.fg),
+                            ),
+                        ]),
+                        None,
+                    );
+                }
+            }
+            TranscriptItem::Assistant {
+                turn_id,
+                text,
+                thinking,
+                thinking_expanded,
+            } => {
+                let same_turn =
+                    in_assistant_turn && turn_id.is_some() && current_turn_id == turn_id.as_deref();
+                let has_thinking = thinking.as_ref().is_some_and(|t| !t.trim().is_empty());
+                let has_text = !text.trim().is_empty();
+                if !has_thinking && !has_text {
+                    continue;
+                }
+                if !same_turn {
+                    push_wrapped(&mut rows, Line::from(""), None);
+                    push_wrapped(
+                        &mut rows,
+                        Line::from(Span::styled(APP_NAME.to_string(), theme.accent_bold())),
+                        None,
+                    );
+                    in_assistant_turn = true;
+                    current_turn_id = turn_id.as_deref();
+                }
+
+                if let Some(th) = thinking
+                    && !th.trim().is_empty()
+                {
+                    let show_thinking = *thinking_expanded || state.expand_details;
+                    let char_count = th.chars().count();
+                    let glyph = if show_thinking { "▾" } else { "›" };
+                    let hit = Some(TranscriptHit::Thinking(idx));
+                    push_wrapped(
+                        &mut rows,
+                        Line::from(vec![Span::styled(
+                            format!("  ◇ Reasoning ({char_count} chars) {glyph}"),
+                            theme.muted_style().add_modifier(Modifier::ITALIC),
+                        )]),
+                        hit.clone(),
+                    );
+                    if show_thinking {
+                        for tl in th.lines().take(60) {
+                            push_wrapped(
+                                &mut rows,
+                                Line::from(Span::styled(
+                                    format!("    │ {tl}"),
+                                    Style::default()
+                                        .bg(theme.surface)
+                                        .fg(theme.muted)
+                                        .add_modifier(Modifier::ITALIC),
+                                )),
+                                hit.clone(),
+                            );
+                        }
+                    }
+                }
+
+                if has_text {
+                    let md_lines = render_markdown_lines(text, theme, w);
+                    for ml in md_lines {
+                        push_wrapped(&mut rows, ml, None);
+                    }
+                }
+            }
+            TranscriptItem::ToolEvent {
+                turn_id,
+                tool_use_id,
+                tool_name,
+                summary,
+                detail,
+                status_glyph,
+                is_error,
+                is_running,
+                expanded,
+                streaming_chars,
+            } => {
+                let same_turn =
+                    in_assistant_turn && turn_id.is_some() && current_turn_id == turn_id.as_deref();
+                if !same_turn {
+                    push_wrapped(&mut rows, Line::from(""), None);
+                    push_wrapped(
+                        &mut rows,
+                        Line::from(Span::styled(APP_NAME.to_string(), theme.accent_bold())),
+                        None,
+                    );
+                    in_assistant_turn = true;
+                    current_turn_id = turn_id.as_deref();
+                }
+
+                let glyph_color = if *is_error {
+                    theme.error
+                } else if *is_running {
+                    theme.accent
+                } else {
+                    theme.success
+                };
+                let show_detail = *expanded || state.expand_details;
+                let suffix = if detail.is_some() {
+                    if show_detail { " ▾" } else { " ›" }
+                } else {
+                    ""
+                };
+                let live_summary = if *is_running && *streaming_chars > 0 {
+                    format!("{summary} ({streaming_chars} chars)")
+                } else {
+                    summary.clone()
+                };
+                let hit = Some(TranscriptHit::Tool(tool_use_id.clone()));
+                push_wrapped(
+                    &mut rows,
+                    Line::from(vec![
+                        Span::styled(
+                            format!("  {status_glyph} "),
+                            Style::default().bg(theme.bg).fg(glyph_color),
+                        ),
+                        Span::styled(
+                            tool_name.clone(),
+                            Style::default()
+                                .bg(theme.bg)
+                                .fg(theme.fg)
+                                .add_modifier(Modifier::BOLD),
+                        ),
+                        Span::styled(format!("  {live_summary}{suffix}"), theme.muted_style()),
+                    ]),
+                    hit.clone(),
+                );
+                if show_detail && let Some(d) = detail {
+                    let looks_like_diff = d.contains("\n+++ ")
+                        || d.contains("\n@@ ")
+                        || d.starts_with("Updated ")
+                        || d.starts_with("Wrote ");
+                    if looks_like_diff {
+                        for dl in render_diff_lines(d, theme, theme.surface)
+                            .into_iter()
+                            .take(80)
+                        {
+                            let mut spans = vec![Span::styled(
+                                "    │ ",
+                                Style::default().bg(theme.surface).fg(theme.border),
+                            )];
+                            spans.extend(dl.spans);
+                            push_wrapped(&mut rows, Line::from(spans), hit.clone());
+                        }
+                    } else {
+                        for dl in d.lines().take(60) {
+                            push_wrapped(
+                                &mut rows,
+                                Line::from(Span::styled(
+                                    format!("    │ {dl}"),
+                                    Style::default().bg(theme.surface).fg(theme.muted),
+                                )),
+                                hit.clone(),
+                            );
+                        }
+                    }
+                }
+            }
+            TranscriptItem::SystemNotice { text, is_error } => {
+                in_assistant_turn = false;
+                current_turn_id = None;
+                push_wrapped(&mut rows, Line::from(""), None);
+                let col = if *is_error {
+                    theme.error
+                } else {
+                    theme.warning
+                };
+                let prefix = if *is_error { "! " } else { "• " };
+                for (i, line) in text.lines().enumerate() {
+                    push_wrapped(
+                        &mut rows,
+                        Line::from(Span::styled(
+                            if i == 0 {
+                                format!("{prefix}{line}")
+                            } else {
+                                format!("  {line}")
+                            },
+                            Style::default().bg(theme.bg).fg(col),
+                        )),
+                        None,
+                    );
+                }
+            }
+            TranscriptItem::ProviderFailure {
+                category,
+                status,
+                message,
+                hint,
+                raw_detail,
+                recovery_actions,
+                expanded,
+            } => {
+                in_assistant_turn = false;
+                current_turn_id = None;
+                push_wrapped(&mut rows, Line::from(""), None);
+                let status_txt = status.map(|s| format!(" (HTTP {s})")).unwrap_or_default();
+                let hit = raw_detail.as_ref().map(|_| TranscriptHit::Diagnostic(idx));
+                push_wrapped(
+                    &mut rows,
+                    Line::from(vec![
+                        Span::styled(
+                            format!("! {category}{status_txt}: "),
+                            Style::default()
+                                .bg(theme.bg)
+                                .fg(theme.error)
+                                .add_modifier(Modifier::BOLD),
+                        ),
+                        Span::styled(message.clone(), Style::default().bg(theme.bg).fg(theme.fg)),
+                    ]),
+                    hit.clone(),
+                );
+                if let Some(h) = hint {
+                    push_wrapped(
+                        &mut rows,
+                        Line::from(Span::styled(
+                            format!("  Hint: {h}"),
+                            Style::default().bg(theme.bg).fg(theme.warning),
+                        )),
+                        hit.clone(),
+                    );
+                }
+                if !recovery_actions.is_empty() {
+                    push_wrapped(
+                        &mut rows,
+                        Line::from(Span::styled(
+                            format!("  Recovery: {}", recovery_actions.join(" · ")),
+                            theme.muted_style(),
+                        )),
+                        None,
+                    );
+                }
+                if let Some(raw) = raw_detail {
+                    let show = *expanded || state.expand_details;
+                    let glyph = if show { "▾" } else { "›" };
+                    push_wrapped(
+                        &mut rows,
+                        Line::from(Span::styled(
+                            format!("  Raw diagnostic {glyph}"),
+                            theme.muted_style(),
+                        )),
+                        hit.clone(),
+                    );
+                    if show {
+                        for rl in raw.lines().take(20) {
+                            push_wrapped(
+                                &mut rows,
+                                Line::from(Span::styled(
+                                    format!("    │ {rl}"),
+                                    Style::default().bg(theme.surface).fg(theme.muted),
+                                )),
+                                hit.clone(),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(spinner) = &state.active_turn_spinner {
+        push_wrapped(&mut rows, Line::from(""), None);
+        let elapsed_secs = spinner.started_at.elapsed().as_secs_f32();
+        let live_extra = if spinner.thinking_chars > 0 && spinner.text_chars == 0 {
+            format!(" · reasoning {} chars", spinner.thinking_chars)
+        } else if spinner.tool_input_chars > 0 {
+            format!(" · tool args {} chars", spinner.tool_input_chars)
+        } else {
+            String::new()
+        };
+        push_wrapped(
+            &mut rows,
+            Line::from(vec![
+                Span::styled(
+                    format!("{} {}… ", spinner.frame_glyph(), spinner.verb),
+                    theme.accent_bold(),
+                ),
+                Span::styled(
+                    format!(
+                        "({} · {:.1}s{live_extra} · Esc interrupt)",
+                        spinner.phase, elapsed_secs
+                    ),
+                    theme.muted_style(),
+                ),
+            ]),
+            None,
+        );
+    }
+
+    VisualTranscript { rows }
+}
+
+/// Wraps a `Line<'static>` at grapheme-cluster boundaries so every output `Line`
+/// fits strictly within `max_width` display columns.
+pub fn wrap_line_to_width(line: Line<'static>, max_width: usize) -> Vec<Line<'static>> {
+    let max_w = max_width.max(1);
+    if line.spans.is_empty() {
+        return vec![Line::from("")];
+    }
+
+    let mut out: Vec<Line<'static>> = Vec::new();
+    let mut cur_spans: Vec<Span<'static>> = Vec::new();
+    let mut cur_w = 0usize;
+
+    for span in line.spans {
+        let style = span.style;
+        let text = span.content;
+        if text.is_empty() {
+            continue;
+        }
+        let mut buf = String::new();
+        for g in text.graphemes(true) {
+            let gw = g.width();
+            if cur_w > 0 && cur_w + gw > max_w {
+                if !buf.is_empty() {
+                    cur_spans.push(Span::styled(std::mem::take(&mut buf), style));
+                }
+                out.push(Line::from(std::mem::take(&mut cur_spans)));
+                cur_w = 0;
+            }
+            buf.push_str(g);
+            cur_w += gw;
+        }
+        if !buf.is_empty() {
+            cur_spans.push(Span::styled(buf, style));
+        }
+    }
+
+    if !cur_spans.is_empty() || out.is_empty() {
+        out.push(Line::from(cur_spans));
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use soteria_core::theme::SoteriaPaletteId;
+
+    #[test]
+    fn wrap_line_counts_exact_visual_rows_for_unicode_and_ascii() {
+        let theme = RatatuiTheme::from_palette(SoteriaPaletteId::Lavender, false);
+        let long = Line::from(Span::styled(
+            "abcdefghij1234567890",
+            Style::default().bg(theme.bg).fg(theme.fg),
+        ));
+        let wrapped = wrap_line_to_width(long, 8);
+        assert_eq!(wrapped.len(), 3);
+        assert_eq!(wrapped[0].width(), 8);
+        assert_eq!(wrapped[1].width(), 8);
+        assert_eq!(wrapped[2].width(), 4);
+    }
+}

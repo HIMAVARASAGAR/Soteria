@@ -2,6 +2,7 @@
 //! Converts JSON Schema fields to uppercase OpenAPI types and preserves opaque `thoughtSignature` tokens.
 
 use crate::error_classify::{classify_http_failure, classify_network_error, compute_retry_delay};
+use crate::sse::{SseLineBuffer, next_chunk_with_timeout};
 use crate::types::{
     ProviderAdapter, ProviderChatRequest, ProviderError, ProviderKind, ProviderMessage,
     ResolvedProviderConfig, StreamChunk, TokenUsage, ToolCallItem,
@@ -188,6 +189,16 @@ impl ProviderAdapter for GeminiAdapter {
         .await
     }
 
+    async fn list_model_catalog(&self) -> Result<Vec<crate::DiscoveredModel>, ProviderError> {
+        crate::discover_model_catalog(&ResolvedProviderConfig {
+            kind: self.kind(),
+            model: self.model.clone(),
+            base_url: Some(self.base_url.clone()),
+            api_key: Some(self.api_key.clone()),
+        })
+        .await
+    }
+
     async fn stream_chat(
         &self,
         req: ProviderChatRequest,
@@ -250,109 +261,108 @@ impl ProviderAdapter for GeminiAdapter {
         }
 
         let mut response = response_opt.expect("success response");
-        let mut line_buf = String::new();
+        let mut line_buf = SseLineBuffer::new();
         let mut finish_reason = String::from("STOP");
 
-        loop {
-            let chunk = tokio::select! {
-                _ = cancel.cancelled() => return Err(ProviderError::Cancelled),
-                c = response.chunk() => c,
+        let process_line = async |line: &str,
+                                  finish_reason: &mut String|
+               -> Result<(), ProviderError> {
+            let Some(data) = line.strip_prefix("data:") else {
+                return Ok(());
             };
-            match chunk {
-                Ok(None) => break,
-                Err(e) => return Err(ProviderError::Transport(e.to_string())),
-                Ok(Some(bytes)) => {
-                    line_buf.push_str(&String::from_utf8_lossy(&bytes));
-                    while let Some(pos) = line_buf.find('\n') {
-                        let line = line_buf[..pos].trim_end_matches('\r').to_string();
-                        line_buf.drain(..=pos);
-                        let Some(data) = line.strip_prefix("data:") else {
-                            continue;
-                        };
-                        let trimmed = data.trim();
-                        if trimmed.is_empty() || trimmed == "[DONE]" {
-                            continue;
-                        }
-                        let val: Value = serde_json::from_str(trimmed)
-                            .map_err(|e| ProviderError::Protocol(format!("{e}: {trimmed}")))?;
+            let trimmed = data.trim();
+            if trimmed.is_empty() || trimmed == "[DONE]" {
+                return Ok(());
+            }
+            let val: Value = serde_json::from_str(trimmed)
+                .map_err(|e| ProviderError::Protocol(format!("{e}: {trimmed}")))?;
 
-                        if let Some(block_reason) = val
-                            .get("promptFeedback")
-                            .and_then(|pf| pf.get("blockReason"))
-                            .and_then(|v| v.as_str())
+            if let Some(block_reason) = val
+                .get("promptFeedback")
+                .and_then(|pf| pf.get("blockReason"))
+                .and_then(|v| v.as_str())
+            {
+                return Err(ProviderError::Http {
+                    status: 400,
+                    message: format!("Gemini blocked prompt: {block_reason}"),
+                });
+            }
+
+            if let Some(usage_meta) = val.get("usageMetadata") {
+                let u = TokenUsage {
+                    input_tokens: usage_meta
+                        .get("promptTokenCount")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0),
+                    output_tokens: usage_meta
+                        .get("candidatesTokenCount")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0),
+                    cache_read_input_tokens: usage_meta
+                        .get("cachedContentTokenCount")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0),
+                    cache_creation_input_tokens: 0,
+                };
+                let _ = tx.send(StreamChunk::Usage(u)).await;
+            }
+
+            if let Some(cand) = val
+                .get("candidates")
+                .and_then(|c| c.as_array())
+                .and_then(|a| a.first())
+            {
+                if let Some(fr) = cand.get("finishReason").and_then(|v| v.as_str()) {
+                    *finish_reason = fr.to_string();
+                }
+                if let Some(parts) = cand
+                    .get("content")
+                    .and_then(|c| c.get("parts"))
+                    .and_then(|p| p.as_array())
+                {
+                    for part in parts {
+                        let is_thought = part
+                            .get("thought")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false);
+                        if let Some(txt) = part.get("text").and_then(|v| v.as_str())
+                            && !txt.is_empty()
                         {
-                            return Err(ProviderError::Http {
-                                status: 400,
-                                message: format!("Gemini blocked prompt: {block_reason}"),
-                            });
-                        }
-
-                        if let Some(usage_meta) = val.get("usageMetadata") {
-                            let u = TokenUsage {
-                                input_tokens: usage_meta
-                                    .get("promptTokenCount")
-                                    .and_then(|v| v.as_u64())
-                                    .unwrap_or(0),
-                                output_tokens: usage_meta
-                                    .get("candidatesTokenCount")
-                                    .and_then(|v| v.as_u64())
-                                    .unwrap_or(0),
-                                cache_read_input_tokens: usage_meta
-                                    .get("cachedContentTokenCount")
-                                    .and_then(|v| v.as_u64())
-                                    .unwrap_or(0),
-                                cache_creation_input_tokens: 0,
-                            };
-                            let _ = tx.send(StreamChunk::Usage(u)).await;
-                        }
-
-                        if let Some(cand) = val
-                            .get("candidates")
-                            .and_then(|c| c.as_array())
-                            .and_then(|a| a.first())
-                        {
-                            if let Some(fr) = cand.get("finishReason").and_then(|v| v.as_str()) {
-                                finish_reason = fr.to_string();
-                            }
-                            if let Some(parts) = cand
-                                .get("content")
-                                .and_then(|c| c.get("parts"))
-                                .and_then(|p| p.as_array())
-                            {
-                                for part in parts {
-                                    let is_thought = part
-                                        .get("thought")
-                                        .and_then(|v| v.as_bool())
-                                        .unwrap_or(false);
-                                    if let Some(txt) = part.get("text").and_then(|v| v.as_str())
-                                        && !txt.is_empty()
-                                    {
-                                        if is_thought {
-                                            let _ = tx
-                                                .send(StreamChunk::ThinkingDelta(txt.to_string()))
-                                                .await;
-                                        } else {
-                                            let _ = tx
-                                                .send(StreamChunk::TextDelta(txt.to_string()))
-                                                .await;
-                                        }
-                                    }
-                                    if let Some(fc) = part.get("functionCall")
-                                        && let Some(name) = fc.get("name").and_then(|v| v.as_str())
-                                    {
-                                        let args =
-                                            fc.get("args").cloned().unwrap_or_else(|| json!({}));
-                                        let _ = tx
-                                            .send(StreamChunk::ToolCall(ToolCallItem {
-                                                id: format!("gem_{}", Uuid::new_v4().simple()),
-                                                name: name.to_string(),
-                                                arguments: args,
-                                            }))
-                                            .await;
-                                    }
-                                }
+                            if is_thought {
+                                let _ = tx.send(StreamChunk::ThinkingDelta(txt.to_string())).await;
+                            } else {
+                                let _ = tx.send(StreamChunk::TextDelta(txt.to_string())).await;
                             }
                         }
+                        if let Some(fc) = part.get("functionCall")
+                            && let Some(name) = fc.get("name").and_then(|v| v.as_str())
+                        {
+                            let args = fc.get("args").cloned().unwrap_or_else(|| json!({}));
+                            let _ = tx
+                                .send(StreamChunk::ToolCall(ToolCallItem {
+                                    id: format!("gem_{}", Uuid::new_v4().simple()),
+                                    name: name.to_string(),
+                                    arguments: args,
+                                }))
+                                .await;
+                        }
+                    }
+                }
+            }
+            Ok(())
+        };
+
+        loop {
+            match next_chunk_with_timeout(&mut response, &cancel).await? {
+                None => {
+                    if let Some(tail) = line_buf.flush_tail() {
+                        process_line(&tail, &mut finish_reason).await?;
+                    }
+                    break;
+                }
+                Some(bytes) => {
+                    for line in line_buf.push_bytes(&bytes) {
+                        process_line(&line, &mut finish_reason).await?;
                     }
                 }
             }

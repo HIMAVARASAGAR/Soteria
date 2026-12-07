@@ -1,4 +1,4 @@
-use crate::app::{AppStateSnapshot, HitRegions, ModalState, TranscriptItem};
+use crate::app::{AppStateSnapshot, HitRegions, ModalState, ModelDiscoveryOutcome, TranscriptItem};
 use crate::{RatatuiTheme, overlays::overlay_frame};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::{Frame, layout::Rect, text::Line, widgets::Paragraph};
@@ -299,7 +299,9 @@ pub fn key(state: &mut AppStateSnapshot, session: &RuntimeSession, event: KeyEve
         let db = session.storage().clone();
         manager.status = format!("Testing model catalog for {}… (Esc cancels)", p.name);
         manager.probing = true;
-        state.model_discovery = Some(tokio::spawn(profiles::probe(db, p)));
+        state.model_discovery = Some(tokio::spawn(async move {
+            ModelDiscoveryOutcome::Probe(profiles::probe(db, p).await)
+        }));
         return;
     }
     match manager.input(session, event) {

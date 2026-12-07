@@ -1,8 +1,10 @@
 //! Interactive Ratatui event loop bound to authoritative `RuntimeSession` and semantic events.
 
+use crate::composer::ComposerState;
 use crate::render::render_app;
 use crate::terminal::TerminalGuard;
 use crate::theme::RatatuiTheme;
+use crate::transcript::TranscriptHit;
 use crossterm::event::{
     Event, EventStream, KeyCode, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind,
 };
@@ -12,17 +14,54 @@ use soteria_core::SPINNER_VERBS;
 use soteria_core::events::{ExecutionPhase, RuntimeEvent, StreamDeltaKind};
 use soteria_core::theme::SoteriaPaletteId;
 use soteria_core::workbench::{ApprovalChoice, StructuredApprovalRequest};
+use soteria_providers::{DiscoveredModel, ReasoningSupportStatus};
 use soteria_runtime::RuntimeSession;
 use soteria_runtime::commands::{COMMANDS, CommandId, completions, parse_command};
 use soteria_security::trust::TrustMode;
 use std::collections::HashSet;
-use std::time::Duration;
-use unicode_width::UnicodeWidthStr;
+use std::time::{Duration, Instant};
+
+const SPINNER_FRAMES: &[char] = &['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FocusTarget {
     Composer,
     Transcript,
+}
+
+#[derive(Debug, Clone)]
+pub struct ActiveTurnSpinner {
+    pub verb: String,
+    pub phase: String,
+    pub started_at: Instant,
+    pub frame_idx: usize,
+    pub thinking_chars: usize,
+    pub text_chars: usize,
+    pub tool_input_chars: usize,
+}
+
+impl ActiveTurnSpinner {
+    pub fn new(verb: impl Into<String>, phase: impl Into<String>) -> Self {
+        Self {
+            verb: verb.into(),
+            phase: phase.into(),
+            started_at: Instant::now(),
+            frame_idx: 0,
+            thinking_chars: 0,
+            text_chars: 0,
+            tool_input_chars: 0,
+        }
+    }
+
+    pub fn frame_glyph(&self) -> char {
+        SPINNER_FRAMES[self.frame_idx % SPINNER_FRAMES.len()]
+    }
+}
+
+#[derive(Debug)]
+pub enum ModelDiscoveryOutcome {
+    Catalog(Result<Vec<DiscoveredModel>, String>),
+    Probe(Result<Vec<String>, String>),
 }
 
 #[derive(Debug, Clone)]
@@ -51,7 +90,8 @@ pub enum ModalState {
         palettes: Vec<SoteriaPaletteId>,
     },
     RequestSize {
-        report: String,
+        report: soteria_workbench::RequestSizeReport,
+        scroll: usize,
     },
     ContextInspector {
         report: soteria_workbench::ContextAccountingReport,
@@ -62,6 +102,7 @@ pub enum ModalState {
     },
     CapabilitiesView {
         report: soteria_workbench::HostCapabilityReport,
+        scroll: usize,
     },
     SessionPicker {
         sessions: Vec<soteria_storage::SessionRecord>,
@@ -75,6 +116,7 @@ pub enum ModalState {
     DiffReview {
         changes: Vec<soteria_core::workbench::FileChangeRecord>,
         selected_idx: usize,
+        scroll: usize,
     },
     HelpDrawer {
         scroll: usize,
@@ -87,10 +129,13 @@ pub enum TranscriptItem {
         text: String,
     },
     Assistant {
+        turn_id: Option<String>,
         text: String,
         thinking: Option<String>,
+        thinking_expanded: bool,
     },
     ToolEvent {
+        turn_id: Option<String>,
         tool_use_id: String,
         tool_name: String,
         summary: String,
@@ -99,27 +144,45 @@ pub enum TranscriptItem {
         is_error: bool,
         is_running: bool,
         expanded: bool,
+        streaming_chars: usize,
     },
     SystemNotice {
         text: String,
         is_error: bool,
+    },
+    ProviderFailure {
+        category: String,
+        status: Option<u16>,
+        message: String,
+        hint: Option<String>,
+        raw_detail: Option<String>,
+        recovery_actions: Vec<String>,
+        expanded: bool,
     },
 }
 
 #[derive(Default)]
 pub struct HitRegions {
     pub composer: Option<Rect>,
+    pub composer_text_area: Option<Rect>,
+    pub composer_scroll_row: usize,
+    pub transcript_area: Option<Rect>,
+    pub transcript_max_scroll: u16,
     pub command_rows: Vec<(Rect, &'static str)>,
     pub modal_buttons: Vec<(Rect, usize)>,
-    pub tool_rows: Vec<(Rect, String)>,
+    pub transcript_hits: Vec<(Rect, TranscriptHit)>,
 }
 
 impl HitRegions {
     pub fn clear(&mut self) {
         self.composer = None;
+        self.composer_text_area = None;
+        self.composer_scroll_row = 0;
+        self.transcript_area = None;
+        self.transcript_max_scroll = 0;
         self.modal_buttons.clear();
         self.command_rows.clear();
-        self.tool_rows.clear();
+        self.transcript_hits.clear();
     }
 }
 
@@ -132,16 +195,19 @@ pub struct AppStateSnapshot {
     pub branch: Option<String>,
     pub provider_label: Option<String>,
     pub reasoning: soteria_providers::ReasoningCapability,
+    pub reasoning_status: ReasoningSupportStatus,
     pub model_label: Option<String>,
     pub transcript: Vec<TranscriptItem>,
     pub expanded_tools: HashSet<String>,
     pub expand_details: bool,
-    pub active_turn_spinner: Option<(String, String)>,
-    pub input: String,
+    pub active_turn_id: Option<String>,
+    pub active_turn_spinner: Option<ActiveTurnSpinner>,
+    pub queued_prompts: Vec<String>,
+    pub pending_steer: Option<String>,
+    pub composer: ComposerState,
     pub conversation_change: Option<ConversationChange>,
-    pub model_discovery: Option<tokio::task::JoinHandle<Result<Vec<String>, String>>>,
+    pub model_discovery: Option<tokio::task::JoinHandle<ModelDiscoveryOutcome>>,
     pub completion_index: usize,
-    pub input_cursor_cols: usize,
     pub scroll_from_bottom: u16,
     pub focus: FocusTarget,
     pub modal: ModalState,
@@ -165,8 +231,10 @@ fn conversation_transcript(session: &RuntimeSession) -> Vec<TranscriptItem> {
                 content: Some(text),
                 ..
             } => Some(TranscriptItem::Assistant {
+                turn_id: None,
                 text,
                 thinking: None,
+                thinking_expanded: false,
             }),
             _ => None,
         })
@@ -210,15 +278,18 @@ pub async fn run_interactive_tui(
         provider_label,
         model_label: diag.model,
         reasoning: session.reasoning_capability(),
+        reasoning_status: session.reasoning_support_status(),
         transcript: conversation_transcript(&session),
         expanded_tools: HashSet::new(),
         expand_details: false,
+        active_turn_id: None,
         active_turn_spinner: None,
-        input: String::new(),
+        queued_prompts: session.queued_prompts(),
+        pending_steer: None,
+        composer: ComposerState::new(),
         conversation_change: None,
         model_discovery: None,
         completion_index: 0,
-        input_cursor_cols: 0,
         scroll_from_bottom: 0,
         focus: FocusTarget::Composer,
         modal: if opts.show_trust_dialog {
@@ -238,69 +309,124 @@ pub async fn run_interactive_tui(
     }
 
     let mut rx = session.subscribe();
+    let mut rx_open = true;
     let mut reader = EventStream::new();
     let mut hits = HitRegions::default();
-    let mut spinner_idx: usize = 0;
-    let mut tick = tokio::time::interval(Duration::from_millis(120));
+    let mut tick = tokio::time::interval(Duration::from_millis(90));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     let mut should_quit = false;
 
     while !should_quit {
+        let prev_max_scroll = hits.transcript_max_scroll;
+        let was_pinned_away = state.scroll_from_bottom > 0;
+
         guard.terminal.draw(|f| render_app(f, &state, &mut hits))?;
+
+        // Keep reading viewport stable when user scrolled away from bottom and new output arrived.
+        if was_pinned_away && hits.transcript_max_scroll > prev_max_scroll {
+            let growth = hits.transcript_max_scroll - prev_max_scroll;
+            state.scroll_from_bottom = state.scroll_from_bottom.saturating_add(growth);
+        }
+        state.scroll_from_bottom = state.scroll_from_bottom.min(hits.transcript_max_scroll);
 
         tokio::select! {
             _ = tick.tick(), if state.active_turn_spinner.is_some() => {
-                spinner_idx = (spinner_idx + 1) % SPINNER_VERBS.len();
-                if let Some((_, phase)) = &mut state.active_turn_spinner {
-                    let next_verb = SPINNER_VERBS[(spinner_idx / 8) % SPINNER_VERBS.len()];
-                    state.active_turn_spinner = Some((next_verb.to_string(), phase.clone()));
+                if let Some(sp) = &mut state.active_turn_spinner {
+                    sp.frame_idx = sp.frame_idx.wrapping_add(1);
+                    if sp.frame_idx.is_multiple_of(12) {
+                        sp.verb = SPINNER_VERBS[(sp.frame_idx / 12) % SPINNER_VERBS.len()].to_string();
+                    }
                 }
             }
-            ev = rx.recv() => {
-                if let Ok(rt_ev) = ev {
-                    apply_runtime_event(&mut state, rt_ev, &session);
+            ev = rx.recv(), if rx_open => {
+                match ev {
+                    Ok(rt_ev) => {
+                        apply_runtime_event(&mut state, rt_ev, &session);
+                        // Drain queued bursts before redrawing to avoid broadcast lag and excessive redraws.
+                        for _ in 0..64 {
+                            match rx.try_recv() {
+                                Ok(more) => apply_runtime_event(&mut state, more, &session),
+                                Err(tokio::sync::broadcast::error::TryRecvError::Lagged(n)) => {
+                                    state.transcript.push(TranscriptItem::SystemNotice {
+                                        text: format!("Stream event queue lagged ({n} updates dropped); resynced."),
+                                        is_error: false,
+                                    });
+                                }
+                                Err(_) => break,
+                            }
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
+                        state.transcript.push(TranscriptItem::SystemNotice {
+                            text: format!("Stream event queue lagged ({n} updates dropped); resynced."),
+                            is_error: false,
+                        });
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                        rx_open = false;
+                    }
                 }
             }
             result = async {
                 match &mut state.model_discovery {
-                    Some(job) => job.await.map_err(|err| err.to_string()).and_then(|v| v),
+                    Some(job) => job.await.map_err(|err| err.to_string()),
                     None => std::future::pending().await,
                 }
             } => {
                 state.model_discovery = None;
-                if let ModalState::Providers(manager) = &mut state.modal {manager.finish_probe(result)} else if let ModalState::ModelPicker(picker) = &mut state.modal {
-                    match result {
-                        Ok(models) => {
-                            picker.status = format!("{} models returned by the provider", models.len());
-                            picker.models = models;
-                            picker.selected = 0;
+                match result {
+                    Ok(ModelDiscoveryOutcome::Probe(res)) => {
+                        if let ModalState::Providers(manager) = &mut state.modal {
+                            manager.finish_probe(res);
                         }
-                        Err(err) => picker.status = err,
+                    }
+                    Ok(ModelDiscoveryOutcome::Catalog(res)) => {
+                        if let ModalState::ModelPicker(picker) = &mut state.modal {
+                            match res {
+                                Ok(models) => {
+                                    picker.status = format!("{} models returned by provider", models.len());
+                                    picker.models = models;
+                                    picker.selected = 0;
+                                }
+                                Err(err) => picker.status = err,
+                            }
+                        }
+                    }
+                    Err(join_err) => {
+                        if let ModalState::ModelPicker(picker) = &mut state.modal {
+                            picker.status = join_err;
+                        } else if let ModalState::Providers(manager) = &mut state.modal {
+                            manager.finish_probe(Err(join_err));
+                        }
                     }
                 }
             }
             Some(new_modal) = modal_rx.recv() => {
-                if matches!(state.modal, ModalState::None) { state.modal = new_modal; }
+                if matches!(state.modal, ModalState::None) {
+                    state.modal = new_modal;
+                }
             }
             term_ev = reader.next() => {
                 match term_ev {
                     Some(Ok(Event::Key(key))) if key.kind != KeyEventKind::Release => {
                         should_quit = handle_key_event(&mut state, &session, key);
                     }
+                    Some(Ok(Event::Paste(text))) => {
+                        handle_paste_event(&mut state, &text);
+                    }
                     Some(Ok(Event::Mouse(mouse))) => {
                         handle_mouse_event(&mut state, &session, mouse, &hits, &mut should_quit);
                     }
-                    Some(Ok(Event::Resize(_, _))) => {
-                        // Immediate redraw on next loop iteration.
-                    }
+                    Some(Ok(Event::Resize(_, _))) => {}
                     Some(Ok(_)) => {}
                     Some(Err(_)) | None => break,
                 }
             }
         }
+
         if !matches!(state.modal, ModalState::ModelPicker(_))
-            && !matches!(&state.modal,ModalState::Providers(manager) if manager.probing)
+            && !matches!(&state.modal, ModalState::Providers(manager) if manager.probing)
             && let Some(job) = state.model_discovery.take()
         {
             job.abort();
@@ -314,21 +440,25 @@ pub async fn run_interactive_tui(
                 Ok(next) => {
                     session = next;
                     rx = session.subscribe();
+                    rx_open = true;
                     let (tx, next_modal_rx) = tokio::sync::mpsc::unbounded_channel();
                     modal_rx = next_modal_rx;
                     state.modal_tx = Some(tx);
                     state.transcript = conversation_transcript(&session);
                     state.model_label = session.diagnostics().model;
                     state.reasoning = session.reasoning_capability();
+                    state.reasoning_status = session.reasoning_support_status();
                     state.provider_label = session.provider_label();
                     state.last_tokens = session
                         .last_usage()
                         .map(|u| (u.input_tokens, u.output_tokens));
                     state.expanded_tools.clear();
-                    state.input.clear();
-                    state.input_cursor_cols = 0;
+                    state.composer.clear();
+                    state.queued_prompts.clear();
+                    state.pending_steer = None;
                     state.completion_index = 0;
                     state.scroll_from_bottom = 0;
+                    state.active_turn_id = None;
                     state.active_turn_spinner = None;
                     state.modal = ModalState::None;
                 }
@@ -344,46 +474,105 @@ pub async fn run_interactive_tui(
     Ok(())
 }
 
+fn spawn_user_turn(state: &mut AppStateSnapshot, session: &RuntimeSession, text: String) {
+    state
+        .transcript
+        .push(TranscriptItem::User { text: text.clone() });
+    state.scroll_from_bottom = 0;
+    let sess = session.clone();
+    tokio::spawn(async move {
+        let _ = sess.submit_user_turn(&text).await;
+    });
+}
+
 fn apply_runtime_event(state: &mut AppStateSnapshot, ev: RuntimeEvent, session: &RuntimeSession) {
     match ev {
-        RuntimeEvent::TurnStarted { .. } => {
+        RuntimeEvent::TurnStarted { turn_id, .. } => {
             let verb = SPINNER_VERBS[state.transcript.len() % SPINNER_VERBS.len()];
-            state.active_turn_spinner = Some((verb.to_string(), "provider wait".into()));
-            state.scroll_from_bottom = 0;
+            state.active_turn_id = Some(turn_id);
+            state.active_turn_spinner = Some(ActiveTurnSpinner::new(verb, "provider wait"));
+            if state.scroll_from_bottom == 0 {
+                state.scroll_from_bottom = 0;
+            }
         }
         RuntimeEvent::PhaseChanged { phase, .. } => {
-            if let Some((verb, _)) = &state.active_turn_spinner {
-                let label = phase.display_label().to_string();
-                state.active_turn_spinner = Some((verb.clone(), label));
+            if let Some(sp) = &mut state.active_turn_spinner {
+                sp.phase = phase.display_label().to_string();
             }
             if matches!(phase, ExecutionPhase::Completed | ExecutionPhase::Cancelled) {
                 state.active_turn_spinner = None;
             }
         }
+        RuntimeEvent::QueueUpdated { queued_prompts, .. } => {
+            state.queued_prompts = queued_prompts;
+        }
         RuntimeEvent::StreamDelta {
-            delta_type, delta, ..
+            turn_id,
+            delta_type,
+            delta,
+            ..
         } => {
-            if let Some(TranscriptItem::Assistant { text, thinking }) = state.transcript.last_mut()
-            {
+            if let Some(sp) = &mut state.active_turn_spinner {
                 match delta_type {
-                    StreamDeltaKind::Thinking => {
-                        let buf = thinking.get_or_insert_with(String::new);
-                        buf.push_str(&delta);
-                    }
-                    StreamDeltaKind::Text => text.push_str(&delta),
-                    StreamDeltaKind::ToolInput => {}
+                    StreamDeltaKind::Thinking => sp.thinking_chars += delta.chars().count(),
+                    StreamDeltaKind::Text => sp.text_chars += delta.chars().count(),
+                    StreamDeltaKind::ToolInput => sp.tool_input_chars += delta.chars().count(),
                 }
-            } else {
-                match delta_type {
-                    StreamDeltaKind::Thinking => state.transcript.push(TranscriptItem::Assistant {
-                        text: String::new(),
-                        thinking: Some(delta),
-                    }),
-                    StreamDeltaKind::Text => state.transcript.push(TranscriptItem::Assistant {
-                        text: delta,
-                        thinking: None,
-                    }),
-                    StreamDeltaKind::ToolInput => {}
+            }
+            match delta_type {
+                StreamDeltaKind::ToolInput => {
+                    if let Some(TranscriptItem::ToolEvent {
+                        streaming_chars,
+                        summary,
+                        is_running,
+                        ..
+                    }) = state.transcript.last_mut()
+                        && *is_running
+                    {
+                        *streaming_chars += delta.chars().count();
+                        *summary = "streaming args…".into();
+                    }
+                }
+                StreamDeltaKind::Thinking | StreamDeltaKind::Text => {
+                    let appended = match state.transcript.last_mut() {
+                        Some(TranscriptItem::Assistant {
+                            turn_id: item_tid,
+                            text,
+                            thinking,
+                            ..
+                        }) if item_tid.as_deref() == Some(turn_id.as_str()) => {
+                            match delta_type {
+                                StreamDeltaKind::Thinking => {
+                                    thinking.get_or_insert_with(String::new).push_str(&delta);
+                                }
+                                StreamDeltaKind::Text => text.push_str(&delta),
+                                StreamDeltaKind::ToolInput => {}
+                            }
+                            true
+                        }
+                        _ => false,
+                    };
+                    if !appended {
+                        match delta_type {
+                            StreamDeltaKind::Thinking => {
+                                state.transcript.push(TranscriptItem::Assistant {
+                                    turn_id: Some(turn_id),
+                                    text: String::new(),
+                                    thinking: Some(delta),
+                                    thinking_expanded: false,
+                                });
+                            }
+                            StreamDeltaKind::Text => {
+                                state.transcript.push(TranscriptItem::Assistant {
+                                    turn_id: Some(turn_id),
+                                    text: delta,
+                                    thinking: None,
+                                    thinking_expanded: false,
+                                });
+                            }
+                            StreamDeltaKind::ToolInput => {}
+                        }
+                    }
                 }
             }
         }
@@ -393,6 +582,7 @@ fn apply_runtime_event(state: &mut AppStateSnapshot, ev: RuntimeEvent, session: 
             ..
         } => {
             state.transcript.push(TranscriptItem::ToolEvent {
+                turn_id: state.active_turn_id.clone(),
                 tool_use_id: tool_use_id.clone(),
                 tool_name,
                 summary: "running…".into(),
@@ -401,6 +591,7 @@ fn apply_runtime_event(state: &mut AppStateSnapshot, ev: RuntimeEvent, session: 
                 is_error: false,
                 is_running: true,
                 expanded: state.expanded_tools.contains(&tool_use_id),
+                streaming_chars: 0,
             });
         }
         RuntimeEvent::ToolCompleted {
@@ -453,6 +644,7 @@ fn apply_runtime_event(state: &mut AppStateSnapshot, ev: RuntimeEvent, session: 
             }
         }
         RuntimeEvent::TurnCompleted { cancelled, .. } => {
+            state.active_turn_id = None;
             state.active_turn_spinner = None;
             if let Some(u) = session.last_usage() {
                 state.last_tokens = Some((u.input_tokens, u.output_tokens));
@@ -464,13 +656,77 @@ fn apply_runtime_event(state: &mut AppStateSnapshot, ev: RuntimeEvent, session: 
                     is_error: false,
                 });
             }
+            // Authoritative sequential dispatch for steering or queued follow-ups.
+            if let Some(steer) = state.pending_steer.take() {
+                spawn_user_turn(state, session, steer);
+            } else if !cancelled && let Some(next_prompt) = session.pop_next_queued_prompt() {
+                state.queued_prompts = session.queued_prompts();
+                spawn_user_turn(state, session, next_prompt);
+            }
+        }
+        RuntimeEvent::ProviderFailure {
+            category,
+            status,
+            message,
+            hint,
+            raw_detail,
+            recovery_actions,
+            ..
+        } => {
+            state.active_turn_spinner = None;
+            state.transcript.push(TranscriptItem::ProviderFailure {
+                category,
+                status,
+                message,
+                hint,
+                raw_detail,
+                recovery_actions,
+                expanded: false,
+            });
         }
         RuntimeEvent::Error { message, .. } => {
             state.active_turn_spinner = None;
-            state.transcript.push(TranscriptItem::SystemNotice {
-                text: message,
-                is_error: true,
-            });
+            // Avoid duplicating if a structured ProviderFailure notice was just emitted for this failure.
+            let already_reported = matches!(
+                state.transcript.last(),
+                Some(TranscriptItem::ProviderFailure { .. })
+            );
+            if !already_reported {
+                state.transcript.push(TranscriptItem::SystemNotice {
+                    text: message,
+                    is_error: true,
+                });
+            }
+        }
+        _ => {}
+    }
+}
+
+fn handle_paste_event(state: &mut AppStateSnapshot, text: &str) {
+    match &mut state.modal {
+        ModalState::CommandPalette {
+            query,
+            selected_idx,
+        } => {
+            query.push_str(&text.replace('\n', " "));
+            *selected_idx = 0;
+        }
+        ModalState::ModelPicker(picker) => {
+            picker.query.push_str(&text.replace('\n', " "));
+            picker.selected = 0;
+        }
+        ModalState::ConfigDrawer {
+            filter,
+            searching,
+            selected_idx,
+        } if *searching => {
+            filter.push_str(&text.replace('\n', " "));
+            *selected_idx = 0;
+        }
+        ModalState::None => {
+            state.focus = FocusTarget::Composer;
+            state.completion_index = 0;
+            state.composer.insert_str(text);
         }
         _ => {}
     }
@@ -547,7 +803,7 @@ fn handle_key_event(
                 KeyCode::Enter => {
                     let cmd = format!("/effort {}", choices[*selected]);
                     state.modal = ModalState::None;
-                    return handle_composer_submit(state, session, cmd);
+                    return handle_composer_submit(state, session, cmd, false);
                 }
                 _ => {}
             }
@@ -582,7 +838,7 @@ fn handle_key_event(
                     if let Some(entry) = items.get(*selected_idx) {
                         let cmd = entry.slash.to_string();
                         state.modal = ModalState::None;
-                        return handle_composer_submit(state, session, cmd);
+                        return handle_composer_submit(state, session, cmd, false);
                     }
                     state.modal = ModalState::None;
                 }
@@ -701,10 +957,40 @@ fn handle_key_event(
             }
             return false;
         }
-        ModalState::RequestSize { .. }
-        | ModalState::ContextInspector { .. }
-        | ModalState::CapabilitiesView { .. }
-        | ModalState::DiffReview { .. } => {
+        ModalState::RequestSize { scroll, .. } | ModalState::CapabilitiesView { scroll, .. } => {
+            match key.code {
+                KeyCode::Down => *scroll = scroll.saturating_add(1),
+                KeyCode::Up => *scroll = scroll.saturating_sub(1),
+                KeyCode::PageDown => *scroll = scroll.saturating_add(8),
+                KeyCode::PageUp => *scroll = scroll.saturating_sub(8),
+                KeyCode::Esc | KeyCode::Enter => state.modal = ModalState::None,
+                _ => {}
+            }
+            return false;
+        }
+        ModalState::DiffReview {
+            changes,
+            selected_idx,
+            scroll,
+        } => {
+            let len = changes.len().max(1);
+            match key.code {
+                KeyCode::Down => {
+                    *selected_idx = (*selected_idx + 1) % len;
+                    *scroll = 0;
+                }
+                KeyCode::Up => {
+                    *selected_idx = (*selected_idx + len - 1) % len;
+                    *scroll = 0;
+                }
+                KeyCode::PageDown => *scroll = scroll.saturating_add(8),
+                KeyCode::PageUp => *scroll = scroll.saturating_sub(8),
+                KeyCode::Esc | KeyCode::Enter => state.modal = ModalState::None,
+                _ => {}
+            }
+            return false;
+        }
+        ModalState::ContextInspector { .. } => {
             if matches!(key.code, KeyCode::Esc | KeyCode::Enter) {
                 state.modal = ModalState::None;
             }
@@ -712,8 +998,10 @@ fn handle_key_event(
         }
         ModalState::HelpDrawer { scroll } => {
             match key.code {
-                KeyCode::Down => *scroll = (*scroll + 1).min(COMMANDS.len()),
+                KeyCode::Down => *scroll = (*scroll + 1).min(COMMANDS.len() + 6),
                 KeyCode::Up => *scroll = scroll.saturating_sub(1),
+                KeyCode::PageDown => *scroll = (*scroll + 8).min(COMMANDS.len() + 6),
+                KeyCode::PageUp => *scroll = scroll.saturating_sub(8),
                 KeyCode::Esc | KeyCode::Enter => state.modal = ModalState::None,
                 _ => {}
             }
@@ -739,7 +1027,16 @@ fn handle_key_event(
         return false;
     }
 
-    let matches = completions(&state.input, state.reasoning);
+    if key.modifiers.contains(KeyModifiers::CONTROL)
+        && matches!(key.code, KeyCode::Char('x') | KeyCode::Char('X'))
+        && !state.queued_prompts.is_empty()
+    {
+        session.clear_queued_prompts();
+        state.queued_prompts.clear();
+        return false;
+    }
+
+    let matches = completions(state.composer.text(), state.reasoning);
     if !matches.is_empty() {
         let len = matches.len();
         match key.code {
@@ -752,27 +1049,33 @@ fn handle_key_event(
                 state.completion_index = (state.completion_index + delta) % len;
                 return false;
             }
-            KeyCode::Tab | KeyCode::Enter => {
+            KeyCode::Tab | KeyCode::Enter
+                if !key.modifiers.contains(KeyModifiers::SHIFT)
+                    && !key.modifiers.contains(KeyModifiers::ALT) =>
+            {
                 let cmd = matches[state.completion_index.min(len - 1)];
                 state.completion_index = 0;
                 if key.code == KeyCode::Enter {
-                    state.input.clear();
-                    state.input_cursor_cols = 0;
-                    return handle_composer_submit(state, session, cmd.slash.into());
+                    state.composer.clear();
+                    return handle_composer_submit(state, session, cmd.slash.into(), false);
                 }
-                state.input = format!("{} ", cmd.slash);
-                state.input_cursor_cols = state.input.width();
+                state.composer.set_text(format!("{} ", cmd.slash));
                 return false;
             }
             KeyCode::Esc => {
-                state.input.clear();
-                state.input_cursor_cols = 0;
+                state.composer.clear();
                 state.completion_index = 0;
                 return false;
             }
             _ => {}
         }
     }
+
+    // Composer editing & navigation (A2)
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    let alt = key.modifiers.contains(KeyModifiers::ALT);
+    let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+
     match key.code {
         KeyCode::Esc => {
             let _ = session.cancel_active_turn();
@@ -783,24 +1086,87 @@ fn handle_key_event(
         KeyCode::PageDown => {
             state.scroll_from_bottom = state.scroll_from_bottom.saturating_sub(6);
         }
-        KeyCode::Backspace => {
-            state.completion_index = 0;
-            state.input.pop();
-            state.input_cursor_cols = state.input.width();
+        KeyCode::Left if ctrl || alt => {
+            state.focus = FocusTarget::Composer;
+            state.composer.move_word_left();
         }
-        KeyCode::Enter => {
-            let text = state.input.trim().to_string();
-            state.input.clear();
-            state.input_cursor_cols = 0;
-            if !text.is_empty() {
-                return handle_composer_submit(state, session, text);
-            }
+        KeyCode::Right if ctrl || alt => {
+            state.focus = FocusTarget::Composer;
+            state.composer.move_word_right();
         }
-        KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+        KeyCode::Left => {
+            state.focus = FocusTarget::Composer;
+            state.composer.move_left();
+        }
+        KeyCode::Right => {
+            state.focus = FocusTarget::Composer;
+            state.composer.move_right();
+        }
+        KeyCode::Home => {
+            state.focus = FocusTarget::Composer;
+            state.composer.move_home();
+        }
+        KeyCode::End => {
+            state.focus = FocusTarget::Composer;
+            state.composer.move_end();
+        }
+        KeyCode::Up => {
+            state.focus = FocusTarget::Composer;
+            state.composer.move_up_or_history();
+        }
+        KeyCode::Down => {
+            state.focus = FocusTarget::Composer;
+            state.composer.move_down_or_history();
+        }
+        KeyCode::Backspace if alt => {
             state.focus = FocusTarget::Composer;
             state.completion_index = 0;
-            state.input.push(c);
-            state.input_cursor_cols = state.input.width();
+            state.composer.delete_word_left();
+        }
+        KeyCode::Backspace => {
+            state.focus = FocusTarget::Composer;
+            state.completion_index = 0;
+            state.composer.backspace();
+        }
+        KeyCode::Delete if ctrl || alt => {
+            state.focus = FocusTarget::Composer;
+            state.completion_index = 0;
+            state.composer.delete_word_right();
+        }
+        KeyCode::Delete => {
+            state.focus = FocusTarget::Composer;
+            state.completion_index = 0;
+            state.composer.delete_forward();
+        }
+        KeyCode::Char('a') if ctrl => state.composer.move_home(),
+        KeyCode::Char('e') if ctrl => state.composer.move_end(),
+        KeyCode::Char('k') if ctrl => state.composer.kill_to_end_of_line(),
+        KeyCode::Char('u') if ctrl => state.composer.kill_to_start_of_line(),
+        KeyCode::Char('w') if ctrl => state.composer.delete_word_left(),
+        KeyCode::Char('b') if alt => state.composer.move_word_left(),
+        KeyCode::Char('f') if alt => state.composer.move_word_right(),
+        KeyCode::Char('d') if alt => state.composer.delete_word_right(),
+        KeyCode::Char('j') if ctrl => {
+            state.focus = FocusTarget::Composer;
+            state.composer.insert_char('\n');
+        }
+        KeyCode::Enter if shift || alt => {
+            state.focus = FocusTarget::Composer;
+            state.composer.insert_char('\n');
+        }
+        KeyCode::Enter => {
+            let steer = ctrl;
+            let raw = state.composer.commit_history();
+            let text = raw.trim().to_string();
+            state.completion_index = 0;
+            if !text.is_empty() {
+                return handle_composer_submit(state, session, text, steer);
+            }
+        }
+        KeyCode::Char(c) if !ctrl && !alt => {
+            state.focus = FocusTarget::Composer;
+            state.completion_index = 0;
+            state.composer.insert_char(c);
         }
         _ => {}
     }
@@ -818,86 +1184,165 @@ fn handle_mouse_event(
     let y = mouse.row;
     match mouse.kind {
         MouseEventKind::ScrollUp => {
-            state.scroll_from_bottom = state.scroll_from_bottom.saturating_add(3);
+            if matches!(state.modal, ModalState::None) {
+                state.scroll_from_bottom = state
+                    .scroll_from_bottom
+                    .saturating_add(3)
+                    .min(hits.transcript_max_scroll);
+            } else if let ModalState::RequestSize { scroll, .. }
+            | ModalState::CapabilitiesView { scroll, .. }
+            | ModalState::DiffReview { scroll, .. }
+            | ModalState::HelpDrawer { scroll } = &mut state.modal
+            {
+                *scroll = scroll.saturating_sub(3);
+            }
         }
         MouseEventKind::ScrollDown => {
-            state.scroll_from_bottom = state.scroll_from_bottom.saturating_sub(3);
+            if matches!(state.modal, ModalState::None) {
+                state.scroll_from_bottom = state.scroll_from_bottom.saturating_sub(3);
+            } else if let ModalState::RequestSize { scroll, .. }
+            | ModalState::CapabilitiesView { scroll, .. }
+            | ModalState::DiffReview { scroll, .. }
+            | ModalState::HelpDrawer { scroll } = &mut state.modal
+            {
+                *scroll = scroll.saturating_add(3);
+            }
         }
         MouseEventKind::Down(MouseButton::Left) => {
+            // When any modal overlay is open, never fall through to underlying transcript/composer hits.
+            if !matches!(state.modal, ModalState::None) {
+                if let Some((_, command)) = hits
+                    .command_rows
+                    .iter()
+                    .find(|(rect, _)| rect.contains((x, y).into()))
+                {
+                    state.modal = ModalState::None;
+                    state.composer.clear();
+                    state.completion_index = 0;
+                    *should_quit = handle_composer_submit(state, session, (*command).into(), false);
+                    return;
+                }
+                for (rect, idx) in &hits.modal_buttons {
+                    if rect.contains((x, y).into()) {
+                        match state.modal.clone() {
+                            ModalState::EffortPicker { choices, .. } => {
+                                if let Some(value) = choices.get(*idx) {
+                                    state.modal = ModalState::None;
+                                    handle_composer_submit(
+                                        state,
+                                        session,
+                                        format!("/effort {value}"),
+                                        false,
+                                    );
+                                }
+                            }
+                            ModalState::Providers(_) => {
+                                crate::provider_manager::click(state, session, *idx)
+                            }
+                            ModalState::ModelPicker(_) => {
+                                if let ModalState::ModelPicker(picker) = &mut state.modal {
+                                    picker.selected = *idx;
+                                }
+                                crate::model_picker::key(
+                                    state,
+                                    session,
+                                    crossterm::event::KeyEvent::new(
+                                        KeyCode::Enter,
+                                        KeyModifiers::NONE,
+                                    ),
+                                );
+                            }
+                            ModalState::TrustDialog { .. } => {
+                                *should_quit = activate_trust_choice(state, session, *idx);
+                            }
+                            ModalState::Approval { request, .. } => {
+                                let choice = match *idx {
+                                    1 => ApprovalChoice::AllowOnce,
+                                    2 => ApprovalChoice::AllowSession,
+                                    _ => ApprovalChoice::Deny,
+                                };
+                                session.resolve_permission(&request.id, choice);
+                                state.modal = ModalState::None;
+                            }
+                            _ => state.modal = ModalState::None,
+                        }
+                        return;
+                    }
+                }
+                return;
+            }
+
+            // Autocomplete strip above composer
             if let Some((_, command)) = hits
                 .command_rows
                 .iter()
                 .find(|(rect, _)| rect.contains((x, y).into()))
             {
-                state.modal = ModalState::None;
-                state.input.clear();
-                state.input_cursor_cols = 0;
+                state.composer.clear();
                 state.completion_index = 0;
-                *should_quit = handle_composer_submit(state, session, (*command).into());
+                *should_quit = handle_composer_submit(state, session, (*command).into(), false);
                 return;
             }
-            for (rect, idx) in &hits.modal_buttons {
-                if rect.contains((x, y).into()) {
-                    match state.modal.clone() {
-                        ModalState::EffortPicker { choices, .. } => {
-                            if let Some(value) = choices.get(*idx) {
-                                state.modal = ModalState::None;
-                                handle_composer_submit(state, session, format!("/effort {value}"));
+
+            // Pixel-exact transcript hits (tool expand, reasoning expand, error diagnostic expand)
+            if let Some((_, target)) = hits
+                .transcript_hits
+                .iter()
+                .find(|(rect, _)| rect.contains((x, y).into()))
+            {
+                match target {
+                    TranscriptHit::Tool(tool_id) => {
+                        if !state.expanded_tools.remove(tool_id) {
+                            state.expanded_tools.insert(tool_id.clone());
+                        }
+                        for item in &mut state.transcript {
+                            if let TranscriptItem::ToolEvent {
+                                tool_use_id,
+                                expanded,
+                                ..
+                            } = item
+                                && tool_use_id == tool_id
+                            {
+                                *expanded = state.expanded_tools.contains(tool_id);
                             }
                         }
-                        ModalState::Providers(_) => {
-                            crate::provider_manager::click(state, session, *idx)
-                        }
-                        ModalState::ModelPicker(_) => {
-                            if let ModalState::ModelPicker(picker) = &mut state.modal {
-                                picker.selected = *idx;
-                            }
-                            crate::model_picker::key(
-                                state,
-                                session,
-                                crossterm::event::KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
-                            );
-                        }
-                        ModalState::TrustDialog { .. } => {
-                            *should_quit = activate_trust_choice(state, session, *idx);
-                        }
-                        ModalState::Approval { request, .. } => {
-                            let choice = match *idx {
-                                1 => ApprovalChoice::AllowOnce,
-                                2 => ApprovalChoice::AllowSession,
-                                _ => ApprovalChoice::Deny,
-                            };
-                            session.resolve_permission(&request.id, choice);
-                            state.modal = ModalState::None;
-                        }
-                        _ => state.modal = ModalState::None,
                     }
-                    return;
-                }
-            }
-            for (rect, tool_id) in &hits.tool_rows {
-                if rect.contains((x, y).into()) {
-                    if !state.expanded_tools.remove(tool_id) {
-                        state.expanded_tools.insert(tool_id.clone());
-                    }
-                    for item in &mut state.transcript {
-                        if let TranscriptItem::ToolEvent {
-                            tool_use_id,
-                            expanded,
-                            ..
-                        } = item
-                            && tool_use_id == tool_id
+                    TranscriptHit::Thinking(idx) => {
+                        if let Some(TranscriptItem::Assistant {
+                            thinking_expanded, ..
+                        }) = state.transcript.get_mut(*idx)
                         {
-                            *expanded = state.expanded_tools.contains(tool_id);
+                            *thinking_expanded = !*thinking_expanded;
                         }
                     }
-                    return;
+                    TranscriptHit::Diagnostic(idx) => {
+                        if let Some(TranscriptItem::ProviderFailure { expanded, .. }) =
+                            state.transcript.get_mut(*idx)
+                        {
+                            *expanded = !*expanded;
+                        }
+                    }
                 }
+                return;
             }
+
             if let Some(c) = hits.composer
                 && c.contains((x, y).into())
             {
                 state.focus = FocusTarget::Composer;
+                if let Some(ta) = hits.composer_text_area
+                    && y >= ta.y
+                    && y < ta.y + ta.height
+                {
+                    let rel_row = (y - ta.y) as usize;
+                    let rel_col = x.saturating_sub(ta.x) as usize;
+                    state.composer.click_at(
+                        ta.width.max(4) as usize,
+                        hits.composer_scroll_row,
+                        rel_row,
+                        rel_col,
+                    );
+                }
             }
         }
         _ => {}
@@ -939,6 +1384,7 @@ fn handle_composer_submit(
     state: &mut AppStateSnapshot,
     session: &RuntimeSession,
     text: String,
+    steer: bool,
 ) -> bool {
     if text.starts_with('/') {
         let (spec, args) = match parse_command(&text, state.reasoning) {
@@ -953,14 +1399,100 @@ fn handle_composer_submit(
         };
         match spec.id {
             CommandId::Exit => {
+                session.cancel_active_turn();
                 return true;
             }
             CommandId::Clear => {
-                state.conversation_change = Some(ConversationChange::Fresh);
+                if session.is_turn_active() {
+                    state.transcript.push(TranscriptItem::SystemNotice {
+                        text: "Interrupt or wait for the active turn before /clear.".into(),
+                        is_error: true,
+                    });
+                } else {
+                    state.conversation_change = Some(ConversationChange::Fresh);
+                }
             }
             CommandId::Details => {
                 state.expand_details = !state.expand_details;
             }
+            CommandId::Export => {
+                match soteria_runtime::export::parse_export_args(args).and_then(|(fmt, path)| {
+                    soteria_runtime::export::write_export_file(session, fmt, path.as_deref())
+                }) {
+                    Ok((written, artifact)) => {
+                        state.transcript.push(TranscriptItem::SystemNotice {
+                            text: format!(
+                                "Exported verbatim {} transcript ({} messages, {} semantic events) to {}",
+                                artifact.format.extension(),
+                                artifact.message_count,
+                                artifact.semantic_event_count,
+                                written.display()
+                            ),
+                            is_error: false,
+                        });
+                    }
+                    Err(err) => {
+                        state.transcript.push(TranscriptItem::SystemNotice {
+                            text: err,
+                            is_error: true,
+                        });
+                    }
+                }
+            }
+            CommandId::Queue => match args {
+                "" | "list" => {
+                    let q = session.queued_prompts();
+                    state.queued_prompts = q.clone();
+                    let msg = if q.is_empty() {
+                        "No queued follow-up prompts.".into()
+                    } else {
+                        q.iter()
+                            .enumerate()
+                            .map(|(i, p)| format!("{}. {}", i + 1, p))
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    };
+                    state.transcript.push(TranscriptItem::SystemNotice {
+                        text: msg,
+                        is_error: false,
+                    });
+                }
+                "clear" => {
+                    session.clear_queued_prompts();
+                    state.queued_prompts.clear();
+                    state.transcript.push(TranscriptItem::SystemNotice {
+                        text: "Cleared queued follow-up prompts.".into(),
+                        is_error: false,
+                    });
+                }
+                rest if rest.starts_with("drop ") => {
+                    let idx_str = rest.trim_start_matches("drop ").trim();
+                    match idx_str.parse::<usize>().ok().filter(|&n| n >= 1) {
+                        Some(one_based) => {
+                            if let Some(removed) = session.remove_queued_prompt(one_based - 1) {
+                                state.queued_prompts = session.queued_prompts();
+                                state.transcript.push(TranscriptItem::SystemNotice {
+                                    text: format!("Dropped queued #{one_based}: {removed}"),
+                                    is_error: false,
+                                });
+                            } else {
+                                state.transcript.push(TranscriptItem::SystemNotice {
+                                    text: format!("No queued prompt at index {one_based}."),
+                                    is_error: true,
+                                });
+                            }
+                        }
+                        None => state.transcript.push(TranscriptItem::SystemNotice {
+                            text: "Usage: /queue [clear|drop <1-based index>]".into(),
+                            is_error: true,
+                        }),
+                    }
+                }
+                _ => state.transcript.push(TranscriptItem::SystemNotice {
+                    text: "Usage: /queue [clear|drop <1-based index>]".into(),
+                    is_error: true,
+                }),
+            },
             CommandId::Security => match args {
                 "" => {
                     let text = format!(
@@ -1032,9 +1564,9 @@ fn handle_composer_submit(
                     });
                 } else {
                     state.transcript.push(TranscriptItem::SystemNotice {
-                text: format!("Unknown theme `{chosen}`. Try: lavender, paper, obsidian, midnight, ember, jade, dusk, retro."),
-                is_error: true,
-            });
+                        text: format!("Unknown theme `{chosen}`. Try: lavender, paper, obsidian, midnight, ember, jade, dusk, retro."),
+                        is_error: true,
+                    });
                 }
             }
             CommandId::Commands => {
@@ -1045,22 +1577,47 @@ fn handle_composer_submit(
             }
             CommandId::Effort if args.is_empty() => {
                 let choices = state.reasoning.choices();
-                let selected = session.reasoning_value().ok().and_then(|v| choices.iter().position(|&c| c == v)).unwrap_or(0);
+                let selected = session
+                    .reasoning_value()
+                    .ok()
+                    .and_then(|v| choices.iter().position(|&c| c == v))
+                    .unwrap_or(0);
                 state.modal = ModalState::EffortPicker { choices, selected };
             }
             CommandId::Effort | CommandId::Thinking => {
                 let result = session.configure_reasoning(args, spec.id == CommandId::Thinking);
                 let is_error = result.is_err();
-                state.transcript.push(TranscriptItem::SystemNotice {text:result.unwrap_or_else(|e|e),is_error});
+                state.transcript.push(TranscriptItem::SystemNotice {
+                    text: result.unwrap_or_else(|e| e),
+                    is_error,
+                });
             }
-            CommandId::Provider => crate::provider_manager::open(state,session),
+            CommandId::Provider => crate::provider_manager::open(state, session),
             CommandId::Model => match args {
-                "" | "refresh" => crate::model_picker::refresh(state,session),
-                "help" | "-h" | "--help" => state.transcript.push(TranscriptItem::SystemNotice {text:"/model opens the catalog. /model <id> selects an identifier. /model default restores the configured model.".into(),is_error:false}),
-                "list" | "show" | "display" | "current" | "view" | "get" | "check" | "describe" | "print" | "version" | "about" | "status" | "?" => state.transcript.push(TranscriptItem::SystemNotice {text:format!("Current model: {}",session.diagnostics().model.as_deref().unwrap_or("none")),is_error:false}),
-                model => crate::model_picker::activate(state,session,model),
+                "" | "refresh" => crate::model_picker::refresh(state, session),
+                "help" | "-h" | "--help" => state.transcript.push(TranscriptItem::SystemNotice {
+                    text: "/model opens the catalog. /model <id> selects an identifier. /model default restores the configured model.".into(),
+                    is_error: false,
+                }),
+                "list" | "show" | "display" | "current" | "view" | "get" | "check" | "describe"
+                | "print" | "version" | "about" | "status" | "?" => {
+                    state.transcript.push(TranscriptItem::SystemNotice {
+                        text: format!(
+                            "Current model: {} (reasoning: {})",
+                            session.diagnostics().model.as_deref().unwrap_or("none"),
+                            session.reasoning_support_status().label()
+                        ),
+                        is_error: false,
+                    })
+                }
+                model => crate::model_picker::activate(state, session, model),
             },
-            CommandId::RequestSize => state.modal = ModalState::RequestSize {report:session.request_size().to_string()},
+            CommandId::RequestSize => {
+                state.modal = ModalState::RequestSize {
+                    report: session.request_size(),
+                    scroll: 0,
+                }
+            }
             CommandId::Context => {
                 state.modal = ModalState::ContextInspector {
                     report: session.context_usage(),
@@ -1069,6 +1626,7 @@ fn handle_composer_submit(
             CommandId::Capabilities => {
                 state.modal = ModalState::CapabilitiesView {
                     report: soteria_workbench::probe_host_capabilities(),
+                    scroll: 0,
                 };
             }
             CommandId::Audit => {
@@ -1130,6 +1688,7 @@ fn handle_composer_submit(
                 state.modal = ModalState::DiffReview {
                     changes,
                     selected_idx: 0,
+                    scroll: 0,
                 };
             }
             CommandId::Compact => {
@@ -1148,6 +1707,7 @@ fn handle_composer_submit(
         }
         return false;
     }
+
     if let Some(shell_cmd) = text.strip_prefix('!') {
         let trimmed = shell_cmd.trim();
         if trimmed.is_empty() {
@@ -1198,14 +1758,18 @@ fn handle_composer_submit(
         return false;
     }
 
-    state
-        .transcript
-        .push(TranscriptItem::User { text: text.clone() });
-    state.scroll_from_bottom = 0;
-    let sess = session.clone();
-    tokio::spawn(async move {
-        let _ = sess.submit_user_turn(&text).await;
-    });
+    // Authoritative turn lifecycle (A5): prevent overlapping turns; queue or steer cleanly.
+    if session.is_turn_active() || state.active_turn_spinner.is_some() {
+        if steer {
+            state.pending_steer = Some(text);
+            session.cancel_active_turn();
+        } else {
+            state.queued_prompts = session.enqueue_prompt(text);
+        }
+        return false;
+    }
+
+    spawn_user_turn(state, session, text);
     false
 }
 

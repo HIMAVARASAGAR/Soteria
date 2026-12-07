@@ -2,7 +2,7 @@
 
 use crossterm::{
     cursor::{Hide, Show},
-    event::{DisableMouseCapture, EnableMouseCapture},
+    event::{DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture},
     execute,
     terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
 };
@@ -17,7 +17,13 @@ pub struct TerminalGuard {
 pub fn restore_terminal_state() {
     let _ = disable_raw_mode();
     let mut out = stdout();
-    let _ = execute!(out, Show, DisableMouseCapture, LeaveAlternateScreen);
+    let _ = execute!(
+        out,
+        Show,
+        DisableBracketedPaste,
+        DisableMouseCapture,
+        LeaveAlternateScreen
+    );
 }
 
 impl TerminalGuard {
@@ -30,7 +36,7 @@ impl TerminalGuard {
 
         enable_raw_mode()?;
         let mut out = stdout();
-        execute!(out, EnterAlternateScreen, Hide)?;
+        execute!(out, EnterAlternateScreen, Hide, EnableBracketedPaste)?;
         if mouse_enabled {
             execute!(out, EnableMouseCapture)?;
         }
@@ -49,6 +55,7 @@ impl TerminalGuard {
             let _ = execute!(
                 self.terminal.backend_mut(),
                 Show,
+                DisableBracketedPaste,
                 DisableMouseCapture,
                 LeaveAlternateScreen
             );

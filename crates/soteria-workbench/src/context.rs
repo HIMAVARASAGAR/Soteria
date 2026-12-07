@@ -213,10 +213,27 @@ pub struct RequestSizeContributor {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ContextContributorDetail {
+    pub label: String,
+    pub item_kind: String,
+    pub tokens: u64,
+    pub bytes: u64,
+    pub preview: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RequestSizeReport {
     pub estimated_tokens: u64,
     pub estimated_bytes: u64,
     pub contributors: Vec<RequestSizeContributor>,
+    #[serde(default)]
+    pub provider_measured_input_tokens: Option<u64>,
+    #[serde(default)]
+    pub provider_measured_output_tokens: Option<u64>,
+    #[serde(default)]
+    pub contributor_details: Vec<ContextContributorDetail>,
+    #[serde(default)]
+    pub diagnostics_notes: Vec<String>,
 }
 
 pub fn build_request_size_report(report: &ContextAccountingReport) -> RequestSizeReport {
@@ -235,7 +252,15 @@ pub fn build_request_size_report(report: &ContextAccountingReport) -> RequestSiz
         estimated_tokens: report.estimated_total_tokens,
         estimated_bytes: report.estimated_total_tokens.saturating_mul(4),
         contributors,
+        provider_measured_input_tokens: report.provider_measured_input_tokens,
+        provider_measured_output_tokens: report.provider_measured_output_tokens,
+        contributor_details: Vec::new(),
+        diagnostics_notes: Vec::new(),
     }
+}
+
+pub fn sanitize_contributor_label(raw: &str) -> String {
+    sanitize_label(raw)
 }
 
 fn sanitize_label(raw: &str) -> String {
@@ -279,17 +304,47 @@ impl std::fmt::Display for RequestSizeReport {
             "Estimated context load: {} tokens (roughly {} bytes at 4 bytes/token)",
             self.estimated_tokens, self.estimated_bytes
         )?;
+        if let (Some(inp), Some(out)) = (
+            self.provider_measured_input_tokens,
+            self.provider_measured_output_tokens,
+        ) {
+            writeln!(
+                f,
+                "Provider measured usage: {inp} input / {out} output tokens"
+            )?;
+        }
         writeln!(f, "Wire size depends on provider encoding and attachments.")?;
         if self.contributors.is_empty() {
             return write!(f, "No request contributors found for the current context.");
         }
         writeln!(f, "\nTop contributors")?;
         for row in self.contributors.iter().take(10) {
+            let pct = if self.estimated_tokens > 0 {
+                (row.tokens as f64 / self.estimated_tokens as f64) * 100.0
+            } else {
+                0.0
+            };
             writeln!(
                 f,
-                "{}   {} tokens   ~{} bytes",
-                row.label, row.tokens, row.bytes
+                "{}   {} tokens ({:.1}%)   ~{} bytes",
+                row.label, row.tokens, pct, row.bytes
             )?;
+        }
+        if !self.contributor_details.is_empty() {
+            writeln!(f, "\nLargest items")?;
+            for item in self.contributor_details.iter().take(10) {
+                writeln!(
+                    f,
+                    "[{}] {}   {} tokens   ~{} bytes",
+                    item.item_kind, item.label, item.tokens, item.bytes
+                )?;
+            }
+        }
+        if !self.diagnostics_notes.is_empty() {
+            writeln!(f, "\nObservations")?;
+            for note in &self.diagnostics_notes {
+                writeln!(f, "• {note}")?;
+            }
         }
         Ok(())
     }

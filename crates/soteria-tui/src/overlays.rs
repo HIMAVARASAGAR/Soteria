@@ -4,6 +4,7 @@
 //! Config (`/search`), and Help.
 
 use crate::app::{AppStateSnapshot, HitRegions, ModalState};
+use crate::markdown::render_diff_lines;
 use crate::render::{centered_rect, truncate_chars};
 use crate::theme::RatatuiTheme;
 use ratatui::{
@@ -26,7 +27,7 @@ pub fn render_autocomplete_strip(
     hits: &mut HitRegions,
     theme: &RatatuiTheme,
 ) {
-    let matches = completions(&state.input, state.reasoning);
+    let matches = completions(state.composer.text(), state.reasoning);
     if matches.is_empty() {
         return;
     }
@@ -123,14 +124,8 @@ pub fn render_active_overlay(
             selected_idx,
             palettes,
         } => render_theme_studio(frame, area, *saved_id, *selected_idx, palettes, theme),
-        ModalState::RequestSize { report } => {
-            let inner = overlay_frame(frame, area, "Request size · Esc close", 86, 21, theme);
-            frame.render_widget(
-                Paragraph::new(report.as_str())
-                    .style(theme.surface_style())
-                    .wrap(Wrap { trim: false }),
-                inner,
-            );
+        ModalState::RequestSize { report, scroll } => {
+            render_request_size_modal(frame, area, report, *scroll, theme)
         }
         ModalState::ContextInspector { report } => {
             render_context_inspector(frame, area, report, theme)
@@ -138,8 +133,8 @@ pub fn render_active_overlay(
         ModalState::FindingsDrawer { scan, selected_idx } => {
             render_findings_drawer(frame, area, scan, *selected_idx, theme)
         }
-        ModalState::CapabilitiesView { report } => {
-            render_capabilities_modal(frame, area, report, theme)
+        ModalState::CapabilitiesView { report, scroll } => {
+            render_capabilities_modal(frame, area, report, *scroll, theme)
         }
         ModalState::SessionPicker {
             sessions,
@@ -153,7 +148,8 @@ pub fn render_active_overlay(
         ModalState::DiffReview {
             changes,
             selected_idx,
-        } => render_diff_review(frame, area, changes, *selected_idx, theme),
+            scroll,
+        } => render_diff_review(frame, area, changes, *selected_idx, *scroll, theme),
         ModalState::HelpDrawer { scroll } => render_help_drawer(frame, area, state, *scroll),
         ModalState::None | ModalState::TrustDialog { .. } | ModalState::Approval { .. } => {}
     }
@@ -163,12 +159,15 @@ pub(crate) fn overlay_frame(
     frame: &mut Frame<'_>,
     area: Rect,
     title: &str,
-    max_w: u16,
-    max_h: u16,
+    min_pref_w: u16,
+    min_pref_h: u16,
     theme: &RatatuiTheme,
 ) -> Rect {
-    let w = area.width.saturating_sub(4).min(max_w);
-    let h = area.height.saturating_sub(4).min(max_h);
+    // Scale proportionally to terminal dimensions instead of staying tiny on large screens.
+    let target_w = (area.width * 86 / 100).max(min_pref_w).min(168);
+    let target_h = (area.height * 82 / 100).max(min_pref_h).min(48);
+    let w = area.width.saturating_sub(4).min(target_w);
+    let h = area.height.saturating_sub(4).min(target_h);
     let popup = centered_rect(w, h, area);
     frame.render_widget(Clear, popup);
     frame.render_widget(Block::default().style(theme.surface_style()), popup);
@@ -592,18 +591,183 @@ fn render_findings_drawer(
     );
 }
 
-fn render_capabilities_modal(
+fn render_request_size_modal(
     frame: &mut Frame<'_>,
     area: Rect,
-    report: &soteria_workbench::HostCapabilityReport,
+    report: &soteria_workbench::RequestSizeReport,
+    scroll: usize,
     theme: &RatatuiTheme,
 ) {
     let inner = overlay_frame(
         frame,
         area,
-        "Host Capabilities & Execution Tiers",
-        82,
-        22,
+        "Request Size & Context Composition (/request-size)",
+        92,
+        24,
+        theme,
+    );
+    let mut lines = vec![
+        Line::from(vec![
+            Span::styled(
+                "Estimated context load: ",
+                Style::default().bg(theme.surface).fg(theme.muted),
+            ),
+            Span::styled(
+                format!(
+                    "{} tokens (~{} bytes)",
+                    report.estimated_tokens, report.estimated_bytes
+                ),
+                Style::default()
+                    .bg(theme.surface)
+                    .fg(theme.accent)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ]),
+        Line::from(vec![
+            Span::styled(
+                "Provider usage: ",
+                Style::default().bg(theme.surface).fg(theme.muted),
+            ),
+            Span::styled(
+                match (
+                    report.provider_measured_input_tokens,
+                    report.provider_measured_output_tokens,
+                ) {
+                    (Some(inp), Some(out)) => format!("{inp} input / {out} output tokens"),
+                    _ => "Not yet measured by provider".into(),
+                },
+                Style::default().bg(theme.surface).fg(theme.success),
+            ),
+        ]),
+        Line::from(""),
+        Line::from(Span::styled(
+            "Composition by Category",
+            Style::default()
+                .bg(theme.surface)
+                .fg(theme.fg)
+                .add_modifier(Modifier::BOLD),
+        )),
+    ];
+
+    let bar_w = inner.width.saturating_sub(48).clamp(8, 28) as usize;
+    if report.contributors.is_empty() {
+        lines.push(Line::from(Span::styled(
+            "  No contributors recorded.",
+            Style::default().bg(theme.surface).fg(theme.muted),
+        )));
+    } else {
+        for row in &report.contributors {
+            let pct = if report.estimated_tokens > 0 {
+                (row.tokens as f64 / report.estimated_tokens as f64) * 100.0
+            } else {
+                0.0
+            };
+            let fill = ((pct / 100.0) * (bar_w as f64)).round() as usize;
+            let bar = format!(
+                "{}{}",
+                "█".repeat(fill.min(bar_w)),
+                "░".repeat(bar_w.saturating_sub(fill))
+            );
+            lines.push(Line::from(vec![
+                Span::styled(
+                    format!("  {:<22}", truncate_chars(&row.label, 21)),
+                    Style::default().bg(theme.surface).fg(theme.fg),
+                ),
+                Span::styled(
+                    format!("{bar} "),
+                    Style::default().bg(theme.surface).fg(theme.accent),
+                ),
+                Span::styled(
+                    format!("{:>6} tok ({:>4.1}%)  ~{} B", row.tokens, pct, row.bytes),
+                    Style::default().bg(theme.surface).fg(theme.muted),
+                ),
+            ]));
+        }
+    }
+
+    if !report.contributor_details.is_empty() {
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            "Individual Contributor Drill-Down",
+            Style::default()
+                .bg(theme.surface)
+                .fg(theme.fg)
+                .add_modifier(Modifier::BOLD),
+        )));
+        for item in &report.contributor_details {
+            let pct = if report.estimated_tokens > 0 {
+                (item.tokens as f64 / report.estimated_tokens as f64) * 100.0
+            } else {
+                0.0
+            };
+            lines.push(Line::from(vec![
+                Span::styled(
+                    format!("  [{:<10}] ", truncate_chars(&item.item_kind, 10)),
+                    Style::default().bg(theme.surface).fg(theme.accent),
+                ),
+                Span::styled(
+                    format!("{:<30} ", truncate_chars(&item.label, 29)),
+                    Style::default().bg(theme.surface).fg(theme.fg),
+                ),
+                Span::styled(
+                    format!("{:>6} tok ({:>4.1}%)  {}", item.tokens, pct, item.preview),
+                    Style::default().bg(theme.surface).fg(theme.muted),
+                ),
+            ]));
+        }
+    }
+
+    if !report.diagnostics_notes.is_empty() {
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            "Observations",
+            Style::default()
+                .bg(theme.surface)
+                .fg(theme.warning)
+                .add_modifier(Modifier::BOLD),
+        )));
+        for note in &report.diagnostics_notes {
+            lines.push(Line::from(Span::styled(
+                format!("  • {note}"),
+                Style::default().bg(theme.surface).fg(theme.warning),
+            )));
+        }
+    }
+
+    let body_h = inner.height.saturating_sub(2) as usize;
+    let max_off = lines.len().saturating_sub(body_h);
+    let offset = scroll.min(max_off);
+    let rows = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Min(3), Constraint::Length(1)])
+        .split(inner);
+    frame.render_widget(
+        Paragraph::new(Text::from(lines))
+            .style(theme.surface_style())
+            .scroll((offset as u16, 0))
+            .wrap(Wrap { trim: false }),
+        rows[0],
+    );
+    frame.render_widget(
+        Paragraph::new("↑↓/PgUp/PgDn scroll · /compact archive older tool outputs · Esc close")
+            .style(Style::default().bg(theme.surface).fg(theme.muted)),
+        rows[1],
+    );
+}
+
+fn render_capabilities_modal(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    report: &soteria_workbench::HostCapabilityReport,
+    scroll: usize,
+    theme: &RatatuiTheme,
+) {
+    let inner = overlay_frame(
+        frame,
+        area,
+        "Capabilities, Dependencies & Verification (/capabilities)",
+        96,
+        28,
         theme,
     );
     let mut lines = vec![
@@ -615,57 +779,118 @@ fn render_capabilities_modal(
                 .add_modifier(Modifier::BOLD),
         )),
         Line::from(""),
+        Line::from(Span::styled(
+            "Built-in Capabilities (verified in-process):",
+            Style::default()
+                .bg(theme.surface)
+                .fg(theme.accent)
+                .add_modifier(Modifier::BOLD),
+        )),
     ];
-    for e in &report.execution_environments {
+    for b in &report.built_in {
         lines.push(Line::from(vec![
             Span::styled(
-                format!("  {:?}: ", e.tier),
-                Style::default().bg(theme.surface).fg(theme.accent),
+                "  [verified] ",
+                Style::default().bg(theme.surface).fg(theme.success),
             ),
             Span::styled(
-                if e.available { "ready" } else { "unavailable" },
-                Style::default().bg(theme.surface).fg(if e.available {
-                    theme.success
-                } else {
-                    theme.warning
-                }),
+                format!("{:<30} ", b.name),
+                Style::default().bg(theme.surface).fg(theme.fg),
             ),
             Span::styled(
-                format!(" — {}", e.detail),
+                b.detail.clone(),
                 Style::default().bg(theme.surface).fg(theme.muted),
             ),
         ]));
     }
     lines.push(Line::from(""));
     lines.push(Line::from(Span::styled(
-        "Probed Tools:",
-        Style::default().bg(theme.surface).fg(theme.fg),
+        "Execution Tiers (verified vs detected):",
+        Style::default()
+            .bg(theme.surface)
+            .fg(theme.accent)
+            .add_modifier(Modifier::BOLD),
     )));
-    for chunk in report.binaries.values().collect::<Vec<_>>().chunks(3) {
+    for e in &report.execution_environments {
+        let (badge, col) = if e.available && e.verified {
+            ("verified", theme.success)
+        } else if e.available {
+            ("detected", theme.warning)
+        } else {
+            ("unavailable", theme.error)
+        };
+        lines.push(Line::from(vec![
+            Span::styled(
+                format!("  {:<12}", format!("{:?}", e.tier)),
+                Style::default().bg(theme.surface).fg(theme.fg),
+            ),
+            Span::styled(
+                format!("[{badge:<11}] "),
+                Style::default().bg(theme.surface).fg(col),
+            ),
+            Span::styled(
+                e.detail.clone(),
+                Style::default().bg(theme.surface).fg(theme.muted),
+            ),
+        ]));
+    }
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        "External Dependencies (PATH detection only — does not prove operational guarantees):",
+        Style::default()
+            .bg(theme.surface)
+            .fg(theme.accent)
+            .add_modifier(Modifier::BOLD),
+    )));
+    let cols = if inner.width >= 100 { 3 } else { 2 };
+    for chunk in report.binaries.values().collect::<Vec<_>>().chunks(cols) {
         let mut spans = Vec::new();
         for b in chunk {
-            let glyph = if b.available { "✓" } else { "·" };
-            let col = if b.available {
-                theme.success
+            let (glyph, col) = if b.available {
+                ("●", theme.success)
             } else {
-                theme.muted
+                ("○", theme.muted)
             };
             spans.push(Span::styled(
-                format!("  {glyph} {:<16}", b.name),
+                format!("  {glyph} {:<18}", b.name),
                 Style::default().bg(theme.surface).fg(col),
             ));
         }
         lines.push(Line::from(spans));
     }
-    lines.push(Line::from(""));
-    lines.push(Line::from(Span::styled(
-        "Esc close",
-        Style::default().bg(theme.surface).fg(theme.muted),
-    )));
+    if !report.limitations.is_empty() {
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            "Platform & Verification Limitations:",
+            Style::default()
+                .bg(theme.surface)
+                .fg(theme.warning)
+                .add_modifier(Modifier::BOLD),
+        )));
+        for lim in &report.limitations {
+            lines.push(Line::from(Span::styled(
+                format!("  • {lim}"),
+                Style::default().bg(theme.surface).fg(theme.muted),
+            )));
+        }
+    }
 
+    let rows = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Min(3), Constraint::Length(1)])
+        .split(inner);
+    let offset = scroll.min(lines.len().saturating_sub(rows[0].height as usize));
     frame.render_widget(
-        Paragraph::new(Text::from(lines)).style(theme.surface_style()),
-        inner,
+        Paragraph::new(Text::from(lines))
+            .style(theme.surface_style())
+            .scroll((offset as u16, 0))
+            .wrap(Wrap { trim: false }),
+        rows[0],
+    );
+    frame.render_widget(
+        Paragraph::new("↑↓/PgUp/PgDn scroll · Esc close")
+            .style(Style::default().bg(theme.surface).fg(theme.muted)),
+        rows[1],
     );
 }
 
@@ -815,56 +1040,109 @@ fn render_diff_review(
     area: Rect,
     changes: &[soteria_core::workbench::FileChangeRecord],
     selected_idx: usize,
+    scroll: usize,
     theme: &RatatuiTheme,
 ) {
-    let inner = overlay_frame(frame, area, "Diff Review (/diff)", 88, 22, theme);
-    let mut lines = Vec::new();
+    let inner = overlay_frame(frame, area, "Diff Review (/diff)", 100, 28, theme);
     if changes.is_empty() {
-        lines.push(Line::from(Span::styled(
-            "No file modifications recorded in this session yet.",
-            Style::default().bg(theme.surface).fg(theme.muted),
-        )));
-        let sample_diff = TextDiff::from_lines(
-            "fn status() { /* untouched */ }",
-            "fn status() { /* untouched */ }",
+        let lines = vec![
+            Line::from(Span::styled(
+                "No file modifications recorded in this session yet.",
+                Style::default().bg(theme.surface).fg(theme.muted),
+            )),
+            Line::from(""),
+            Line::from(Span::styled(
+                "Esc close",
+                Style::default().bg(theme.surface).fg(theme.muted),
+            )),
+        ];
+        frame.render_widget(
+            Paragraph::new(Text::from(lines))
+                .style(theme.surface_style())
+                .wrap(Wrap { trim: false }),
+            inner,
         );
-        let _ = sample_diff;
-    } else {
-        for (i, ch) in changes.iter().enumerate() {
-            let sel = i == selected_idx;
-            let bg = if sel { theme.selection } else { theme.surface };
-            lines.push(Line::from(vec![
-                Span::styled(
-                    format!(" {:?} ", ch.operation),
-                    Style::default().bg(bg).fg(theme.accent),
+        return;
+    }
+
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length((changes.len() as u16).clamp(3, 8)),
+            Constraint::Length(1),
+            Constraint::Min(4),
+            Constraint::Length(1),
+        ])
+        .split(inner);
+
+    let mut list_lines = Vec::new();
+    for (i, ch) in changes.iter().enumerate() {
+        let sel = i == selected_idx;
+        let bg = if sel { theme.selection } else { theme.surface };
+        list_lines.push(Line::from(vec![
+            Span::styled(
+                if sel { " › " } else { "   " },
+                Style::default().bg(bg).fg(theme.accent),
+            ),
+            Span::styled(
+                format!("{:<7} ", format!("{:?}", ch.operation)),
+                Style::default().bg(bg).fg(theme.accent),
+            ),
+            Span::styled(
+                format!("{} ", ch.path),
+                Style::default().bg(bg).fg(theme.fg),
+            ),
+            Span::styled(
+                format!("+{} ", ch.insertions.unwrap_or(0)),
+                Style::default().bg(bg).fg(theme.success),
+            ),
+            Span::styled(
+                format!("-{}", ch.deletions.unwrap_or(0)),
+                Style::default().bg(bg).fg(theme.error),
+            ),
+        ]));
+    }
+    frame.render_widget(
+        Paragraph::new(Text::from(list_lines)).style(theme.surface_style()),
+        chunks[0],
+    );
+    frame.render_widget(
+        Paragraph::new("─".repeat(chunks[1].width as usize))
+            .style(Style::default().bg(theme.surface).fg(theme.border)),
+        chunks[1],
+    );
+
+    let active = changes.get(selected_idx).or_else(|| changes.first());
+    let mut diff_lines = Vec::new();
+    if let Some(ch) = active {
+        if let Some(diff_txt) = &ch.diff_text {
+            diff_lines.extend(render_diff_lines(diff_txt, theme, theme.surface));
+        } else {
+            diff_lines.push(Line::from(Span::styled(
+                format!(
+                    "{} (+{} -{}) — detailed hunks not recorded for this legacy entry.",
+                    ch.path,
+                    ch.insertions.unwrap_or(0),
+                    ch.deletions.unwrap_or(0)
                 ),
-                Span::styled(
-                    format!("{} ", ch.path),
-                    Style::default().bg(bg).fg(theme.fg),
-                ),
-                Span::styled(
-                    format!(
-                        "+{} -{}",
-                        ch.insertions.unwrap_or(0),
-                        ch.deletions.unwrap_or(0)
-                    ),
-                    Style::default().bg(bg).fg(theme.success),
-                ),
-            ]));
+                Style::default().bg(theme.surface).fg(theme.muted),
+            )));
         }
     }
-    lines.push(Line::from(""));
-    lines.push(Line::from(Span::styled(
-        "Esc close",
-        Style::default().bg(theme.surface).fg(theme.muted),
-    )));
-    let _ = ChangeTag::Equal;
+    let offset = scroll.min(diff_lines.len().saturating_sub(chunks[2].height as usize));
     frame.render_widget(
-        Paragraph::new(Text::from(lines))
+        Paragraph::new(Text::from(diff_lines))
             .style(theme.surface_style())
+            .scroll((offset as u16, 0))
             .wrap(Wrap { trim: false }),
-        inner,
+        chunks[2],
     );
+    frame.render_widget(
+        Paragraph::new("↑↓ select file · PgUp/PgDn scroll diff · Esc close")
+            .style(Style::default().bg(theme.surface).fg(theme.muted)),
+        chunks[3],
+    );
+    let _ = (ChangeTag::Equal, TextDiff::from_lines("", ""));
 }
 
 fn render_help_drawer(frame: &mut Frame<'_>, area: Rect, state: &AppStateSnapshot, scroll: usize) {
@@ -878,9 +1156,12 @@ fn render_help_drawer(frame: &mut Frame<'_>, area: Rect, state: &AppStateSnapsho
         theme,
     );
     let lines = [
-        Line::from("Ctrl+P   Search commands"),
-        Line::from("Ctrl+O   Toggle tool output details"),
-        Line::from("Esc      Close overlay or interrupt a turn"),
+        Line::from("Ctrl+P         Search commands"),
+        Line::from("Ctrl+O         Toggle tool & reasoning details"),
+        Line::from("Shift+Enter    Insert newline in composer (also Ctrl+J)"),
+        Line::from("Alt+←/→        Move by word (Ctrl+W delete word left)"),
+        Line::from("Enter (busy)   Queue follow-up prompt (Ctrl+Enter steer, Ctrl+X drop)"),
+        Line::from("Esc            Close overlay or interrupt active turn"),
         Line::from(""),
     ]
     .into_iter()

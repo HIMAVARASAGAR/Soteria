@@ -14,8 +14,10 @@ pub enum FailureCategory {
     NetworkError,
     AuthInvalid,
     RateLimited,
+    ModelRetired,
     ModelNotFound,
     EndpointNotFound,
+    UnsupportedParameter,
     VisionNotSupported,
     RequestTooLarge,
     TokenRateLimit,
@@ -38,9 +40,76 @@ impl FailureCategory {
                 | Self::ProviderUnavailable
         )
     }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::ConnectionRefused => "Connection refused",
+            Self::LocalhostResolutionFailed => "Localhost DNS failure",
+            Self::RequestTimeout => "Request timed out",
+            Self::NetworkError => "Network error",
+            Self::AuthInvalid => "Authentication failed",
+            Self::RateLimited => "Rate limit exceeded",
+            Self::ModelRetired => "Model retired or deprecated",
+            Self::ModelNotFound => "Model unavailable",
+            Self::EndpointNotFound => "Endpoint not found",
+            Self::UnsupportedParameter => "Unsupported request parameter",
+            Self::VisionNotSupported => "Vision not supported",
+            Self::RequestTooLarge => "Request payload too large",
+            Self::TokenRateLimit => "Tokens-per-minute limit",
+            Self::ContextOverflow => "Context window exceeded",
+            Self::ToolCallIncompatible => "Tool calling unsupported",
+            Self::MalformedProviderResponse => "Malformed provider response",
+            Self::ProviderUnavailable => "Provider temporarily unavailable",
+            Self::Unknown => "Provider error",
+        }
+    }
+
+    pub fn recovery_actions(self) -> Vec<String> {
+        match self {
+            Self::AuthInvalid => vec![
+                "/provider (verify or rotate API key)".into(),
+                "Check environment credentials".into(),
+            ],
+            Self::ModelRetired | Self::ModelNotFound => vec![
+                "/model (select an active model)".into(),
+                "/model refresh (reload provider catalog)".into(),
+            ],
+            Self::UnsupportedParameter => vec![
+                "/effort auto (reset reasoning control)".into(),
+                "/model (switch to a compatible model)".into(),
+            ],
+            Self::ToolCallIncompatible => vec![
+                "/model (select a tool-capable model)".into(),
+                "/provider (verify endpoint compatibility)".into(),
+            ],
+            Self::ContextOverflow | Self::RequestTooLarge => vec![
+                "/compact (archive older turns into memory)".into(),
+                "/request-size (inspect largest context contributors)".into(),
+            ],
+            Self::RateLimited | Self::TokenRateLimit | Self::ProviderUnavailable => vec![
+                "Wait briefly and retry".into(),
+                "/model (switch to an alternate model or route)".into(),
+            ],
+            Self::ConnectionRefused
+            | Self::LocalhostResolutionFailed
+            | Self::RequestTimeout
+            | Self::NetworkError
+            | Self::EndpointNotFound => vec![
+                "/provider (check base URL and endpoint health)".into(),
+                "Retry request".into(),
+            ],
+            Self::VisionNotSupported => {
+                vec!["/model (select a vision-capable model)".into()]
+            }
+            Self::MalformedProviderResponse | Self::Unknown => vec![
+                "/provider (inspect endpoint configuration)".into(),
+                "Retry request".into(),
+            ],
+        }
+    }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClassifiedFailure {
     pub category: FailureCategory,
     pub retryable: bool,
@@ -48,6 +117,10 @@ pub struct ClassifiedFailure {
     pub message: String,
     pub hint: Option<String>,
     pub retry_after: Option<Duration>,
+    #[serde(default)]
+    pub raw_detail: Option<String>,
+    #[serde(default)]
+    pub recovery_actions: Vec<String>,
 }
 
 fn is_localhost_url(url: &str) -> bool {
@@ -131,12 +204,40 @@ fn is_malformed(body_lower: &str) -> bool {
         || body_lower.contains("not valid json")
 }
 
+fn is_model_retired(body_lower: &str) -> bool {
+    (body_lower.contains("retired")
+        || body_lower.contains("deprecated")
+        || body_lower.contains("decommissioned")
+        || body_lower.contains("shut down")
+        || body_lower.contains("end of life")
+        || body_lower.contains("no longer supported")
+        || body_lower.contains("no longer available"))
+        && (body_lower.contains("model")
+            || body_lower.contains("version")
+            || body_lower.contains("snapshot"))
+}
+
 fn is_model_not_found(body_lower: &str) -> bool {
     body_lower.contains("model")
         && (body_lower.contains("not found")
             || body_lower.contains("does not exist")
             || body_lower.contains("unknown model")
-            || body_lower.contains("unavailable model"))
+            || body_lower.contains("unavailable model")
+            || body_lower.contains("invalid model"))
+}
+
+fn is_unsupported_param(body_lower: &str) -> bool {
+    body_lower.contains("unsupported parameter")
+        || body_lower.contains("unsupported value")
+        || body_lower.contains("unknown field")
+        || body_lower.contains("extra inputs are not permitted")
+        || body_lower.contains("unrecognized request argument")
+        || (body_lower.contains("not supported")
+            && (body_lower.contains("reasoning_effort")
+                || body_lower.contains("thinking")
+                || body_lower.contains("max_completion_tokens")
+                || body_lower.contains("stream_options")
+                || body_lower.contains("parameter")))
 }
 
 pub fn classify_network_error(err: &reqwest::Error, url: &str) -> ClassifiedFailure {
@@ -183,9 +284,32 @@ pub fn classify_network_error(err: &reqwest::Error, url: &str) -> ClassifiedFail
         category,
         retryable: category.is_retryable(),
         status: None,
-        message: msg,
+        message: msg.clone(),
         hint: Some(hint),
         retry_after: None,
+        raw_detail: Some(format!("url={url} error={msg}")),
+        recovery_actions: category.recovery_actions(),
+    }
+}
+
+fn failure(
+    category: FailureCategory,
+    status: Option<u16>,
+    message: String,
+    hint: Option<String>,
+    retryable: bool,
+    retry_after: Option<Duration>,
+    raw_detail: Option<String>,
+) -> ClassifiedFailure {
+    ClassifiedFailure {
+        category,
+        retryable,
+        status,
+        message,
+        hint,
+        retry_after,
+        raw_detail,
+        recovery_actions: category.recovery_actions(),
     }
 }
 
@@ -200,79 +324,102 @@ pub fn classify_http_failure(
     let retry_after = parse_retry_after(headers);
     let is_local = is_localhost_url(url);
     let hostname = host_from_url(url);
+    let raw_snippet: String = body.trim().chars().take(1600).collect();
+    let raw_detail = if raw_snippet.is_empty() {
+        Some(format!("HTTP {status} from {url}"))
+    } else {
+        Some(format!("HTTP {status} from {url}: {raw_snippet}"))
+    };
 
     if status == 401 || status == 403 {
         let expired = lower.contains("token expired")
             || lower.contains("token has expired")
             || lower.contains("token revoked");
-        return ClassifiedFailure {
-            category: FailureCategory::AuthInvalid,
-            retryable: false,
-            status: Some(status),
+        return failure(
+            FailureCategory::AuthInvalid,
+            Some(status),
             message,
-            hint: Some(if expired {
+            Some(if expired {
                 "OAuth token expired. Re-authenticate and retry.".into()
             } else {
                 "Authentication failed. Verify API key or credential configuration.".into()
             }),
-            retry_after: None,
-        };
+            false,
+            None,
+            raw_detail,
+        );
     }
 
     if (status == 413 || status == 429)
         && (lower.contains("tokens per minute") || lower.contains(" tpm "))
         && (lower.contains("too large") || lower.contains("limit"))
     {
-        return ClassifiedFailure {
-            category: FailureCategory::TokenRateLimit,
-            retryable: false,
-            status: Some(status),
+        return failure(
+            FailureCategory::TokenRateLimit,
+            Some(status),
             message,
-            hint: Some(
+            Some(
                 "Request exceeds provider tokens-per-minute allowance. Reduce context or active skills."
                     .into(),
             ),
+            false,
             retry_after,
-        };
+            raw_detail,
+        );
     }
 
     if status == 413 && !is_context_overflow(&lower) {
-        return ClassifiedFailure {
-            category: FailureCategory::RequestTooLarge,
-            retryable: false,
-            status: Some(status),
+        return failure(
+            FailureCategory::RequestTooLarge,
+            Some(status),
             message,
-            hint: Some("Provider request payload limit exceeded.".into()),
-            retry_after: None,
-        };
+            Some("Provider request payload limit exceeded.".into()),
+            false,
+            None,
+            raw_detail,
+        );
     }
 
     if status == 429 {
         let quota_zero =
             lower.contains("limit: 0") || lower.contains("exceeded your current quota");
-        return ClassifiedFailure {
-            category: FailureCategory::RateLimited,
-            retryable: !quota_zero,
-            status: Some(status),
+        return failure(
+            FailureCategory::RateLimited,
+            Some(status),
             message,
-            hint: Some(if quota_zero {
+            Some(if quota_zero {
                 "Quota exhausted on provider account.".into()
             } else {
                 "Provider rate-limited the request. Retrying with backoff.".into()
             }),
+            !quota_zero,
             retry_after,
-        };
+            raw_detail,
+        );
     }
 
-    if status == 404 && is_model_not_found(&lower) {
-        return ClassifiedFailure {
-            category: FailureCategory::ModelNotFound,
-            retryable: false,
-            status: Some(status),
+    if (status == 404 || status == 410 || status == 400) && is_model_retired(&lower) {
+        return failure(
+            FailureCategory::ModelRetired,
+            Some(status),
             message,
-            hint: Some("Selected model is unavailable or not installed on this endpoint.".into()),
-            retry_after: None,
-        };
+            Some("This model has been retired or deprecated by the provider. Select an active replacement model with /model.".into()),
+            false,
+            None,
+            raw_detail,
+        );
+    }
+
+    if (status == 404 || status == 400) && is_model_not_found(&lower) {
+        return failure(
+            FailureCategory::ModelNotFound,
+            Some(status),
+            message,
+            Some("Selected model is unavailable or not installed on this endpoint.".into()),
+            false,
+            None,
+            raw_detail,
+        );
     }
 
     if status == 404 {
@@ -282,73 +429,91 @@ pub fn classify_http_failure(
             ),
             _ => "Endpoint not found (404). Confirm base URL includes /v1 for OpenAI-compatible servers.".into(),
         };
-        return ClassifiedFailure {
-            category: FailureCategory::EndpointNotFound,
-            retryable: false,
-            status: Some(status),
+        return failure(
+            FailureCategory::EndpointNotFound,
+            Some(status),
             message,
-            hint: Some(hint),
-            retry_after: None,
-        };
+            Some(hint),
+            false,
+            None,
+            raw_detail,
+        );
     }
 
     if (status == 413 || status == 400 || status >= 500) && is_context_overflow(&lower) {
-        return ClassifiedFailure {
-            category: FailureCategory::ContextOverflow,
-            retryable: false,
-            status: Some(status),
+        return failure(
+            FailureCategory::ContextOverflow,
+            Some(status),
             message,
-            hint: Some(
-                "Prompt context exceeded model limit. Compact history or reduce context.".into(),
-            ),
-            retry_after: None,
-        };
+            Some("Prompt context exceeded model limit. Compact history or reduce context.".into()),
+            false,
+            None,
+            raw_detail,
+        );
     }
 
     if status == 400 && is_tool_incompat(&lower) {
-        return ClassifiedFailure {
-            category: FailureCategory::ToolCallIncompatible,
-            retryable: false,
-            status: Some(status),
+        return failure(
+            FailureCategory::ToolCallIncompatible,
+            Some(status),
             message,
-            hint: Some(
+            Some(
                 "Provider rejected tool-calling schema; verify model supports function/tool calls."
                     .into(),
             ),
-            retry_after: None,
-        };
+            false,
+            None,
+            raw_detail,
+        );
+    }
+
+    if (status == 400 || status == 422) && is_unsupported_param(&lower) {
+        return failure(
+            FailureCategory::UnsupportedParameter,
+            Some(status),
+            message,
+            Some(
+                "Provider rejected a request parameter (e.g. reasoning or token setting). Reset controls or switch model.".into(),
+            ),
+            false,
+            None,
+            raw_detail,
+        );
     }
 
     if status >= 400 && is_malformed(&lower) {
-        return ClassifiedFailure {
-            category: FailureCategory::MalformedProviderResponse,
-            retryable: false,
-            status: Some(status),
+        return failure(
+            FailureCategory::MalformedProviderResponse,
+            Some(status),
             message,
-            hint: Some("Provider returned HTML or non-JSON where JSON was expected.".into()),
-            retry_after: None,
-        };
+            Some("Provider returned HTML or non-JSON where JSON was expected.".into()),
+            false,
+            None,
+            raw_detail,
+        );
     }
 
     if status >= 500 || status == 529 {
-        return ClassifiedFailure {
-            category: FailureCategory::ProviderUnavailable,
-            retryable: true,
-            status: Some(status),
+        return failure(
+            FailureCategory::ProviderUnavailable,
+            Some(status),
             message,
-            hint: Some("Provider temporarily unavailable; transient retry applies.".into()),
+            Some("Provider temporarily unavailable; transient retry applies.".into()),
+            true,
             retry_after,
-        };
+            raw_detail,
+        );
     }
 
-    ClassifiedFailure {
-        category: FailureCategory::Unknown,
-        retryable: false,
-        status: Some(status),
+    failure(
+        FailureCategory::Unknown,
+        Some(status),
         message,
-        hint: None,
-        retry_after: None,
-    }
+        None,
+        false,
+        None,
+        raw_detail,
+    )
 }
 
 /// Computes backoff delay in milliseconds honoring explicit Retry-After server directives.

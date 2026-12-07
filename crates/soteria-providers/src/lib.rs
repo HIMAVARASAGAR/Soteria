@@ -1,13 +1,15 @@
 //! Normalized LLM provider adapters, error classification, retry/backoff, and explicit configuration validation.
 
 pub mod anthropic;
-mod discovery;
+pub mod discovery;
 pub mod error_classify;
 pub mod gemini;
 pub mod openai;
 pub mod reasoning;
-pub use reasoning::{Reasoning, ReasoningCapability};
+pub use discovery::{DiscoveredModel, ModelCategory, discover_model_catalog};
+pub use reasoning::{Reasoning, ReasoningCapability, ReasoningSupportStatus};
 pub mod sanitize;
+mod sse;
 pub mod types;
 
 pub use anthropic::AnthropicAdapter;

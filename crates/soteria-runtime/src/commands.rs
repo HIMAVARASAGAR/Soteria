@@ -22,6 +22,8 @@ pub enum CommandId {
     ReadOnly,
     Security,
     Details,
+    Export,
+    Queue,
     Clear,
     Exit,
 }
@@ -192,6 +194,22 @@ pub const COMMANDS: &[CommandSpec] = &[
         category: "View",
     },
     CommandSpec {
+        id: CommandId::Export,
+        slash: "/export",
+        aliases: &[],
+        arguments: "[md|json|jsonl] [filename]",
+        label: "Export deterministic conversation transcript without LLM",
+        category: "Sessions",
+    },
+    CommandSpec {
+        id: CommandId::Queue,
+        slash: "/queue",
+        aliases: &[],
+        arguments: "[clear|drop <index>]",
+        label: "Inspect or manage queued follow-up prompts",
+        category: "Sessions",
+    },
+    CommandSpec {
         id: CommandId::Clear,
         slash: "/clear",
         aliases: &["/reset", "/new"],
@@ -236,9 +254,24 @@ pub fn parse_command(
 /// Resolve local print-mode commands before any provider turn is submitted.
 pub fn print_command(session: &crate::RuntimeSession, input: &str) -> Result<String, String> {
     use std::fmt::Write;
-    let (spec, _) = parse_command(input, session.reasoning_capability())?;
+    let (spec, args) = parse_command(input, session.reasoning_capability())?;
     match spec.id {
         CommandId::RequestSize => Ok(session.request_size().to_string()),
+        CommandId::Export => {
+            let (fmt, path) = crate::export::parse_export_args(args)?;
+            if let Some(p) = path {
+                let (written, artifact) = crate::export::write_export_file(session, fmt, Some(&p))?;
+                Ok(format!(
+                    "Exported verbatim {} transcript ({} messages, {} events) to {}",
+                    artifact.format.extension(),
+                    artifact.message_count,
+                    artifact.semantic_event_count,
+                    written.display()
+                ))
+            } else {
+                Ok(crate::export::export_session_transcript(session, fmt)?.content)
+            }
+        }
         CommandId::Context => {
             let report = session.context_usage();
             let mut output = format!(

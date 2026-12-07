@@ -2,6 +2,7 @@
 
 use crate::error_classify::{classify_http_failure, classify_network_error, compute_retry_delay};
 use crate::sanitize::{ThinkTagFilter, normalize_tool_arguments};
+use crate::sse::{SseLineBuffer, next_chunk_with_timeout};
 use crate::types::{
     ProviderAdapter, ProviderChatRequest, ProviderError, ProviderKind, ProviderMessage,
     ResolvedProviderConfig, StreamChunk, TokenUsage, ToolCallItem,
@@ -178,6 +179,16 @@ impl ProviderAdapter for OpenAiCompatibleAdapter {
         .await
     }
 
+    async fn list_model_catalog(&self) -> Result<Vec<crate::DiscoveredModel>, ProviderError> {
+        crate::discover_model_catalog(&ResolvedProviderConfig {
+            kind: self.kind(),
+            model: self.model.clone(),
+            base_url: Some(self.base_url.clone()),
+            api_key: self.api_key.clone(),
+        })
+        .await
+    }
+
     async fn stream_chat(
         &self,
         req: ProviderChatRequest,
@@ -241,126 +252,190 @@ impl ProviderAdapter for OpenAiCompatibleAdapter {
         }
 
         let mut response = response_opt.expect("success response");
-        let mut line_buf = String::new();
+        let mut line_buf = SseLineBuffer::new();
         let mut tool_acc: BTreeMap<usize, PartialToolCall> = BTreeMap::new();
         let mut think_filter = ThinkTagFilter::new();
         let mut saw_done = false;
         let mut finish_reason = String::from("stop");
 
-        loop {
-            let next_bytes = tokio::select! {
-                _ = cancel.cancelled() => return Err(ProviderError::Cancelled),
-                chunk = response.chunk() => chunk,
+        let process_line = async |line: &str,
+                                  tool_acc: &mut BTreeMap<usize, PartialToolCall>,
+                                  think_filter: &mut ThinkTagFilter,
+                                  saw_done: &mut bool,
+                                  finish_reason: &mut String|
+               -> Result<(), ProviderError> {
+            let Some(data) = line.strip_prefix("data:") else {
+                return Ok(());
             };
+            let trimmed = data.trim();
+            if trimmed == "[DONE]" {
+                *saw_done = true;
+                return Ok(());
+            }
+            if trimmed.is_empty() {
+                return Ok(());
+            }
+            let val: Value = serde_json::from_str(trimmed)
+                .map_err(|e| ProviderError::Protocol(format!("{e}: {trimmed}")))?;
 
-            match next_bytes {
-                Ok(None) => break,
-                Err(e) => return Err(ProviderError::Transport(e.to_string())),
-                Ok(Some(bytes)) => {
-                    let s = String::from_utf8_lossy(&bytes);
-                    line_buf.push_str(&s);
-                    while let Some(pos) = line_buf.find('\n') {
-                        let line = line_buf[..pos].trim_end_matches('\r').to_string();
-                        line_buf.drain(..=pos);
-                        if let Some(data) = line.strip_prefix("data:") {
-                            let trimmed = data.trim();
-                            if trimmed == "[DONE]" {
-                                saw_done = true;
-                                break;
-                            }
-                            if trimmed.is_empty() {
-                                continue;
-                            }
-                            let val: Value = serde_json::from_str(trimmed)
-                                .map_err(|e| ProviderError::Protocol(format!("{e}: {trimmed}")))?;
+            if let Some(err_obj) = val.get("error").filter(|v| !v.is_null()) {
+                let code = err_obj
+                    .get("code")
+                    .and_then(|v| v.as_u64())
+                    .and_then(|c| u16::try_from(c).ok())
+                    .unwrap_or(502);
+                let body = val.to_string();
+                return Err(ProviderError::from_classified(classify_http_failure(
+                    code, &body, &url, None,
+                )));
+            }
 
-                            if let Some(usage) = val.get("usage").filter(|u| !u.is_null()) {
-                                let u = TokenUsage {
-                                    input_tokens: usage
-                                        .get("prompt_tokens")
-                                        .and_then(|v| v.as_u64())
-                                        .unwrap_or(0),
-                                    output_tokens: usage
-                                        .get("completion_tokens")
-                                        .and_then(|v| v.as_u64())
-                                        .unwrap_or(0),
-                                    cache_read_input_tokens: usage
-                                        .get("prompt_tokens_details")
-                                        .and_then(|d| d.get("cached_tokens"))
-                                        .and_then(|v| v.as_u64())
-                                        .unwrap_or(0),
-                                    cache_creation_input_tokens: 0,
-                                };
-                                let _ = tx.send(StreamChunk::Usage(u)).await;
-                            }
+            if let Some(usage) = val.get("usage").filter(|u| !u.is_null()) {
+                let u = TokenUsage {
+                    input_tokens: usage
+                        .get("prompt_tokens")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0),
+                    output_tokens: usage
+                        .get("completion_tokens")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0),
+                    cache_read_input_tokens: usage
+                        .get("prompt_tokens_details")
+                        .and_then(|d| d.get("cached_tokens"))
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0),
+                    cache_creation_input_tokens: 0,
+                };
+                let _ = tx.send(StreamChunk::Usage(u)).await;
+            }
 
-                            if let Some(choices) = val.get("choices").and_then(|c| c.as_array())
-                                && let Some(choice) = choices.first()
+            if let Some(choices) = val.get("choices").and_then(|c| c.as_array())
+                && let Some(choice) = choices.first()
+            {
+                if let Some(fr) = choice.get("finish_reason").and_then(|f| f.as_str()) {
+                    *finish_reason = fr.to_string();
+                }
+                if let Some(delta) = choice.get("delta") {
+                    for key in ["reasoning_content", "reasoning", "reasoning_text"] {
+                        if let Some(r) = delta
+                            .get(key)
+                            .and_then(|v| v.as_str())
+                            .filter(|s| !s.is_empty())
+                        {
+                            let _ = tx.send(StreamChunk::ThinkingDelta(r.to_string())).await;
+                        }
+                    }
+                    if let Some(details) = delta.get("reasoning_details").and_then(|v| v.as_array())
+                    {
+                        for d in details {
+                            if let Some(txt) = d
+                                .get("text")
+                                .or_else(|| d.get("summary"))
+                                .and_then(|v| v.as_str())
+                                .filter(|s| !s.is_empty())
                             {
-                                if let Some(fr) =
-                                    choice.get("finish_reason").and_then(|f| f.as_str())
-                                {
-                                    finish_reason = fr.to_string();
+                                let _ = tx.send(StreamChunk::ThinkingDelta(txt.to_string())).await;
+                            }
+                        }
+                    }
+                    if let Some(c) = delta
+                        .get("content")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.is_empty())
+                    {
+                        let separated = think_filter.feed(c);
+                        if !separated.thinking.is_empty() {
+                            let _ = tx
+                                .send(StreamChunk::ThinkingDelta(separated.thinking))
+                                .await;
+                        }
+                        if !separated.visible.is_empty() {
+                            let _ = tx.send(StreamChunk::TextDelta(separated.visible)).await;
+                        }
+                    }
+                    if let Some(tcs) = delta.get("tool_calls").and_then(|v| v.as_array()) {
+                        for tc in tcs {
+                            let idx =
+                                tc.get("index").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+                            let entry = tool_acc.entry(idx).or_default();
+                            let id_delta = tc.get("id").and_then(|v| v.as_str()).map(str::to_owned);
+                            if let Some(ref id) = id_delta {
+                                entry.id = id.clone();
+                            }
+                            let mut name_delta = None;
+                            let mut arg_delta = None;
+                            if let Some(func) = tc.get("function") {
+                                if let Some(n) = func.get("name").and_then(|v| v.as_str()) {
+                                    entry.name.push_str(n);
+                                    if !n.is_empty() {
+                                        name_delta = Some(n.to_string());
+                                    }
                                 }
-                                if let Some(delta) = choice.get("delta") {
-                                    if let Some(r) = delta
-                                        .get("reasoning_content")
-                                        .and_then(|v| v.as_str())
-                                        .filter(|s| !s.is_empty())
-                                    {
-                                        let _ = tx
-                                            .send(StreamChunk::ThinkingDelta(r.to_string()))
-                                            .await;
-                                    }
-                                    if let Some(c) = delta
-                                        .get("content")
-                                        .and_then(|v| v.as_str())
-                                        .filter(|s| !s.is_empty())
-                                    {
-                                        let separated = think_filter.feed(c);
-                                        if !separated.thinking.is_empty() {
-                                            let _ = tx
-                                                .send(StreamChunk::ThinkingDelta(
-                                                    separated.thinking,
-                                                ))
-                                                .await;
-                                        }
-                                        if !separated.visible.is_empty() {
-                                            let _ = tx
-                                                .send(StreamChunk::TextDelta(separated.visible))
-                                                .await;
-                                        }
-                                    }
-                                    if let Some(tcs) =
-                                        delta.get("tool_calls").and_then(|v| v.as_array())
-                                    {
-                                        for tc in tcs {
-                                            let idx = tc
-                                                .get("index")
-                                                .and_then(|v| v.as_u64())
-                                                .unwrap_or(0)
-                                                as usize;
-                                            let entry = tool_acc.entry(idx).or_default();
-                                            if let Some(id) = tc.get("id").and_then(|v| v.as_str())
-                                            {
-                                                entry.id = id.to_string();
-                                            }
-                                            if let Some(func) = tc.get("function") {
-                                                if let Some(n) =
-                                                    func.get("name").and_then(|v| v.as_str())
-                                                {
-                                                    entry.name.push_str(n);
-                                                }
-                                                if let Some(args) =
-                                                    func.get("arguments").and_then(|v| v.as_str())
-                                                {
-                                                    entry.arguments_buf.push_str(args);
-                                                }
-                                            }
-                                        }
+                                if let Some(args) = func.get("arguments").and_then(|v| v.as_str()) {
+                                    entry.arguments_buf.push_str(args);
+                                    if !args.is_empty() {
+                                        arg_delta = Some(args.to_string());
                                     }
                                 }
                             }
+                            if let Some(delta_str) = arg_delta {
+                                let _ = tx
+                                    .send(StreamChunk::ToolInputDelta {
+                                        index: idx,
+                                        id: id_delta.or_else(|| {
+                                            if entry.id.is_empty() {
+                                                None
+                                            } else {
+                                                Some(entry.id.clone())
+                                            }
+                                        }),
+                                        name: name_delta.or_else(|| {
+                                            if entry.name.is_empty() {
+                                                None
+                                            } else {
+                                                Some(entry.name.clone())
+                                            }
+                                        }),
+                                        delta: delta_str,
+                                    })
+                                    .await;
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(())
+        };
+
+        loop {
+            let next_bytes = next_chunk_with_timeout(&mut response, &cancel).await?;
+            match next_bytes {
+                None => {
+                    if let Some(tail_line) = line_buf.flush_tail() {
+                        process_line(
+                            &tail_line,
+                            &mut tool_acc,
+                            &mut think_filter,
+                            &mut saw_done,
+                            &mut finish_reason,
+                        )
+                        .await?;
+                    }
+                    break;
+                }
+                Some(bytes) => {
+                    for line in line_buf.push_bytes(&bytes) {
+                        process_line(
+                            &line,
+                            &mut tool_acc,
+                            &mut think_filter,
+                            &mut saw_done,
+                            &mut finish_reason,
+                        )
+                        .await?;
+                        if saw_done {
+                            break;
                         }
                     }
                     if saw_done {

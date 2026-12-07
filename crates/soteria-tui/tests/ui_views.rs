@@ -1,11 +1,14 @@
-//! CP7 Ratatui `TestBackend` verification across breakpoints (`80x24`, `120x35`, `160x45`),
-//! Paper full-canvas background fill invariant, and all interactive overlays.
+//! Ratatui `TestBackend` verification across breakpoints (`80x24`, `120x30`, `160x45`, `241x63`),
+//! Paper full-canvas background fill invariant, wrapped scroll bounds, exact hitboxes,
+//! turn-grouped presentation, Markdown, and interactive overlays.
 
 use ratatui::{Terminal, backend::TestBackend, style::Color};
 use soteria_core::theme::SoteriaPaletteId;
+use soteria_providers::ReasoningSupportStatus;
 use soteria_security::trust::TrustMode;
 use soteria_tui::{
-    AppStateSnapshot, FocusTarget, HitRegions, ModalState, RatatuiTheme, TranscriptItem, render_app,
+    AppStateSnapshot, ComposerState, FocusTarget, HitRegions, ModalState, RatatuiTheme,
+    TranscriptHit, TranscriptItem, render_app,
 };
 use soteria_workbench::{
     ContextDemandInputs, build_context_accounting_report, probe_host_capabilities,
@@ -22,16 +25,19 @@ fn base_state(palette: SoteriaPaletteId) -> AppStateSnapshot {
         branch: Some("main".into()),
         provider_label: Some("configured".into()),
         reasoning: Default::default(),
+        reasoning_status: ReasoningSupportStatus::Unsupported,
         model_label: Some("gpt-4o".into()),
         transcript: Vec::new(),
         expanded_tools: HashSet::new(),
         expand_details: false,
+        active_turn_id: None,
         active_turn_spinner: None,
-        input: String::new(),
+        queued_prompts: Vec::new(),
+        pending_steer: None,
+        composer: ComposerState::new(),
         conversation_change: None,
         model_discovery: None,
         completion_index: 0,
-        input_cursor_cols: 0,
         scroll_from_bottom: 0,
         focus: FocusTarget::Composer,
         modal: ModalState::None,
@@ -54,7 +60,7 @@ fn buffer_text(term: &Terminal<TestBackend>) -> String {
 
 #[test]
 fn paper_theme_paints_every_cell_background_with_zero_default_dark_gaps() {
-    for (w, h) in [(80, 24), (120, 35), (160, 45)] {
+    for (w, h) in [(80, 24), (120, 30), (160, 45), (241, 63)] {
         let backend = TestBackend::new(w, h);
         let mut term = Terminal::new(backend).unwrap();
         let state = base_state(SoteriaPaletteId::Paper);
@@ -83,11 +89,11 @@ fn renders_all_cp7_overlays_without_panic_and_validates_text_content() {
 
     // 1. Command Palette + autocomplete
     let mut s = base_state(SoteriaPaletteId::Lavender);
-    s.input = "/au".into();
+    s.composer.set_text("/au");
     term.draw(|f| render_app(f, &s, &mut hits)).unwrap();
     assert!(buffer_text(&term).contains("/audit"));
 
-    s.input.clear();
+    s.composer.clear();
     s.modal = ModalState::CommandPalette {
         query: "theme".into(),
         selected_idx: 0,
@@ -128,9 +134,10 @@ fn renders_all_cp7_overlays_without_panic_and_validates_text_content() {
     // 4. Capabilities View & Config Drawer
     s.modal = ModalState::CapabilitiesView {
         report: probe_host_capabilities(),
+        scroll: 0,
     };
     term.draw(|f| render_app(f, &s, &mut hits)).unwrap();
-    assert!(buffer_text(&term).contains("Host Capabilities"));
+    assert!(buffer_text(&term).contains("Capabilities"));
 
     s.modal = ModalState::ConfigDrawer {
         filter: "trust".into(),
@@ -146,9 +153,141 @@ fn renders_all_cp7_overlays_without_panic_and_validates_text_content() {
         text: "Audit".into(),
     });
     s.transcript.push(TranscriptItem::Assistant {
+        turn_id: Some("t1".into()),
         text: "**bold** and `code`".into(),
         thinking: None,
+        thinking_expanded: false,
     });
     term.draw(|f| render_app(f, &s, &mut hits)).unwrap();
     assert!(buffer_text(&term).contains("bold and code"));
+}
+
+#[test]
+fn wrapped_transcript_bottom_is_always_reachable_and_hitboxes_match_rendered_rows() {
+    let mut s = base_state(SoteriaPaletteId::Obsidian);
+    s.transcript.push(TranscriptItem::User {
+        text: "Analyze workspace".into(),
+    });
+    // Many wrapped lines before tool event, then final marker at very end.
+    let long_prose = (0..18)
+        .map(|i| format!("Paragraph {i}: {}", "word ".repeat(30)))
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    s.transcript.push(TranscriptItem::Assistant {
+        turn_id: Some("turn-1".into()),
+        text: long_prose,
+        thinking: None,
+        thinking_expanded: false,
+    });
+    s.transcript.push(TranscriptItem::ToolEvent {
+        turn_id: Some("turn-1".into()),
+        tool_use_id: "tu_read_1".into(),
+        tool_name: "Read".into(),
+        summary: "Cargo.toml".into(),
+        detail: Some("1 | [workspace]".into()),
+        status_glyph: '✓',
+        is_error: false,
+        is_running: false,
+        expanded: false,
+        streaming_chars: 0,
+    });
+    s.transcript.push(TranscriptItem::ToolEvent {
+        turn_id: Some("turn-1".into()),
+        tool_use_id: "tu_grep_2".into(),
+        tool_name: "Grep".into(),
+        summary: "4 matches".into(),
+        detail: Some("crates/soteria-tui/src/app.rs:1".into()),
+        status_glyph: '✓',
+        is_error: false,
+        is_running: false,
+        expanded: false,
+        streaming_chars: 0,
+    });
+    s.transcript.push(TranscriptItem::Assistant {
+        turn_id: Some("turn-1".into()),
+        text: "FINAL_BOTTOM_SENTINEL_MARKER".into(),
+        thinking: None,
+        thinking_expanded: false,
+    });
+
+    for (w, h) in [(80, 24), (120, 30), (160, 45), (241, 63)] {
+        let backend = TestBackend::new(w, h);
+        let mut term = Terminal::new(backend).unwrap();
+        let mut hits = HitRegions::default();
+        s.scroll_from_bottom = 0;
+        term.draw(|f| render_app(f, &s, &mut hits)).unwrap();
+        let txt = buffer_text(&term);
+        assert!(
+            txt.contains("FINAL_BOTTOM_SENTINEL_MARKER"),
+            "newest response unreachable at {w}x{h}"
+        );
+        // Long turn scrolls the initial header off-screen, and grouped turn must never repeat "soteria" per tool.
+        assert!(
+            txt.lines().filter(|l| l.trim() == "soteria").count() <= 1,
+            "unexpected repeated soteria headings at {w}x{h}"
+        );
+
+        let buf = term.backend().buffer();
+        for (rect, hit) in &hits.transcript_hits {
+            if let TranscriptHit::Tool(id) = hit {
+                let mut row_txt = String::new();
+                for x in rect.x..rect.x + rect.width {
+                    row_txt.push_str(buf[(x, rect.y)].symbol());
+                }
+                if id == "tu_read_1" {
+                    assert!(row_txt.contains("Read"), "hitbox row mismatch: {row_txt:?}");
+                } else if id == "tu_grep_2" {
+                    assert!(row_txt.contains("Grep"), "hitbox row mismatch: {row_txt:?}");
+                }
+            }
+        }
+    }
+
+    // Short multi-tool turn fits entirely on screen and displays exactly one "soteria" turn header.
+    let mut short = base_state(SoteriaPaletteId::Obsidian);
+    short.transcript.push(TranscriptItem::User {
+        text: "Check".into(),
+    });
+    short.transcript.push(TranscriptItem::Assistant {
+        turn_id: Some("t-short".into()),
+        text: String::new(),
+        thinking: None,
+        thinking_expanded: false,
+    });
+    short.transcript.push(TranscriptItem::ToolEvent {
+        turn_id: Some("t-short".into()),
+        tool_use_id: "tu1".into(),
+        tool_name: "Read".into(),
+        summary: "a.rs".into(),
+        detail: None,
+        status_glyph: '✓',
+        is_error: false,
+        is_running: false,
+        expanded: false,
+        streaming_chars: 0,
+    });
+    short.transcript.push(TranscriptItem::ToolEvent {
+        turn_id: Some("t-short".into()),
+        tool_use_id: "tu2".into(),
+        tool_name: "Grep".into(),
+        summary: "2 matches".into(),
+        detail: None,
+        status_glyph: '✓',
+        is_error: false,
+        is_running: false,
+        expanded: false,
+        streaming_chars: 0,
+    });
+    short.transcript.push(TranscriptItem::Assistant {
+        turn_id: Some("t-short".into()),
+        text: "Done.".into(),
+        thinking: None,
+        thinking_expanded: false,
+    });
+    let backend = TestBackend::new(100, 28);
+    let mut term = Terminal::new(backend).unwrap();
+    let mut hits = HitRegions::default();
+    term.draw(|f| render_app(f, &short, &mut hits)).unwrap();
+    let stxt = buffer_text(&term);
+    assert_eq!(stxt.lines().filter(|l| l.trim() == "soteria").count(), 1);
 }

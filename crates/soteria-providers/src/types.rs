@@ -283,9 +283,17 @@ pub struct TokenUsage {
 pub enum StreamChunk {
     ThinkingDelta(String),
     TextDelta(String),
+    ToolInputDelta {
+        index: usize,
+        id: Option<String>,
+        name: Option<String>,
+        delta: String,
+    },
     ToolCall(ToolCallItem),
     Usage(TokenUsage),
-    Done { finish_reason: String },
+    Done {
+        finish_reason: String,
+    },
 }
 
 #[derive(Debug, Error)]
@@ -306,6 +314,11 @@ pub enum ProviderError {
     Transport(String),
     #[error("Protocol parse error: {0}")]
     Protocol(String),
+    #[error("{summary}")]
+    Classified {
+        summary: String,
+        detail: Box<ClassifiedFailure>,
+    },
     #[error("Request cancelled")]
     Cancelled,
 }
@@ -316,29 +329,46 @@ impl ProviderError {
             Some(ref h) if !h.is_empty() => format!("{} ({h})", cls.message),
             _ => cls.message.clone(),
         };
-        match cls.category {
-            FailureCategory::RateLimited | FailureCategory::TokenRateLimit => Self::RateLimit {
-                status: cls.status.unwrap_or(429),
-                message: with_hint,
-            },
-            FailureCategory::AuthInvalid => Self::Authentication {
-                status: cls.status.unwrap_or(401),
-                message: with_hint,
-            },
+        let summary = match cls.category {
+            FailureCategory::RateLimited | FailureCategory::TokenRateLimit => {
+                format!(
+                    "Rate limit exceeded (HTTP {}): {with_hint}",
+                    cls.status.unwrap_or(429)
+                )
+            }
+            FailureCategory::AuthInvalid => {
+                format!(
+                    "Authentication failed (HTTP {}): {with_hint}",
+                    cls.status.unwrap_or(401)
+                )
+            }
             FailureCategory::ContextOverflow | FailureCategory::RequestTooLarge => {
-                Self::ContextOverflow {
-                    status: cls.status.unwrap_or(400),
-                    message: with_hint,
-                }
+                format!(
+                    "Context overflow (HTTP {}): {with_hint}",
+                    cls.status.unwrap_or(400)
+                )
             }
             FailureCategory::ConnectionRefused
             | FailureCategory::LocalhostResolutionFailed
             | FailureCategory::RequestTimeout
-            | FailureCategory::NetworkError => Self::Transport(with_hint),
-            _ => Self::Http {
-                status: cls.status.unwrap_or(500),
-                message: with_hint,
+            | FailureCategory::NetworkError => {
+                format!("Network/transport error: {with_hint}")
+            }
+            _ => match cls.status {
+                Some(status) => format!("Provider HTTP {status} error: {with_hint}"),
+                None => format!("{}: {with_hint}", cls.category.label()),
             },
+        };
+        Self::Classified {
+            summary,
+            detail: Box::new(cls),
+        }
+    }
+
+    pub fn classified_detail(&self) -> Option<&ClassifiedFailure> {
+        match self {
+            Self::Classified { detail, .. } => Some(detail.as_ref()),
+            _ => None,
         }
     }
 }
@@ -355,6 +385,25 @@ pub trait ProviderAdapter: Send + Sync {
         Err(ProviderError::Protocol(
             "Model discovery is unavailable for this provider".into(),
         ))
+    }
+
+    async fn list_model_catalog(&self) -> Result<Vec<crate::DiscoveredModel>, ProviderError> {
+        let ids = self.list_models().await?;
+        Ok(ids
+            .into_iter()
+            .map(|id| crate::DiscoveredModel {
+                reasoning_support: crate::ReasoningCapability::support_status(
+                    self.kind(),
+                    self.endpoint(),
+                    &id,
+                ),
+                id,
+                provider: self.kind(),
+                category: crate::ModelCategory::Unknown,
+                context_window: None,
+                metadata_source: "list_models",
+            })
+            .collect())
     }
 
     async fn stream_chat(

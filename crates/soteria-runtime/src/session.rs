@@ -9,9 +9,7 @@ use soteria_core::events::{
     ExecutionPhase, RuntimeEvent, RuntimeSessionDiagnostics, RuntimeSessionStatus, SemanticEvent,
     StreamDeltaKind,
 };
-use soteria_core::workbench::{
-    ApprovalChoice, ExecutionTier, FileChangeRecord, FileOperation, WorkbenchState,
-};
+use soteria_core::workbench::{ApprovalChoice, ExecutionTier, FileChangeRecord, WorkbenchState};
 use soteria_providers::{
     ProviderAdapter, ProviderChatRequest, ProviderError, ProviderMessage, StreamChunk, TokenUsage,
 };
@@ -20,10 +18,11 @@ use soteria_security::trust::{ToolAuthorization, TrustMode, WorkspaceTrustPolicy
 use soteria_storage::{SessionRecord, StorageDb, VirtualConversationMemory};
 use soteria_workbench::{
     AUTOCOMPACT_FAILURE_COOLDOWN_MS, AutoCompactCircuitBreaker, ContextAccountingReport,
-    ContextDemandInputs, RepoMapResult, RepositoryIndex, build_context_accounting_report,
-    estimate_text_tokens,
+    ContextContributorDetail, ContextDemandInputs, RepoMapResult, RepositoryIndex,
+    build_context_accounting_report, build_request_size_report, estimate_text_tokens,
+    sanitize_contributor_label,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use tokio::sync::{broadcast, mpsc, oneshot};
@@ -49,6 +48,7 @@ struct SessionStateInner {
     last_usage: Option<TokenUsage>,
     trust_policy: WorkspaceTrustPolicy,
     messages: Vec<ProviderMessage>,
+    queued_prompts: VecDeque<String>,
     pending_approvals: HashMap<String, PendingApprovalEntry>,
     compact_breaker: AutoCompactCircuitBreaker,
 }
@@ -100,6 +100,19 @@ impl RuntimeSession {
                 soteria_providers::ReasoningCapability::for_model(p.kind(), p.endpoint(), model)
             }
             _ => soteria_providers::ReasoningCapability::Unavailable,
+        }
+    }
+
+    pub fn reasoning_support_status(&self) -> soteria_providers::ReasoningSupportStatus {
+        let binding = self.provider.lock().expect("provider mutex");
+        let state = self.inner.lock().expect("session mutex");
+        match (binding.as_ref(), state.model.as_deref()) {
+            (Some(p), Some(model)) => soteria_providers::ReasoningCapability::support_status(
+                p.kind(),
+                p.endpoint(),
+                model,
+            ),
+            _ => soteria_providers::ReasoningSupportStatus::Unsupported,
         }
     }
 
@@ -219,6 +232,21 @@ impl RuntimeSession {
             .clone()
             .ok_or("Configure a provider first.")?;
         adapter.list_models().await.map_err(|err| err.to_string())
+    }
+
+    pub async fn available_model_catalog(
+        &self,
+    ) -> Result<Vec<soteria_providers::DiscoveredModel>, String> {
+        let adapter = self
+            .provider
+            .lock()
+            .expect("provider mutex")
+            .clone()
+            .ok_or("Configure a provider first.")?;
+        adapter
+            .list_model_catalog()
+            .await
+            .map_err(|err| err.to_string())
     }
 
     pub fn select_model(&self, model: &str) -> Result<String, String> {
@@ -356,7 +384,142 @@ impl RuntimeSession {
     }
 
     pub fn request_size(&self) -> soteria_workbench::RequestSizeReport {
-        soteria_workbench::build_request_size_report(&self.context_usage())
+        let report = self.context_usage();
+        let mut req = build_request_size_report(&report);
+        let g = self.inner.lock().expect("session mutex");
+        let mut details = Vec::new();
+        let sys_toks = estimate_text_tokens(&self.system_prompt());
+        if sys_toks > 0 {
+            details.push(ContextContributorDetail {
+                label: "System instructions".into(),
+                item_kind: "System".into(),
+                tokens: sys_toks,
+                bytes: sys_toks.saturating_mul(4),
+                preview: "Workspace policy & instructions".into(),
+            });
+        }
+        let tool_specs = self.tools.specs();
+        let tool_toks: u64 = tool_specs
+            .iter()
+            .map(|s| {
+                estimate_text_tokens(&s.name)
+                    + estimate_text_tokens(&s.description)
+                    + estimate_text_tokens(&s.parameters.to_string())
+            })
+            .sum();
+        if tool_toks > 0 {
+            details.push(ContextContributorDetail {
+                label: format!("Tool definitions ({})", tool_specs.len()),
+                item_kind: "Schema".into(),
+                tokens: tool_toks,
+                bytes: tool_toks.saturating_mul(4),
+                preview: tool_specs
+                    .iter()
+                    .map(|s| s.name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", "),
+            });
+        }
+        let mut tool_reads: HashMap<String, usize> = HashMap::new();
+        let mut total_tool_result_toks = 0u64;
+        for (idx, m) in g.messages.iter().enumerate() {
+            match m {
+                ProviderMessage::System { content } => {
+                    let t = estimate_text_tokens(content) + 4;
+                    details.push(ContextContributorDetail {
+                        label: format!("Compacted summary #{}", idx + 1),
+                        item_kind: "System".into(),
+                        tokens: t,
+                        bytes: t.saturating_mul(4),
+                        preview: format!("{} bytes", content.len()),
+                    });
+                }
+                ProviderMessage::User { content } => {
+                    let t = estimate_text_tokens(content) + 4;
+                    details.push(ContextContributorDetail {
+                        label: format!("User message #{}", idx + 1),
+                        item_kind: "Conversation".into(),
+                        tokens: t,
+                        bytes: t.saturating_mul(4),
+                        preview: format!("{} bytes", content.len()),
+                    });
+                }
+                ProviderMessage::Assistant {
+                    content,
+                    tool_calls,
+                } => {
+                    let text_t = content.as_deref().map(estimate_text_tokens).unwrap_or(0);
+                    let call_t: u64 = tool_calls
+                        .iter()
+                        .map(|tc| {
+                            if tc.name == "Read"
+                                && let Some(p) = tc
+                                    .arguments
+                                    .get("file_path")
+                                    .or_else(|| tc.arguments.get("path"))
+                                    .and_then(|v| v.as_str())
+                            {
+                                *tool_reads.entry(p.to_string()).or_insert(0) += 1;
+                            }
+                            estimate_text_tokens(&tc.name)
+                                + estimate_text_tokens(&tc.arguments.to_string())
+                        })
+                        .sum();
+                    let t = text_t + call_t + 4;
+                    details.push(ContextContributorDetail {
+                        label: if tool_calls.is_empty() {
+                            format!("Assistant message #{}", idx + 1)
+                        } else {
+                            format!("Assistant + {} tool call(s) #{}", tool_calls.len(), idx + 1)
+                        },
+                        item_kind: "Conversation".into(),
+                        tokens: t,
+                        bytes: t.saturating_mul(4),
+                        preview: format!("{} tool call(s)", tool_calls.len()),
+                    });
+                }
+                ProviderMessage::Tool {
+                    name,
+                    content,
+                    is_error,
+                    ..
+                } => {
+                    let t = estimate_text_tokens(name) + estimate_text_tokens(content) + 4;
+                    total_tool_result_toks += t;
+                    details.push(ContextContributorDetail {
+                        label: sanitize_contributor_label(&format!(
+                            "Tool:{name} #{} {}",
+                            idx + 1,
+                            if *is_error { "(err)" } else { "" }
+                        )),
+                        item_kind: "ToolResult".into(),
+                        tokens: t,
+                        bytes: content.len() as u64,
+                        preview: format!("{} bytes", content.len()),
+                    });
+                }
+            }
+        }
+        details.sort_by(|a, b| b.tokens.cmp(&a.tokens).then_with(|| a.label.cmp(&b.label)));
+        req.contributor_details = details;
+        if req.estimated_tokens > 0 && total_tool_result_toks * 100 / req.estimated_tokens >= 60 {
+            let pct = (total_tool_result_toks as f64 / req.estimated_tokens as f64) * 100.0;
+            req.diagnostics_notes.push(format!(
+                "Tool results account for {pct:.1}% of context ({total_tool_result_toks} tokens). Use /compact to archive older tool outputs into FTS5 memory."
+            ));
+        }
+        let dup_reads: Vec<String> = tool_reads
+            .into_iter()
+            .filter(|(_, c)| *c > 1)
+            .map(|(p, c)| format!("{p} ({c}x)"))
+            .collect();
+        if !dup_reads.is_empty() {
+            req.diagnostics_notes.push(format!(
+                "Repeated file reads detected: {}",
+                dup_reads.join(", ")
+            ));
+        }
+        req
     }
 
     pub fn context_usage(&self) -> ContextAccountingReport {
@@ -457,6 +620,99 @@ impl RuntimeSession {
                 false
             }
         }
+    }
+
+    pub fn is_turn_active(&self) -> bool {
+        self.inner
+            .lock()
+            .expect("session mutex")
+            .active_turn_id
+            .is_some()
+    }
+
+    pub fn queued_prompts(&self) -> Vec<String> {
+        self.inner
+            .lock()
+            .expect("session mutex")
+            .queued_prompts
+            .iter()
+            .cloned()
+            .collect()
+    }
+
+    pub fn enqueue_prompt(&self, prompt: String) -> Vec<String> {
+        let prompts = {
+            let mut g = self.inner.lock().expect("session mutex");
+            g.queued_prompts.push_back(prompt);
+            g.queued_prompts.iter().cloned().collect::<Vec<_>>()
+        };
+        let _ = self.events_tx.send(RuntimeEvent::QueueUpdated {
+            session_id: self.session_id.clone(),
+            queued_prompts: prompts.clone(),
+        });
+        prompts
+    }
+
+    pub fn pop_next_queued_prompt(&self) -> Option<String> {
+        let (popped, prompts) = {
+            let mut g = self.inner.lock().expect("session mutex");
+            let popped = g.queued_prompts.pop_front();
+            let prompts = g.queued_prompts.iter().cloned().collect::<Vec<_>>();
+            (popped, prompts)
+        };
+        if popped.is_some() {
+            let _ = self.events_tx.send(RuntimeEvent::QueueUpdated {
+                session_id: self.session_id.clone(),
+                queued_prompts: prompts,
+            });
+        }
+        popped
+    }
+
+    pub fn pop_last_queued_prompt(&self) -> Option<String> {
+        let (popped, prompts) = {
+            let mut g = self.inner.lock().expect("session mutex");
+            let popped = g.queued_prompts.pop_back();
+            let prompts = g.queued_prompts.iter().cloned().collect::<Vec<_>>();
+            (popped, prompts)
+        };
+        if popped.is_some() {
+            let _ = self.events_tx.send(RuntimeEvent::QueueUpdated {
+                session_id: self.session_id.clone(),
+                queued_prompts: prompts,
+            });
+        }
+        popped
+    }
+
+    pub fn remove_queued_prompt(&self, index: usize) -> Option<String> {
+        let (removed, prompts) = {
+            let mut g = self.inner.lock().expect("session mutex");
+            let removed = g.queued_prompts.remove(index);
+            let prompts = g.queued_prompts.iter().cloned().collect::<Vec<_>>();
+            (removed, prompts)
+        };
+        if removed.is_some() {
+            let _ = self.events_tx.send(RuntimeEvent::QueueUpdated {
+                session_id: self.session_id.clone(),
+                queued_prompts: prompts,
+            });
+        }
+        removed
+    }
+
+    pub fn clear_queued_prompts(&self) {
+        {
+            let mut g = self.inner.lock().expect("session mutex");
+            if g.queued_prompts.is_empty() {
+                return;
+            }
+            g.queued_prompts.clear();
+        }
+        let _ = self.events_tx.send(RuntimeEvent::QueueUpdated {
+            session_id: self.session_id.clone(),
+            queued_prompts: Vec::new(),
+        });
     }
 
     pub fn cancel_active_turn(&self) -> bool {
@@ -578,12 +834,47 @@ impl RuntimeSession {
 
         let final_status;
         let final_phase;
+        let mapped_result = match turn_result {
+            Ok(text) => Ok(text),
+            Err(pe) => {
+                let msg = pe.to_string();
+                if !cancelled {
+                    if let Some(cls) = pe.classified_detail() {
+                        let _ = self.events_tx.send(RuntimeEvent::ProviderFailure {
+                            session_id: self.session_id.clone(),
+                            category: cls.category.label().to_string(),
+                            status: cls.status,
+                            message: cls.message.clone(),
+                            hint: cls.hint.clone(),
+                            retryable: cls.retryable,
+                            raw_detail: cls.raw_detail.clone(),
+                            recovery_actions: cls.recovery_actions.clone(),
+                        });
+                    } else {
+                        let _ = self.events_tx.send(RuntimeEvent::ProviderFailure {
+                            session_id: self.session_id.clone(),
+                            category: "Provider error".into(),
+                            status: None,
+                            message: msg.clone(),
+                            hint: None,
+                            retryable: false,
+                            raw_detail: Some(msg.clone()),
+                            recovery_actions: vec![
+                                "/model (verify or switch model)".into(),
+                                "/provider (check provider configuration)".into(),
+                            ],
+                        });
+                    }
+                }
+                Err(msg)
+            }
+        };
         {
             let mut g = self.inner.lock().expect("session mutex");
             g.active_turn_id = None;
             g.active_turn_cancel = None;
             g.last_turn_duration_ms = Some(duration_ms);
-            match &turn_result {
+            match &mapped_result {
                 Ok(_) => {
                     g.status = RuntimeSessionStatus::Idle;
                     g.phase = if cancelled {
@@ -631,7 +922,7 @@ impl RuntimeSession {
             cancelled,
         });
 
-        turn_result
+        mapped_result
     }
 
     async fn run_turn_loop(
@@ -641,13 +932,13 @@ impl RuntimeSession {
         reasoning: soteria_providers::Reasoning,
         turn_id: &str,
         cancel: CancellationToken,
-    ) -> Result<String, String> {
+    ) -> Result<String, ProviderError> {
         let mut final_text = String::new();
         let mut loop_guard = ToolFailureLoopGuard::from_env();
 
         for _step in 0..24 {
             if cancel.is_cancelled() {
-                return Err("Request cancelled".into());
+                return Err(ProviderError::Cancelled);
             }
 
             if self.context_usage().should_auto_compact {
@@ -671,7 +962,7 @@ impl RuntimeSession {
                 reasoning,
             };
 
-            let (chunk_tx, mut chunk_rx) = mpsc::channel::<StreamChunk>(128);
+            let (chunk_tx, mut chunk_rx) = mpsc::channel::<StreamChunk>(256);
             let provider_name = provider.kind().display_name().to_string();
             let step_provider = provider.clone();
             let sched_fut = self.scheduler.execute(
@@ -686,57 +977,91 @@ impl RuntimeSession {
                     }
                 },
             );
+            tokio::pin!(sched_fut);
 
+            let mut step_thinking = String::new();
             let mut step_text = String::new();
             let mut tool_calls = Vec::new();
-            let mut saw_first_delta = false;
+            let mut saw_thinking = false;
+            let mut saw_text = false;
+            let mut sched_res: Option<
+                Result<Result<(), ProviderError>, crate::scheduler::SchedulerError>,
+            > = None;
+            let mut stream_closed = false;
 
-            let (res, (collected_text, collected_tools)) = tokio::join!(sched_fut, async {
-                while let Some(chunk) = chunk_rx.recv().await {
-                    match chunk {
-                        StreamChunk::ThinkingDelta(d) => {
-                            if !saw_first_delta {
-                                saw_first_delta = true;
-                                self.set_phase(ExecutionPhase::Reasoning, None);
+            while !stream_closed || sched_res.is_none() {
+                tokio::select! {
+                    _ = cancel.cancelled() => {
+                        return Err(ProviderError::Cancelled);
+                    }
+                    res = &mut sched_fut, if sched_res.is_none() => {
+                        let failed = !matches!(res, Ok(Ok(())));
+                        sched_res = Some(res);
+                        if failed {
+                            break;
+                        }
+                    }
+                    maybe_chunk = chunk_rx.recv(), if !stream_closed => {
+                        match maybe_chunk {
+                            Some(chunk) => match chunk {
+                                StreamChunk::ThinkingDelta(d) => {
+                                    if !saw_thinking && !saw_text {
+                                        saw_thinking = true;
+                                        self.set_phase(ExecutionPhase::Reasoning, None);
+                                    }
+                                    step_thinking.push_str(&d);
+                                    let _ = self.events_tx.send(RuntimeEvent::StreamDelta {
+                                        session_id: self.session_id.clone(),
+                                        turn_id: turn_id.to_string(),
+                                        delta_type: StreamDeltaKind::Thinking,
+                                        delta: d,
+                                    });
+                                }
+                                StreamChunk::TextDelta(d) => {
+                                    if !saw_text {
+                                        saw_text = true;
+                                        self.set_phase(ExecutionPhase::Generation, None);
+                                    }
+                                    step_text.push_str(&d);
+                                    let _ = self.events_tx.send(RuntimeEvent::StreamDelta {
+                                        session_id: self.session_id.clone(),
+                                        turn_id: turn_id.to_string(),
+                                        delta_type: StreamDeltaKind::Text,
+                                        delta: d,
+                                    });
+                                }
+                                StreamChunk::ToolInputDelta { delta, .. } => {
+                                    let _ = self.events_tx.send(RuntimeEvent::StreamDelta {
+                                        session_id: self.session_id.clone(),
+                                        turn_id: turn_id.to_string(),
+                                        delta_type: StreamDeltaKind::ToolInput,
+                                        delta,
+                                    });
+                                }
+                                StreamChunk::ToolCall(tc) => {
+                                    tool_calls.push(tc);
+                                }
+                                StreamChunk::Usage(u) => {
+                                    let mut g = self.inner.lock().expect("session mutex");
+                                    g.last_usage = Some(u);
+                                }
+                                StreamChunk::Done { .. } => {}
+                            },
+                            None => {
+                                stream_closed = true;
                             }
-                            let _ = self.events_tx.send(RuntimeEvent::StreamDelta {
-                                session_id: self.session_id.clone(),
-                                turn_id: turn_id.to_string(),
-                                delta_type: StreamDeltaKind::Thinking,
-                                delta: d,
-                            });
                         }
-                        StreamChunk::TextDelta(d) => {
-                            if !saw_first_delta {
-                                saw_first_delta = true;
-                                self.set_phase(ExecutionPhase::Generation, None);
-                            }
-                            step_text.push_str(&d);
-                            let _ = self.events_tx.send(RuntimeEvent::StreamDelta {
-                                session_id: self.session_id.clone(),
-                                turn_id: turn_id.to_string(),
-                                delta_type: StreamDeltaKind::Text,
-                                delta: d,
-                            });
-                        }
-                        StreamChunk::ToolCall(tc) => {
-                            tool_calls.push(tc);
-                        }
-                        StreamChunk::Usage(u) => {
-                            let mut g = self.inner.lock().expect("session mutex");
-                            g.last_usage = Some(u);
-                        }
-                        StreamChunk::Done { .. } => {}
                     }
                 }
-                (step_text, tool_calls)
-            });
-
-            match res {
-                Ok(Ok(())) => {}
-                Ok(Err(pe)) => return Err(pe.to_string()),
-                Err(se) => return Err(se.to_string()),
             }
+
+            match sched_res.expect("scheduler result settled") {
+                Ok(Ok(())) => {}
+                Ok(Err(pe)) => return Err(pe),
+                Err(se) => return Err(ProviderError::Transport(se.to_string())),
+            }
+            let collected_text = step_text;
+            let collected_tools = tool_calls;
 
             {
                 let mut g = self.inner.lock().expect("session mutex");
@@ -748,6 +1073,15 @@ impl RuntimeSession {
                     },
                     tool_calls: collected_tools.clone(),
                 });
+            }
+            if !step_thinking.is_empty() {
+                let _ = self.storage.append_message(
+                    &self.session_id,
+                    &Uuid::new_v4().to_string(),
+                    "thinking",
+                    &step_thinking,
+                    None,
+                );
             }
             if !collected_text.is_empty() {
                 final_text = collected_text.clone();
@@ -772,7 +1106,7 @@ impl RuntimeSession {
             let mut step_outcomes: Vec<(String, serde_json::Value, String, bool)> = Vec::new();
             for tc in collected_tools {
                 if cancel.is_cancelled() {
-                    return Err("Request cancelled".into());
+                    return Err(ProviderError::Cancelled);
                 }
 
                 self.emit_semantic(SemanticEvent::ToolStarted {
@@ -840,7 +1174,7 @@ impl RuntimeSession {
                             let choice = tokio::select! {
                                 _ = cancel.cancelled() => {
                                     self.resolve_permission(&req_id, ApprovalChoice::Deny);
-                                    return Err("Cancelled while awaiting permission".into());
+                                    return Err(ProviderError::Cancelled);
                                 }
                                 c = rx => c.unwrap_or(ApprovalChoice::Deny),
                             };
@@ -874,17 +1208,24 @@ impl RuntimeSession {
                                     tool_name: Some(tool.name().to_string()),
                                     summary: Some(res.summary.clone()),
                                 });
-                                if tool.name() == "Edit"
+                                if let Some(diff) = res.file_diff
                                     && let Some(p) = target
                                 {
+                                    let rel_or_disp = p
+                                        .strip_prefix(&self.cwd)
+                                        .unwrap_or(&p)
+                                        .display()
+                                        .to_string();
                                     self.emit_semantic(SemanticEvent::FileChanged {
                                         change: FileChangeRecord {
-                                            path: p.display().to_string(),
-                                            operation: FileOperation::Edit,
-                                            insertions: Some(1),
-                                            deletions: Some(1),
+                                            path: rel_or_disp,
+                                            operation: diff.operation,
+                                            insertions: Some(diff.insertions),
+                                            deletions: Some(diff.deletions),
                                             tool_use_id: Some(tc.id.clone()),
                                             timestamp: Utc::now().to_rfc3339(),
+                                            diff_text: Some(diff.unified_diff),
+                                            summary: Some(res.summary.clone()),
                                         },
                                     });
                                 }
@@ -921,6 +1262,20 @@ impl RuntimeSession {
                 let tc_args = tc.arguments.clone();
                 let tc_name = tc.name.clone();
                 let tc_out = tool_output.clone();
+                let tool_record = serde_json::json!({
+                    "tool_use_id": tc.id,
+                    "tool_name": tc_name,
+                    "arguments": tc_args,
+                    "is_error": is_error,
+                    "output": tc_out,
+                });
+                let _ = self.storage.append_message(
+                    &self.session_id,
+                    &Uuid::new_v4().to_string(),
+                    "tool",
+                    &tool_record.to_string(),
+                    None,
+                );
                 {
                     let mut g = self.inner.lock().expect("session mutex");
                     g.messages.push(ProviderMessage::Tool {
@@ -952,7 +1307,7 @@ impl RuntimeSession {
                 })
                 .collect();
             if let LoopGuardDecision::Tripped { message, .. } = loop_guard.record_step(&borrowed) {
-                return Err(message);
+                return Err(ProviderError::Protocol(message));
             }
         }
 
@@ -1118,6 +1473,7 @@ impl AgentSessionRuntime {
                 last_usage: None,
                 trust_policy: WorkspaceTrustPolicy::new(cwd_path.clone(), trust_mode),
                 messages: Vec::new(),
+                queued_prompts: VecDeque::new(),
                 pending_approvals: HashMap::new(),
                 compact_breaker: AutoCompactCircuitBreaker::default(),
             })),
@@ -1274,6 +1630,7 @@ impl AgentSessionRuntime {
                 last_usage: None,
                 trust_policy: WorkspaceTrustPolicy::new(cwd_path.clone(), trust_mode),
                 messages: restored,
+                queued_prompts: VecDeque::new(),
                 pending_approvals: HashMap::new(),
                 compact_breaker: AutoCompactCircuitBreaker::default(),
             })),

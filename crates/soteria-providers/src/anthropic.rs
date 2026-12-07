@@ -2,6 +2,7 @@
 
 use crate::error_classify::{classify_http_failure, classify_network_error, compute_retry_delay};
 use crate::sanitize::normalize_tool_arguments;
+use crate::sse::{SseLineBuffer, next_chunk_with_timeout};
 use crate::types::{
     ProviderAdapter, ProviderChatRequest, ProviderError, ProviderKind, ProviderMessage,
     ResolvedProviderConfig, StreamChunk, TokenUsage, ToolCallItem,
@@ -133,6 +134,8 @@ impl AnthropicAdapter {
                 .collect();
             payload["tools"] = json!(tools);
         }
+        crate::ReasoningCapability::for_model(self.kind(), self.endpoint(), &req.model)
+            .apply_anthropic(req.reasoning, &mut payload);
         payload
     }
 }
@@ -153,6 +156,16 @@ impl ProviderAdapter for AnthropicAdapter {
 
     async fn list_models(&self) -> Result<Vec<String>, ProviderError> {
         crate::discover_models(&ResolvedProviderConfig {
+            kind: self.kind(),
+            model: self.model.clone(),
+            base_url: Some(self.base_url.clone()),
+            api_key: Some(self.api_key.clone()),
+        })
+        .await
+    }
+
+    async fn list_model_catalog(&self) -> Result<Vec<crate::DiscoveredModel>, ProviderError> {
+        crate::discover_model_catalog(&ResolvedProviderConfig {
             kind: self.kind(),
             model: self.model.clone(),
             base_url: Some(self.base_url.clone()),
@@ -226,138 +239,149 @@ impl ProviderAdapter for AnthropicAdapter {
         }
 
         let mut response = response_opt.expect("success response");
-        let mut line_buf = String::new();
+        let mut line_buf = SseLineBuffer::new();
         let mut tool_acc: BTreeMap<usize, AnthropicToolAcc> = BTreeMap::new();
         let mut usage = TokenUsage::default();
         let mut finish_reason = String::from("end_turn");
 
-        loop {
-            let chunk = tokio::select! {
-                _ = cancel.cancelled() => return Err(ProviderError::Cancelled),
-                c = response.chunk() => c,
+        let process_line = async |line: &str,
+                                  tool_acc: &mut BTreeMap<usize, AnthropicToolAcc>,
+                                  usage: &mut TokenUsage,
+                                  finish_reason: &mut String|
+               -> Result<(), ProviderError> {
+            let Some(data) = line.strip_prefix("data:") else {
+                return Ok(());
             };
+            let trimmed = data.trim();
+            if trimmed.is_empty() || trimmed == "[DONE]" {
+                return Ok(());
+            }
+            let val: Value = serde_json::from_str(trimmed)
+                .map_err(|e| ProviderError::Protocol(format!("{e}: {trimmed}")))?;
 
-            match chunk {
-                Ok(None) => break,
-                Err(e) => return Err(ProviderError::Transport(e.to_string())),
-                Ok(Some(bytes)) => {
-                    line_buf.push_str(&String::from_utf8_lossy(&bytes));
-                    while let Some(pos) = line_buf.find('\n') {
-                        let line = line_buf[..pos].trim_end_matches('\r').to_string();
-                        line_buf.drain(..=pos);
-                        let Some(data) = line.strip_prefix("data:") else {
-                            continue;
-                        };
-                        let trimmed = data.trim();
-                        if trimmed.is_empty() || trimmed == "[DONE]" {
-                            continue;
-                        }
-                        let val: Value = serde_json::from_str(trimmed)
-                            .map_err(|e| ProviderError::Protocol(format!("{e}: {trimmed}")))?;
-
-                        let ev_type = val.get("type").and_then(|v| v.as_str()).unwrap_or("");
-                        match ev_type {
-                            "message_start" => {
-                                if let Some(u) = val.get("message").and_then(|m| m.get("usage")) {
-                                    usage.input_tokens =
-                                        u.get("input_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
-                                    usage.cache_read_input_tokens = u
-                                        .get("cache_read_input_tokens")
-                                        .and_then(|v| v.as_u64())
-                                        .unwrap_or(0);
-                                    usage.cache_creation_input_tokens = u
-                                        .get("cache_creation_input_tokens")
-                                        .and_then(|v| v.as_u64())
-                                        .unwrap_or(0);
+            let ev_type = val.get("type").and_then(|v| v.as_str()).unwrap_or("");
+            match ev_type {
+                "message_start" => {
+                    if let Some(u) = val.get("message").and_then(|m| m.get("usage")) {
+                        usage.input_tokens =
+                            u.get("input_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
+                        usage.cache_read_input_tokens = u
+                            .get("cache_read_input_tokens")
+                            .and_then(|v| v.as_u64())
+                            .unwrap_or(0);
+                        usage.cache_creation_input_tokens = u
+                            .get("cache_creation_input_tokens")
+                            .and_then(|v| v.as_u64())
+                            .unwrap_or(0);
+                    }
+                }
+                "content_block_start" => {
+                    let idx = val.get("index").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+                    if let Some(cb) = val.get("content_block")
+                        && cb.get("type").and_then(|v| v.as_str()) == Some("tool_use")
+                    {
+                        let entry = tool_acc.entry(idx).or_default();
+                        entry.id = cb
+                            .get("id")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        entry.name = cb
+                            .get("name")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                    }
+                }
+                "content_block_delta" => {
+                    let idx = val.get("index").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+                    if let Some(delta) = val.get("delta") {
+                        match delta.get("type").and_then(|v| v.as_str()) {
+                            Some("text_delta") => {
+                                if let Some(txt) = delta.get("text").and_then(|v| v.as_str())
+                                    && !txt.is_empty()
+                                {
+                                    let _ = tx.send(StreamChunk::TextDelta(txt.to_string())).await;
                                 }
                             }
-                            "content_block_start" => {
-                                let idx =
-                                    val.get("index").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
-                                if let Some(cb) = val.get("content_block")
-                                    && cb.get("type").and_then(|v| v.as_str()) == Some("tool_use")
+                            Some("thinking_delta") => {
+                                if let Some(th) = delta.get("thinking").and_then(|v| v.as_str())
+                                    && !th.is_empty()
+                                {
+                                    let _ =
+                                        tx.send(StreamChunk::ThinkingDelta(th.to_string())).await;
+                                }
+                            }
+                            Some("input_json_delta") => {
+                                if let Some(part) =
+                                    delta.get("partial_json").and_then(|v| v.as_str())
                                 {
                                     let entry = tool_acc.entry(idx).or_default();
-                                    entry.id = cb
-                                        .get("id")
-                                        .and_then(|v| v.as_str())
-                                        .unwrap_or("")
-                                        .to_string();
-                                    entry.name = cb
-                                        .get("name")
-                                        .and_then(|v| v.as_str())
-                                        .unwrap_or("")
-                                        .to_string();
-                                }
-                            }
-                            "content_block_delta" => {
-                                let idx =
-                                    val.get("index").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
-                                if let Some(delta) = val.get("delta") {
-                                    match delta.get("type").and_then(|v| v.as_str()) {
-                                        Some("text_delta") => {
-                                            if let Some(txt) =
-                                                delta.get("text").and_then(|v| v.as_str())
-                                                && !txt.is_empty()
-                                            {
-                                                let _ = tx
-                                                    .send(StreamChunk::TextDelta(txt.to_string()))
-                                                    .await;
-                                            }
-                                        }
-                                        Some("thinking_delta") => {
-                                            if let Some(th) =
-                                                delta.get("thinking").and_then(|v| v.as_str())
-                                                && !th.is_empty()
-                                            {
-                                                let _ = tx
-                                                    .send(StreamChunk::ThinkingDelta(
-                                                        th.to_string(),
-                                                    ))
-                                                    .await;
-                                            }
-                                        }
-                                        Some("input_json_delta") => {
-                                            if let Some(part) =
-                                                delta.get("partial_json").and_then(|v| v.as_str())
-                                            {
-                                                tool_acc
-                                                    .entry(idx)
-                                                    .or_default()
-                                                    .input_json
-                                                    .push_str(part);
-                                            }
-                                        }
-                                        _ => {}
+                                    entry.input_json.push_str(part);
+                                    if !part.is_empty() {
+                                        let _ = tx
+                                            .send(StreamChunk::ToolInputDelta {
+                                                index: idx,
+                                                id: if entry.id.is_empty() {
+                                                    None
+                                                } else {
+                                                    Some(entry.id.clone())
+                                                },
+                                                name: if entry.name.is_empty() {
+                                                    None
+                                                } else {
+                                                    Some(entry.name.clone())
+                                                },
+                                                delta: part.to_string(),
+                                            })
+                                            .await;
                                     }
                                 }
                             }
-                            "message_delta" => {
-                                if let Some(sr) = val
-                                    .get("delta")
-                                    .and_then(|d| d.get("stop_reason"))
-                                    .and_then(|v| v.as_str())
-                                {
-                                    finish_reason = sr.to_string();
-                                }
-                                if let Some(out_tok) = val
-                                    .get("usage")
-                                    .and_then(|u| u.get("output_tokens"))
-                                    .and_then(|v| v.as_u64())
-                                {
-                                    usage.output_tokens = out_tok;
-                                }
-                            }
-                            "error" => {
-                                let msg = val
-                                    .get("error")
-                                    .and_then(|e| e.get("message"))
-                                    .and_then(|v| v.as_str())
-                                    .unwrap_or("Anthropic stream error");
-                                return Err(ProviderError::Protocol(msg.to_string()));
-                            }
                             _ => {}
                         }
+                    }
+                }
+                "message_delta" => {
+                    if let Some(sr) = val
+                        .get("delta")
+                        .and_then(|d| d.get("stop_reason"))
+                        .and_then(|v| v.as_str())
+                    {
+                        *finish_reason = sr.to_string();
+                    }
+                    if let Some(out_tok) = val
+                        .get("usage")
+                        .and_then(|u| u.get("output_tokens"))
+                        .and_then(|v| v.as_u64())
+                    {
+                        usage.output_tokens = out_tok;
+                    }
+                }
+                "error" => {
+                    let msg = val
+                        .get("error")
+                        .and_then(|e| e.get("message"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("Anthropic stream error");
+                    return Err(ProviderError::Protocol(msg.to_string()));
+                }
+                _ => {}
+            }
+            Ok(())
+        };
+
+        loop {
+            match next_chunk_with_timeout(&mut response, &cancel).await? {
+                None => {
+                    if let Some(tail) = line_buf.flush_tail() {
+                        process_line(&tail, &mut tool_acc, &mut usage, &mut finish_reason).await?;
+                    }
+                    break;
+                }
+                Some(bytes) => {
+                    for line in line_buf.push_bytes(&bytes) {
+                        process_line(&line, &mut tool_acc, &mut usage, &mut finish_reason).await?;
                     }
                 }
             }

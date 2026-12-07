@@ -339,6 +339,10 @@ pub struct FileChangeRecord {
     pub deletions: Option<usize>,
     pub tool_use_id: Option<String>,
     pub timestamp: String,
+    #[serde(default)]
+    pub diff_text: Option<String>,
+    #[serde(default)]
+    pub summary: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

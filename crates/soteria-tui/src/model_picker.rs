@@ -1,25 +1,51 @@
-use crate::app::{AppStateSnapshot, HitRegions, ModalState, TranscriptItem};
+//! Searchable, metadata-aware model selector distinguishing chat vs specialized models
+//! and exposing truthful reasoning support status.
+
+use crate::app::{AppStateSnapshot, HitRegions, ModalState, ModelDiscoveryOutcome, TranscriptItem};
 use crate::overlays::overlay_frame;
 use crate::theme::RatatuiTheme;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use ratatui::{Frame, layout::Rect, text::Line, widgets::Paragraph};
+use ratatui::{
+    Frame,
+    layout::{Constraint, Direction, Layout, Rect},
+    style::{Modifier, Style},
+    text::{Line, Span, Text},
+    widgets::Paragraph,
+};
+use soteria_providers::{DiscoveredModel, ModelCategory, ReasoningSupportStatus};
 use soteria_runtime::RuntimeSession;
 
 #[derive(Clone, Debug, Default)]
 pub struct ModelPicker {
-    pub models: Vec<String>,
+    pub models: Vec<DiscoveredModel>,
     pub query: String,
     pub selected: usize,
     pub status: String,
+    pub category_filter: Option<ModelCategory>,
 }
 
 impl ModelPicker {
-    fn matches(&self) -> Vec<&String> {
+    fn matches(&self) -> Vec<&DiscoveredModel> {
         let query = self.query.to_lowercase();
         self.models
             .iter()
-            .filter(|model| model.to_lowercase().contains(&query))
+            .filter(|m| {
+                self.category_filter.is_none_or(|cat| m.category == cat)
+                    && (query.is_empty()
+                        || m.id.to_lowercase().contains(&query)
+                        || m.category.label().contains(&query))
+            })
             .collect()
+    }
+
+    pub fn cycle_category_filter(&mut self) {
+        self.category_filter = match self.category_filter {
+            None => Some(ModelCategory::Chat),
+            Some(ModelCategory::Chat) => Some(ModelCategory::Embedding),
+            Some(ModelCategory::Embedding) => Some(ModelCategory::Unknown),
+            Some(_) => None,
+        };
+        self.selected = 0;
     }
 }
 
@@ -32,9 +58,9 @@ pub fn refresh(state: &mut AppStateSnapshot, session: &RuntimeSession) {
         status: "Loading provider catalog…".into(),
         ..Default::default()
     });
-    state.model_discovery = Some(tokio::spawn(
-        async move { session.available_models().await },
-    ));
+    state.model_discovery = Some(tokio::spawn(async move {
+        ModelDiscoveryOutcome::Catalog(session.available_model_catalog().await)
+    }));
 }
 
 pub fn activate(state: &mut AppStateSnapshot, session: &RuntimeSession, model: &str) {
@@ -42,6 +68,7 @@ pub fn activate(state: &mut AppStateSnapshot, session: &RuntimeSession, model: &
         Ok(model) => {
             state.model_label = Some(model.clone());
             state.reasoning = session.reasoning_capability();
+            state.reasoning_status = session.reasoning_support_status();
             state.last_tokens = None;
             state.transcript.push(TranscriptItem::SystemNotice {
                 text: format!("Selected model {model}"),
@@ -66,8 +93,11 @@ pub fn key(state: &mut AppStateSnapshot, session: &RuntimeSession, key: KeyEvent
         KeyCode::Char('r') if key.modifiers.contains(KeyModifiers::CONTROL) => {
             refresh(state, session)
         }
+        KeyCode::Tab => picker.cycle_category_filter(),
         KeyCode::Down if count > 0 => picker.selected = (picker.selected + 1) % count,
         KeyCode::Up if count > 0 => picker.selected = (picker.selected + count - 1) % count,
+        KeyCode::PageDown if count > 0 => picker.selected = (picker.selected + 8).min(count - 1),
+        KeyCode::PageUp if count > 0 => picker.selected = picker.selected.saturating_sub(8),
         KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
             picker.query.push(c);
             picker.selected = 0;
@@ -77,8 +107,11 @@ pub fn key(state: &mut AppStateSnapshot, session: &RuntimeSession, key: KeyEvent
             picker.selected = 0;
         }
         KeyCode::Enter => {
-            if let Some(model) = picker.matches().get(picker.selected).map(|m| (*m).clone()) {
+            if let Some(model) = picker.matches().get(picker.selected).map(|m| m.id.clone()) {
                 activate(state, session, &model);
+            } else if !picker.query.trim().is_empty() {
+                let custom = picker.query.trim().to_string();
+                activate(state, session, &custom);
             }
         }
         _ => {}
@@ -93,40 +126,170 @@ pub fn render(
     theme: &RatatuiTheme,
     hits: &mut HitRegions,
 ) {
-    let inner = overlay_frame(frame, area, "Select model", 84, 20, theme);
-    let models = picker.matches();
-    let mut lines = vec![
-        Line::from(format!(
-            "{}   Current: {}",
-            state.provider_label.as_deref().unwrap_or("Provider"),
-            state.model_label.as_deref().unwrap_or("none")
+    let inner = overlay_frame(frame, area, "Model Catalog (/model)", 110, 32, theme);
+    let rows = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(4),
+            Constraint::Min(4),
+            Constraint::Length(1),
+        ])
+        .split(inner);
+
+    let provider_name = state.provider_label.as_deref().unwrap_or("unconfigured");
+    let active_model = state.model_label.as_deref().unwrap_or("none");
+    let filter_badge = picker.category_filter.map(|c| c.label()).unwrap_or("all");
+
+    let header_lines = vec![
+        Line::from(vec![
+            Span::styled(
+                "Provider: ",
+                Style::default().bg(theme.surface).fg(theme.muted),
+            ),
+            Span::styled(
+                provider_name.to_string(),
+                Style::default()
+                    .bg(theme.surface)
+                    .fg(theme.accent)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                "   Active: ",
+                Style::default().bg(theme.surface).fg(theme.muted),
+            ),
+            Span::styled(
+                active_model.to_string(),
+                Style::default()
+                    .bg(theme.surface)
+                    .fg(theme.success)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ]),
+        Line::from(vec![
+            Span::styled(
+                "Search: ",
+                Style::default().bg(theme.surface).fg(theme.muted),
+            ),
+            Span::styled(
+                if picker.query.is_empty() {
+                    "(type model id or category…)"
+                } else {
+                    picker.query.as_str()
+                },
+                Style::default()
+                    .bg(theme.surface)
+                    .fg(if picker.query.is_empty() {
+                        theme.muted
+                    } else {
+                        theme.fg
+                    }),
+            ),
+            Span::styled(
+                format!("   [Tab filter: {filter_badge}]"),
+                Style::default().bg(theme.surface).fg(theme.accent),
+            ),
+        ]),
+        Line::from(Span::styled(
+            picker.status.clone(),
+            Style::default().bg(theme.surface).fg(theme.muted),
         )),
-        Line::from(format!("Filter: {}", picker.query)),
-        Line::from(picker.status.clone()),
+        Line::from(Span::styled(
+            "─".repeat(rows[0].width as usize),
+            Style::default().bg(theme.surface).fg(theme.border),
+        )),
     ];
-    let height = usize::from(inner.height.saturating_sub(4));
+    frame.render_widget(
+        Paragraph::new(Text::from(header_lines)).style(theme.surface_style()),
+        rows[0],
+    );
+
+    let models = picker.matches();
+    let height = usize::from(rows[1].height).max(1);
     let start = (picker.selected + 1).saturating_sub(height);
+    let mut list_lines = Vec::new();
+    let id_col_w = rows[1].width.saturating_sub(32).max(16) as usize;
+
     for (idx, model) in models.iter().enumerate().skip(start).take(height) {
         let sel = idx == picker.selected;
-        hits.modal_buttons.push((
-            Rect::new(inner.x, inner.y + lines.len() as u16, inner.width, 1),
-            idx,
-        ));
-        lines.push(
-            Line::from(format!("{} {model}", if sel { "›" } else { " " })).style(if sel {
-                ratatui::style::Style::default()
-                    .bg(theme.selection)
-                    .fg(theme.fg)
-            } else {
-                theme.surface_style()
-            }),
-        );
+        let is_active = state.model_label.as_deref() == Some(model.id.as_str());
+        let bg = if sel { theme.selection } else { theme.surface };
+        let marker = if is_active {
+            "●"
+        } else if sel {
+            "›"
+        } else {
+            " "
+        };
+        let cat_col = match model.category {
+            ModelCategory::Chat => theme.success,
+            ModelCategory::Embedding | ModelCategory::Rerank => theme.warning,
+            ModelCategory::Unknown => theme.muted,
+            _ => theme.accent,
+        };
+        let reason_txt = match model.reasoning_support {
+            ReasoningSupportStatus::Supported => "reasoning:yes",
+            ReasoningSupportStatus::Unsupported => "reasoning:no",
+            ReasoningSupportStatus::ProviderControlled => "reasoning:provider",
+            ReasoningSupportStatus::Unknown => "reasoning:unknown",
+        };
+        let reason_col = match model.reasoning_support {
+            ReasoningSupportStatus::Supported => theme.success,
+            ReasoningSupportStatus::Unsupported => theme.muted,
+            _ => theme.warning,
+        };
+
+        let row_y = rows[1].y + list_lines.len() as u16;
+        hits.modal_buttons
+            .push((Rect::new(rows[1].x, row_y, rows[1].width, 1), idx));
+
+        let truncated_id = crate::render::truncate_chars(&model.id, id_col_w);
+        list_lines.push(Line::from(vec![
+            Span::styled(
+                format!("{marker} "),
+                Style::default().bg(bg).fg(if is_active {
+                    theme.success
+                } else {
+                    theme.accent
+                }),
+            ),
+            Span::styled(
+                format!("{truncated_id:<id_col_w$}"),
+                Style::default().bg(bg).fg(theme.fg),
+            ),
+            Span::styled(
+                format!(" {:<7}", model.category.label()),
+                Style::default().bg(bg).fg(cat_col),
+            ),
+            Span::styled(
+                format!(" {reason_txt:<18}"),
+                Style::default().bg(bg).fg(reason_col),
+            ),
+        ]));
     }
-    if models.is_empty() && !picker.models.is_empty() {
-        lines.push(Line::from("No matching models"));
+
+    if models.is_empty() {
+        let msg = if picker.models.is_empty() {
+            "No models loaded yet."
+        } else if !picker.query.trim().is_empty() {
+            "No catalog match — press Enter to select typed custom model ID."
+        } else {
+            "No matching models in this filter (Tab to switch filter)."
+        };
+        list_lines.push(Line::from(Span::styled(
+            msg,
+            Style::default().bg(theme.surface).fg(theme.muted),
+        )));
     }
-    lines.push(Line::from(
-        "↑↓ select · Enter apply · Ctrl+R refresh · Esc close",
-    ));
-    frame.render_widget(Paragraph::new(lines).style(theme.surface_style()), inner);
+    frame.render_widget(
+        Paragraph::new(Text::from(list_lines)).style(theme.surface_style()),
+        rows[1],
+    );
+
+    frame.render_widget(
+        Paragraph::new(
+            "↑↓ select · Tab category · Enter apply/custom · Ctrl+R refresh · Esc close",
+        )
+        .style(Style::default().bg(theme.surface).fg(theme.muted)),
+        rows[2],
+    );
 }

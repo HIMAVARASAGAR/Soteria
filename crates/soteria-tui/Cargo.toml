@@ -7,6 +7,7 @@ license.workspace = true
 [dependencies]
 crossterm = { workspace = true }
 futures = { workspace = true }
+pulldown-cmark = { workspace = true }
 ratatui = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -17,7 +18,9 @@ soteria-runtime = { workspace = true }
 soteria-security = { workspace = true }
 soteria-storage = { workspace = true }
 soteria-workbench = { workspace = true }
+syntect = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
+unicode-segmentation = { workspace = true }
 unicode-width = { workspace = true }

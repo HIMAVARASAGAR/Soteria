@@ -2,6 +2,7 @@
 
 pub mod commands;
 pub mod compact;
+pub mod export;
 pub mod loop_guard;
 pub mod mcp;
 pub mod orchestrator;
