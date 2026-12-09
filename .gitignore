@@ -8,3 +8,30 @@
 *.db-wal
 *.db-shm
 .env
+
+# Environment and credentials
+.env.*
+!.env.example
+!.env.template
+*.pem
+*.key
+*.p12
+*.pfx
+credentials.json
+secrets.json
+tokens.json
+
+# Session exports and logs
+soteria-transcript-*.md
+*.log
+
+# Python caches
+__pycache__/
+*.pyc
+
+# Temporary ComputerUse artifacts
+soteria-preview-*.png
+.soteria-preview-*.png
+
+# Local landing page test
+/index.html

@@ -347,6 +347,9 @@ pub trait ComputerEnvironment: Send + Sync {
     async fn frontmost_app(&self) -> Option<String> {
         None
     }
+    fn is_read_only(&self) -> bool {
+        false
+    }
     async fn ax_read_page(&self, _max_chars: usize) -> Option<String> {
         None
     }
@@ -480,8 +483,8 @@ pub struct ComputerUseHostProbe {
 
 impl ComputerUseHostProbe {
     pub fn operational_hid_backend(&self) -> Option<&'static str> {
-        if self.native_quartz_hid_available {
-            Some("macOS CoreGraphics + System Events (native)")
+        if self.native_quartz_hid_available && self.accessibility_granted != Some(false) {
+            Some("macOS AX + CGEventPostToPid (background window-scoped)")
         } else if self.pyautogui_available {
             Some("python3 + pyautogui")
         } else {
@@ -612,8 +615,11 @@ impl Drop for CaptureFile {
     }
 }
 
-/// Read-only observation of a single application window. Workspace trust alone
-/// cannot confine arbitrary input sent to an already running host application.
+/// Window-scoped ComputerUse execution environment with strict target isolation:
+/// - Observation & `read_only` mode: window-scoped `/usr/sbin/screencapture -l <wid>` + `AXWebArea`/OCR.
+/// - Interactive mode: background `AXPress`/`AXSetValue` and process-scoped `CGEventPostToPid`
+///   without warping the user's physical cursor, touching global `kCGHIDEventTap`, or stealing focus.
+/// - Host `CodeAgent` arbitrary scripts remain strictly blocked to preserve outside-workspace boundaries.
 pub struct HostDesktopEnvironment {
     pub workspace_root: PathBuf,
     pub platform: String,
@@ -621,17 +627,29 @@ pub struct HostDesktopEnvironment {
     pub screen_height: u32,
     pub enable_code_agent: bool,
     pub prefer_background: bool,
+    pub read_only: bool,
     target_app: Mutex<Option<String>>,
+    window_id_filter: Mutex<Option<u32>>,
+    window_title_filter: Mutex<Option<String>>,
     target_window: Mutex<Option<crate::macos_native::TargetWindowInfo>>,
     last_capture_dims: Mutex<Option<(u32, u32)>>,
     last_capture_bounds: Mutex<Option<(f64, f64, f64, f64)>>,
+    last_norm_cursor: Mutex<Option<(f64, f64, bool)>>,
     preview_path: Mutex<Option<CaptureFile>>,
     hud: crate::macos_native::LiveOverlayHud,
 }
 
 impl HostDesktopEnvironment {
     pub fn probe(workspace_root: &Path, enable_code_agent: bool) -> Self {
-        Self::with_options(workspace_root, enable_code_agent, None, false)
+        Self::with_target_options(
+            workspace_root,
+            enable_code_agent,
+            None,
+            false,
+            true,
+            None,
+            None,
+        )
     }
 
     pub fn with_options(
@@ -639,6 +657,27 @@ impl HostDesktopEnvironment {
         enable_code_agent: bool,
         target_app: Option<String>,
         prefer_background: bool,
+    ) -> Self {
+        Self::with_target_options(
+            workspace_root,
+            enable_code_agent,
+            target_app,
+            prefer_background,
+            true,
+            None,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_target_options(
+        workspace_root: &Path,
+        enable_code_agent: bool,
+        target_app: Option<String>,
+        prefer_background: bool,
+        read_only: bool,
+        window_id_filter: Option<u32>,
+        window_title_filter: Option<String>,
     ) -> Self {
         let platform = match std::env::consts::OS {
             "macos" => "darwin",
@@ -654,26 +693,126 @@ impl HostDesktopEnvironment {
             screen_height,
             enable_code_agent,
             prefer_background,
+            read_only,
             target_app: Mutex::new(target_app),
+            window_id_filter: Mutex::new(window_id_filter),
+            window_title_filter: Mutex::new(window_title_filter),
             target_window: Mutex::new(None),
             last_capture_dims: Mutex::new(None),
             last_capture_bounds: Mutex::new(None),
+            last_norm_cursor: Mutex::new(None),
             preview_path: Mutex::new(None),
             hud: crate::macos_native::LiveOverlayHud::new(),
         }
     }
 
-    fn current_target_window(&self) -> Option<crate::macos_native::TargetWindowInfo> {
-        let app = self.target_app.lock().expect("target app").clone()?;
+    fn resolve_target_window(&self) -> Result<crate::macos_native::TargetWindowInfo, String> {
+        use crate::macos_native::WindowDiscoveryResult;
+        let app = self
+            .target_app
+            .lock()
+            .expect("target app")
+            .clone()
+            .ok_or_else(|| {
+                "Blocked: specify `target_app` (exact application name or 'agent-browser')."
+                    .to_string()
+            })?;
+        let isolate_ab = app.eq_ignore_ascii_case("agent-browser");
         let name = normalize_macos_app_name(&app);
-        let mut pinned = self.target_window.lock().expect("target window");
-        let win = crate::macos_native::find_window(
+        let pinned_wid = self
+            .target_window
+            .lock()
+            .expect("target window")
+            .as_ref()
+            .map(|w| w.window_id);
+        let id_filter = pinned_wid.or(*self.window_id_filter.lock().expect("wid filter"));
+        let title_filter = self
+            .window_title_filter
+            .lock()
+            .expect("title filter")
+            .clone();
+
+        let res = crate::macos_native::discover_windows(
             name,
-            app.eq_ignore_ascii_case("agent-browser"),
-            pinned.as_ref(),
-        )?;
-        *pinned = Some(win.clone());
-        Some(win)
+            isolate_ab,
+            id_filter,
+            title_filter.as_deref(),
+        );
+        // If a pinned window closed cleanly, fall back once to re-discovering with original filter.
+        let res = if pinned_wid.is_some() && !matches!(res, WindowDiscoveryResult::Found(_)) {
+            *self.target_window.lock().expect("target window") = None;
+            crate::macos_native::discover_windows(
+                name,
+                isolate_ab,
+                *self.window_id_filter.lock().expect("wid filter"),
+                title_filter.as_deref(),
+            )
+        } else {
+            res
+        };
+
+        match res {
+            WindowDiscoveryResult::Found(win) => {
+                *self.target_window.lock().expect("target window") = Some(win.clone());
+                Ok(win)
+            }
+            WindowDiscoveryResult::AppNotRunning { app, agent_browser } => {
+                if agent_browser {
+                    Err("Application 'agent-browser' (isolated AgentBrowser Chrome profile) is not running yet. Launch it or target an open browser window.".into())
+                } else {
+                    Err(format!(
+                        "Application `{app}` is not running (no matching regular process found)."
+                    ))
+                }
+            }
+            WindowDiscoveryResult::NoWindows { app, pids } => Err(format!(
+                "Application `{app}` IS running (pid={pids:?}), but has 0 capturable windows (no open or visible window on screen)."
+            )),
+            WindowDiscoveryResult::Ambiguous {
+                app,
+                windows,
+                filter_miss,
+            } => {
+                let listing: Vec<String> = windows
+                    .iter()
+                    .take(8)
+                    .map(|w| {
+                        format!(
+                            "[window_id={} title={:?} {}x{} onscreen={}]",
+                            w.window_id,
+                            w.title,
+                            w.width.round() as i32,
+                            w.height.round() as i32,
+                            w.on_screen
+                        )
+                    })
+                    .collect();
+                if filter_miss {
+                    Err(format!(
+                        "No window for `{app}` matched the specified window_id/window_title filter. Open windows: {}",
+                        listing.join(", ")
+                    ))
+                } else {
+                    Err(format!(
+                        "Application `{app}` IS running with {} matching open windows: {}. Re-call ComputerUse with `window_id` or `window_title` to select one window cleanly.",
+                        windows.len(),
+                        listing.join(", ")
+                    ))
+                }
+            }
+            WindowDiscoveryResult::Unsupported(reason) => Err(reason),
+        }
+    }
+
+    fn to_norm_cursor(&self, px: i32, py: i32) -> Option<(f64, f64)> {
+        let (cw, ch) = (*self.last_capture_dims.lock().expect("capture dims"))?;
+        if cw == 0 || ch == 0 {
+            return None;
+        }
+        Some((
+            (px as f64 / cw as f64).clamp(0.0, 1.0),
+            (py as f64 / ch as f64).clamp(0.0, 1.0),
+        ))
     }
 
     pub fn to_logical_point(&self, px: i32, py: i32) -> (i32, i32) {
@@ -723,14 +862,22 @@ impl ComputerEnvironment for HostDesktopEnvironment {
     fn code_controller_enabled(&self) -> bool {
         false
     }
+    fn is_read_only(&self) -> bool {
+        self.read_only
+    }
     async fn ax_read_page(&self, max_chars: usize) -> Option<String> {
-        let win = self.current_target_window()?;
+        let win = self.resolve_target_window().ok()?;
         crate::macos_native::read_ax_text(win.pid, win.window_id, max_chars)
             .map(|s| clean_observation(&s))
     }
     fn mode_summary(&self) -> String {
         let app = self.target_app.lock().expect("target app");
-        format!("{} · read only", app.as_deref().unwrap_or("No target"))
+        let name = app.as_deref().unwrap_or("No target");
+        if self.read_only {
+            format!("{name} · read-only observe")
+        } else {
+            format!("{name} · background AX/PID")
+        }
     }
     fn notify_hud(
         &self,
@@ -744,22 +891,28 @@ impl ComputerEnvironment for HostDesktopEnvironment {
         }
         let mode = self.mode_summary();
         let title = format!("{mode} · {step}/{max_steps}");
+        let norm = *self.last_norm_cursor.lock().expect("norm cursor");
         let p = self.preview_path.lock().expect("preview");
-        self.hud
-            .update(&title, detail, cursor, p.as_ref().map(|f| f.0.as_path()));
+        self.hud.update(
+            &title,
+            detail,
+            cursor,
+            norm,
+            p.as_ref().map(|f| f.0.as_path()),
+        );
     }
     fn close_hud(&self) {
         self.hud.close();
         self.preview_path.lock().expect("preview").take();
+        *self.last_norm_cursor.lock().expect("norm cursor") = None;
     }
     async fn capture_observation(&self) -> Result<Observation, String> {
-        let win = self
-            .current_target_window()
-            .ok_or("Blocked: no unambiguous window for the designated application")?;
-        // Capture and preview are private to this invocation, including concurrent runs.
+        let win = self.resolve_target_window()?;
+        // Capture and preview use an ordinary (non-dot) private filename inside workspace_root;
+        // macOS `screencapture` rejects hidden dot-prefixed filenames.
         let preview_file = self
             .workspace_root
-            .join(format!(".soteria-preview-{}.png", uuid::Uuid::new_v4()));
+            .join(format!("soteria-preview-{}.png", uuid::Uuid::new_v4()));
         let mut file = std::fs::File::options();
         file.write(true).create_new(true);
         #[cfg(unix)]
@@ -767,20 +920,62 @@ impl ComputerEnvironment for HostDesktopEnvironment {
             use std::os::unix::fs::OpenOptionsExt;
             file.mode(0o600);
         }
-        file.open(&preview_file).map_err(|e| e.to_string())?;
+        file.open(&preview_file).map_err(|e| {
+            format!(
+                "Failed to create preview capture file {}: {e}",
+                preview_file.display()
+            )
+        })?;
         let frame = CaptureFile(preview_file);
-        let status = Command::new("/usr/sbin/screencapture")
+        let output = Command::new("/usr/sbin/screencapture")
             .args(["-x", "-o", "-t", "png", "-l", &win.window_id.to_string()])
             .arg(&frame.0)
             .kill_on_drop(true)
-            .status()
+            .output()
             .await
-            .map_err(|e| e.to_string())?;
-        if !status.success() || self.current_target_window().is_none() {
-            return Err("Blocked: target window capture failed or the window closed".into());
+            .map_err(|e| {
+                format!(
+                    "Failed to invoke /usr/sbin/screencapture for wid={}: {e}",
+                    win.window_id
+                )
+            })?;
+        let stderr_str = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        if !output.status.success() {
+            return Err(format!(
+                "Window capture failed for `{}` (wid={}, exit={}): {}",
+                win.title,
+                win.window_id,
+                output.status,
+                if stderr_str.is_empty() {
+                    "no stderr output".into()
+                } else {
+                    stderr_str
+                }
+            ));
         }
-        let bytes = std::fs::read(&frame.0).map_err(|e| e.to_string())?;
-        let decoded = RgbaCanvas::decode_png(&bytes)?;
+        let bytes = std::fs::read(&frame.0)
+            .map_err(|e| format!("Failed to read captured PNG {}: {e}", frame.0.display()))?;
+        if bytes.len() <= 64 {
+            return Err(format!(
+                "screencapture exited 0 for `{}` (wid={}), but produced only {} bytes (stderr: {})",
+                win.title,
+                win.window_id,
+                bytes.len(),
+                if stderr_str.is_empty() {
+                    "none"
+                } else {
+                    &stderr_str
+                }
+            ));
+        }
+        let decoded = RgbaCanvas::decode_png(&bytes).map_err(|e| {
+            format!(
+                "Captured file for `{}` (wid={}, {} bytes) was not a valid PNG: {e}",
+                win.title,
+                win.window_id,
+                bytes.len()
+            )
+        })?;
         let (orig_w, orig_h) = (decoded.width, decoded.height);
         let scaled = if orig_w.max(orig_h) > 1280 {
             decoded.downscale_max_dim(1280)
@@ -795,12 +990,14 @@ impl ComputerEnvironment for HostDesktopEnvironment {
                 bytes
             };
         *self.preview_path.lock().expect("preview") = Some(frame);
+        let norm = *self.last_norm_cursor.lock().expect("norm cursor");
         self.hud.refresh_frame(
             self.preview_path
                 .lock()
                 .expect("preview")
                 .as_ref()
                 .map(|f| f.0.as_path()),
+            norm,
         );
         *self.last_capture_dims.lock().expect("capture dims") = Some((scaled.width, scaled.height));
         *self.last_capture_bounds.lock().expect("capture bounds") =
@@ -813,6 +1010,12 @@ impl ComputerEnvironment for HostDesktopEnvironment {
     }
 
     async fn execute_grounded(&self, cmd: &GroundedCommand) -> Result<String, String> {
+        if self.read_only && !cmd.is_read_only() {
+            return Err(format!(
+                "Blocked: `{}` is disabled in read-only window observation mode (no clicks, typing, scrolling, or focus changes allowed).",
+                cmd.summary()
+            ));
+        }
         match cmd {
             GroundedCommand::Wait { seconds } => {
                 tokio::time::sleep(std::time::Duration::from_secs_f64(*seconds)).await;
@@ -842,7 +1045,247 @@ impl ComputerEnvironment for HostDesktopEnvironment {
                 }
                 Err("No readable AX or OCR page content available.".into())
             }
-            _ => Err("Blocked: host window observation is read-only. Input requires an isolated execution environment.".into()),
+            GroundedCommand::Open {
+                target: app_or_filename,
+            } => {
+                let req_norm = normalize_macos_app_name(app_or_filename);
+                let approved = self.target_app.lock().expect("target app").clone();
+                let is_agent_browser = app_or_filename.eq_ignore_ascii_case("agent-browser")
+                    || approved
+                        .as_deref()
+                        .is_some_and(|t| t.eq_ignore_ascii_case("agent-browser"));
+                if let Some(ref ap) = approved {
+                    let ap_norm = normalize_macos_app_name(ap);
+                    let looks_like_url = app_or_filename.starts_with("http://")
+                        || app_or_filename.starts_with("https://");
+                    if !looks_like_url
+                        && !req_norm.eq_ignore_ascii_case(ap_norm)
+                        && !app_or_filename.eq_ignore_ascii_case(ap)
+                    {
+                        return Err(format!(
+                            "Blocked: `agent.open({app_or_filename})` cannot open an unapproved application (current approved target: `{ap}`)."
+                        ));
+                    }
+                }
+                let launch_name = approved.as_deref().unwrap_or(req_norm);
+                let url = (app_or_filename.starts_with("http://")
+                    || app_or_filename.starts_with("https://"))
+                .then_some(app_or_filename.as_str());
+                // Only launch if not already open with a window (or opening URL in AgentBrowser).
+                if url.is_some() || self.resolve_target_window().is_err() {
+                    crate::macos_native::launch_target(
+                        normalize_macos_app_name(launch_name),
+                        is_agent_browser,
+                        url,
+                    )?;
+                    for _ in 0..16 {
+                        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                        if self.resolve_target_window().is_ok() {
+                            break;
+                        }
+                    }
+                }
+                Ok(format!(
+                    "Open({}) [channel={}]",
+                    app_or_filename,
+                    if is_agent_browser {
+                        "AgentBrowser"
+                    } else {
+                        "OpenNonActivating"
+                    }
+                ))
+            }
+            GroundedCommand::SwitchApp { app_code } => {
+                let approved = self.target_app.lock().expect("target app").clone();
+                if let Some(ref ap) = approved
+                    && !normalize_macos_app_name(app_code)
+                        .eq_ignore_ascii_case(normalize_macos_app_name(ap))
+                {
+                    return Err(format!(
+                        "Blocked: `switch_applications({app_code})` cannot switch away from approved target `{ap}`."
+                    ));
+                }
+                let win = self.resolve_target_window()?;
+                Ok(format!(
+                    "Pinned target `{}` (wid={}, pid={}) without foreground switch",
+                    win.title, win.window_id, win.pid
+                ))
+            }
+            GroundedCommand::Click {
+                x,
+                y,
+                num_clicks,
+                button: button_type,
+                hold_keys,
+            } => {
+                let win = self.resolve_target_window()?;
+                let (lx, ly) = self.to_logical_point(*x, *y);
+                let norm = self.to_norm_cursor(*x, *y);
+                *self.last_norm_cursor.lock().expect("norm cursor") =
+                    norm.map(|(a, b)| (a, b, true));
+                self.notify_hud(
+                    1,
+                    1,
+                    &format!("Click ({lx}, {ly})"),
+                    Some((lx as f64, ly as f64, true)),
+                );
+                let btn = match button_type {
+                    crate::aci::MouseButton::Left => 0,
+                    crate::aci::MouseButton::Right => 1,
+                    crate::aci::MouseButton::Middle => 2,
+                };
+                let flags = crate::macos_native::macos_keycode_and_flags(hold_keys)
+                    .map(|(_, f)| f)
+                    .unwrap_or(0);
+                let out = crate::macos_native::click(
+                    win.pid,
+                    win.window_id,
+                    lx as f64,
+                    ly as f64,
+                    *num_clicks as i32,
+                    btn,
+                    flags,
+                    true,
+                )?;
+                Ok(format!(
+                    "Click ({lx}, {ly}) [channel={}, restored={}]",
+                    out.channel, out.focus_restored
+                ))
+            }
+            GroundedCommand::Type {
+                click_xy,
+                text,
+                overwrite,
+                enter,
+            } => {
+                let win = self.resolve_target_window()?;
+                let xy = match click_xy {
+                    Some((px, py)) => {
+                        let (lx, ly) = self.to_logical_point(*px, *py);
+                        let norm = self.to_norm_cursor(*px, *py);
+                        *self.last_norm_cursor.lock().expect("norm cursor") =
+                            norm.map(|(a, b)| (a, b, true));
+                        self.notify_hud(
+                            1,
+                            1,
+                            &format!("Type into ({lx}, {ly})"),
+                            Some((lx as f64, ly as f64, true)),
+                        );
+                        Some((lx as f64, ly as f64))
+                    }
+                    _ => None,
+                };
+                let out = crate::macos_native::type_text(
+                    win.pid,
+                    win.window_id,
+                    xy,
+                    text,
+                    *overwrite,
+                    *enter,
+                )?;
+                Ok(format!(
+                    "Typed {} chars [channel={}, enter={}, restored={}]",
+                    text.len(),
+                    out.channel,
+                    enter,
+                    out.focus_restored
+                ))
+            }
+            GroundedCommand::Scroll {
+                x,
+                y,
+                clicks,
+                horizontal: shift,
+            } => {
+                let win = self.resolve_target_window()?;
+                let (lx, ly) = self.to_logical_point(*x, *y);
+                let norm = self.to_norm_cursor(*x, *y);
+                *self.last_norm_cursor.lock().expect("norm cursor") =
+                    norm.map(|(a, b)| (a, b, false));
+                self.notify_hud(
+                    1,
+                    1,
+                    &format!("Scroll ({lx}, {ly}) dy={clicks}"),
+                    Some((lx as f64, ly as f64, false)),
+                );
+                let (dx, dy) = if *shift { (*clicks, 0) } else { (0, *clicks) };
+                let out = crate::macos_native::key_or_scroll(
+                    win.pid,
+                    win.window_id,
+                    true,
+                    lx as f64,
+                    ly as f64,
+                    dx,
+                    dy,
+                    0,
+                    0,
+                )?;
+                Ok(format!(
+                    "Scroll ({lx}, {ly}) [channel={}, restored={}]",
+                    out.channel, out.focus_restored
+                ))
+            }
+            GroundedCommand::Hotkey { keys } => {
+                let win = self.resolve_target_window()?;
+                let (kc, flags) = crate::macos_native::macos_keycode_and_flags(keys)
+                    .ok_or_else(|| format!("Unsupported hotkey sequence: {keys:?}"))?;
+                let out = crate::macos_native::key_or_scroll(
+                    win.pid,
+                    win.window_id,
+                    false,
+                    0.0,
+                    0.0,
+                    0,
+                    0,
+                    kc,
+                    flags,
+                )?;
+                Ok(format!(
+                    "Hotkey {:?} [channel={}, restored={}]",
+                    keys, out.channel, out.focus_restored
+                ))
+            }
+            GroundedCommand::HoldAndPress {
+                hold_keys,
+                press_keys,
+            } => {
+                let win = self.resolve_target_window()?;
+                let mut hold_flags = 0u64;
+                if let Some((_, f)) = crate::macos_native::macos_keycode_and_flags(hold_keys) {
+                    hold_flags = f;
+                } else {
+                    for hk in hold_keys {
+                        if let Some((_, f)) =
+                            crate::macos_native::macos_keycode_and_flags(std::slice::from_ref(hk))
+                        {
+                            hold_flags |= f;
+                        }
+                    }
+                }
+                for pk in press_keys {
+                    let (kc, f) =
+                        crate::macos_native::macos_keycode_and_flags(std::slice::from_ref(pk))
+                            .ok_or_else(|| format!("Unsupported key `{pk}` in hold_and_press"))?;
+                    crate::macos_native::key_or_scroll(
+                        win.pid,
+                        win.window_id,
+                        false,
+                        0.0,
+                        0.0,
+                        0,
+                        0,
+                        kc,
+                        hold_flags | f,
+                    )?;
+                }
+                Ok(format!(
+                    "HoldAndPress({hold_keys:?}, {press_keys:?}) [channel=PidKey]"
+                ))
+            }
+            other => Err(format!(
+                "Blocked: `{}` is not yet supported safely via background target isolation on macOS.",
+                other.summary()
+            )),
         }
     }
 
@@ -888,10 +1331,14 @@ mod tests {
             screen_height: 1112,
             enable_code_agent: false,
             prefer_background: false,
+            read_only: false,
             target_app: Mutex::new(None),
+            window_id_filter: Mutex::new(None),
+            window_title_filter: Mutex::new(None),
             target_window: Mutex::new(None),
             last_capture_dims: Mutex::new(Some((3420, 2224))),
             last_capture_bounds: Mutex::new(None),
+            last_norm_cursor: Mutex::new(None),
             preview_path: Mutex::new(None),
             hud: crate::macos_native::LiveOverlayHud::new(),
         };
@@ -909,14 +1356,23 @@ mod tests {
     #[tokio::test]
     #[ignore = "Requires live macOS GUI desktop with Screen Recording permission"]
     async fn live_macos_capture_downscale_and_frontmost_probe() {
-        let env = HostDesktopEnvironment::probe(Path::new("/tmp"), false);
+        let front = crate::macos_native::frontmost_app().expect("frontmost app");
+        let env = HostDesktopEnvironment::with_target_options(
+            Path::new("/tmp"),
+            false,
+            Some(front.name.clone()),
+            true,
+            true,
+            None,
+            None,
+        );
         let obs = env
             .capture_observation()
             .await
             .expect("live capture_observation");
         assert!(
-            obs.width.max(obs.height) <= 1440,
-            "expected downscaled <= 1440, got {}x{}",
+            obs.width.max(obs.height) <= 1280,
+            "expected downscaled <= 1280, got {}x{}",
             obs.width,
             obs.height
         );
@@ -925,14 +1381,12 @@ mod tests {
             "expected PNG < 4MB, got {} bytes",
             obs.screenshot_png.len()
         );
-        let front = env.frontmost_app().await;
         println!(
-            "LIVE CAPTURE: {}x{}px, {} bytes PNG, frontmost={:?}",
+            "LIVE CAPTURE ({}): {}x{}px, {} bytes PNG",
+            front.name,
             obs.width,
             obs.height,
             obs.screenshot_png.len(),
-            front
         );
-        assert!(front.is_some());
     }
 }

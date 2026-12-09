@@ -13,7 +13,7 @@
 #include <sys/sysctl.h>
 #include <unistd.h>
 
-
+extern void CGEventPostToPid(pid_t pid, CGEventRef event);
 
 static void copy_cstr(NSString *src, char *buf, int cap) {
     if (!buf || cap <= 0) return;
@@ -35,6 +35,35 @@ static id ax_attr(AXUIElementRef el, CFStringRef attr) {
     AXError err = AXUIElementCopyAttributeValue(el, attr, &val);
     if (err != kAXErrorSuccess || !val) return nil;
     return (__bridge_transfer id)val;
+}
+
+static NSArray<NSString *> *ax_action_names(AXUIElementRef el) {
+    if (!el) return @[];
+    CFArrayRef names = NULL;
+    if (AXUIElementCopyActionNames(el, &names) != kAXErrorSuccess || !names) {
+        return @[];
+    }
+    return (__bridge_transfer NSArray<NSString *> *)names;
+}
+
+static BOOL ax_is_settable(AXUIElementRef el, CFStringRef attr) {
+    if (!el) return NO;
+    Boolean settable = false;
+    if (AXUIElementIsAttributeSettable(el, attr, &settable) != kAXErrorSuccess) return NO;
+    return settable ? YES : NO;
+}
+
+static BOOL ax_rect(AXUIElementRef el, CGRect *out) {
+    if (!el || !out) return NO;
+    id posObj = ax_attr(el, kAXPositionAttribute);
+    id sizeObj = ax_attr(el, kAXSizeAttribute);
+    if (!posObj || !sizeObj) return NO;
+    CGPoint pt = CGPointZero;
+    CGSize sz = CGSizeZero;
+    if (!AXValueGetValue((__bridge AXValueRef)posObj, kAXValueTypeCGPoint, &pt)) return NO;
+    if (!AXValueGetValue((__bridge AXValueRef)sizeObj, kAXValueTypeCGSize, &sz)) return NO;
+    *out = CGRectMake(pt.x, pt.y, sz.width, sz.height);
+    return YES;
 }
 
 static NSArray<NSString *> *process_args(pid_t pid) {
@@ -66,10 +95,175 @@ static NSArray<NSString *> *process_args(pid_t pid) {
     return out;
 }
 
+static NSString *agent_browser_profile_dir(void) {
+    return [NSHomeDirectory() stringByAppendingPathComponent:@"Library/Application Support/Soteria/AgentBrowser"];
+}
+
 static BOOL pid_is_agent_browser(pid_t pid) {
-    NSString *profile = [NSHomeDirectory() stringByAppendingPathComponent:@"Library/Application Support/Soteria/AgentBrowser"];
-    NSString *arg = [@"--user-data-dir=" stringByAppendingString:profile];
-    return [process_args(pid) containsObject:arg];
+    NSString *flag = [@"--user-data-dir=" stringByAppendingString:agent_browser_profile_dir()];
+    for (NSString *a in process_args(pid)) {
+        if ([a isEqualToString:flag] || [a containsString:@"Soteria/AgentBrowser"]) {
+            return YES;
+        }
+    }
+    return NO;
+}
+
+static BOOL pid_is_host_ancestor(pid_t target_pid) {
+    if (target_pid <= 0) return NO;
+    pid_t cur = getpid();
+    for (int i = 0; i < 16 && cur > 1; i++) {
+        if (cur == target_pid) return YES;
+        struct kinfo_proc kp;
+        size_t len = sizeof(kp);
+        int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_PID, cur};
+        if (sysctl(mib, 4, &kp, &len, NULL, 0) != 0 || len != sizeof(kp)) break;
+        pid_t ppid = kp.kp_eproc.e_ppid;
+        if (ppid <= 1 || ppid == cur) break;
+        if (ppid == target_pid) return YES;
+        cur = ppid;
+    }
+    return NO;
+}
+
+static BOOL user_hid_recently_active(void) {
+    CGEventType events[] = {
+        kCGEventLeftMouseDown, kCGEventRightMouseDown, kCGEventKeyDown, kCGEventFlagsChanged
+    };
+    for (size_t i = 0; i < sizeof(events) / sizeof(events[0]); i++) {
+        double age = CGEventSourceSecondsSinceLastEventType(kCGEventSourceStateHIDSystemState, events[i]);
+        if (isfinite(age) && age >= 0.0 && age < 0.35) {
+            return YES;
+        }
+    }
+    return NO;
+}
+
+static BOOL app_is_fullscreen_frontmost(NSString **out_name) {
+    NSRunningApplication *front = [NSWorkspace sharedWorkspace].frontmostApplication;
+    if (!front) return NO;
+    if (AXIsProcessTrusted()) {
+        AXUIElementRef root = AXUIElementCreateApplication(front.processIdentifier);
+        if (root) {
+            AXUIElementSetMessagingTimeout(root, 0.25f);
+            AXUIElementRef win = (__bridge AXUIElementRef)ax_attr(root, kAXFocusedWindowAttribute);
+            if (!win) win = (__bridge AXUIElementRef)ax_attr(root, kAXMainWindowAttribute);
+            if (win) {
+                id fs = ax_attr(win, CFSTR("AXFullScreen"));
+                if ([fs isKindOfClass:[NSNumber class]] && [fs boolValue]) {
+                    if (out_name) *out_name = front.localizedName ?: (front.bundleIdentifier ?: @"app");
+                    CFRelease(root);
+                    return YES;
+                }
+            }
+            CFRelease(root);
+        }
+    }
+    return NO;
+}
+
+static int restore_focus_if_stolen(pid_t prior_pid, pid_t target_pid) {
+    if (prior_pid <= 0 || prior_pid == target_pid) return 0;
+    NSRunningApplication *front = [NSWorkspace sharedWorkspace].frontmostApplication;
+    if (!front || front.processIdentifier == prior_pid) return 0;
+    if (user_hid_recently_active()) return 0;
+    NSRunningApplication *prior = [NSRunningApplication runningApplicationWithProcessIdentifier:prior_pid];
+    if (!prior || prior.terminated) return 0;
+    [prior activateWithOptions:0];
+    usleep(50000);
+    return 1;
+}
+
+static void enable_web_ax_if_needed(pid_t pid) {
+    if (pid <= 0 || !AXIsProcessTrusted()) return;
+    AXUIElementRef app = AXUIElementCreateApplication(pid);
+    if (!app) return;
+    AXUIElementSetMessagingTimeout(app, 0.4f);
+    id cur = ax_attr(app, CFSTR("AXManualAccessibility"));
+    if (![cur isKindOfClass:[NSNumber class]] || ![cur boolValue]) {
+        AXUIElementSetAttributeValue(app, CFSTR("AXManualAccessibility"), kCFBooleanTrue);
+        AXUIElementSetAttributeValue(app, CFSTR("AXEnhancedUserInterface"), kCFBooleanTrue);
+    }
+    CFRelease(app);
+}
+
+static BOOL get_cg_window_bounds(pid_t pid, uint32_t wid, CGRect *out_bounds) {
+    if (wid == 0) return NO;
+    CFArrayRef listRef = CGWindowListCopyWindowInfo(kCGWindowListOptionAll | kCGWindowListExcludeDesktopElements, kCGNullWindowID);
+    NSArray<NSDictionary *> *list = (__bridge_transfer NSArray<NSDictionary *> *)listRef;
+    for (NSDictionary *info in list) {
+        if ([info[(id)kCGWindowNumber] unsignedIntValue] != wid) continue;
+        if (pid > 0 && [info[(id)kCGWindowOwnerPID] intValue] != pid) continue;
+        NSDictionary *raw = info[(id)kCGWindowBounds];
+        CGRect b = CGRectZero;
+        if (raw && CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)raw, &b)) {
+            if (out_bounds) *out_bounds = b;
+            return YES;
+        }
+    }
+    return NO;
+}
+
+static AXUIElementRef resolve_ax_window_for_cg(AXUIElementRef appRef, uint32_t wid, CGRect cg_bounds) {
+    NSArray *windows = ax_attr(appRef, kAXWindowsAttribute);
+    if (![windows isKindOfClass:[NSArray class]] || windows.count == 0) return NULL;
+    for (id wObj in windows) {
+        AXUIElementRef w = (__bridge AXUIElementRef)wObj;
+        NSNumber *num = ax_attr(w, CFSTR("AXWindowNumber"));
+        if (wid && [num isKindOfClass:[NSNumber class]] && num.unsignedIntValue == wid) {
+            CFRetain(w);
+            return w;
+        }
+    }
+    if (cg_bounds.size.width > 1.0 && cg_bounds.size.height > 1.0) {
+        for (id wObj in windows) {
+            AXUIElementRef w = (__bridge AXUIElementRef)wObj;
+            CGRect ab = CGRectZero;
+            if (ax_rect(w, &ab) &&
+                fabs(ab.origin.x - cg_bounds.origin.x) <= 4.0 &&
+                fabs(ab.origin.y - cg_bounds.origin.y) <= 4.0 &&
+                fabs(ab.size.width - cg_bounds.size.width) <= 4.0 &&
+                fabs(ab.size.height - cg_bounds.size.height) <= 4.0) {
+                CFRetain(w);
+                return w;
+            }
+        }
+    }
+    if (windows.count == 1) {
+        AXUIElementRef w = (__bridge AXUIElementRef)windows[0];
+        CFRetain(w);
+        return w;
+    }
+    return NULL;
+}
+
+static BOOL element_belongs_to_window(AXUIElementRef el, uint32_t target_wid, CGRect target_bounds) {
+    if (!el || target_wid == 0) return YES;
+    AXUIElementRef win = (__bridge AXUIElementRef)ax_attr(el, kAXWindowAttribute);
+    if (!win) {
+        AXUIElementRef cur = el;
+        for (int i = 0; i < 40 && cur; i++) {
+            NSString *role = ax_attr(cur, kAXRoleAttribute);
+            if ([role isEqualToString:(__bridge NSString *)kAXWindowRole]) {
+                win = cur;
+                break;
+            }
+            cur = (__bridge AXUIElementRef)ax_attr(cur, kAXParentAttribute);
+        }
+    }
+    if (!win) return YES;
+    NSNumber *num = ax_attr(win, CFSTR("AXWindowNumber"));
+    if ([num isKindOfClass:[NSNumber class]]) {
+        return num.unsignedIntValue == target_wid;
+    }
+    CGRect wb = CGRectZero;
+    if (ax_rect(win, &wb) && target_bounds.size.width > 1.0) {
+        return fabs(wb.origin.x - target_bounds.origin.x) <= 6.0 &&
+               fabs(wb.origin.y - target_bounds.origin.y) <= 6.0 &&
+               fabs(wb.size.width - target_bounds.size.width) <= 6.0 &&
+               fabs(wb.size.height - target_bounds.size.height) <= 6.0;
+    }
+    return YES;
 }
 
 int soteria_macos_frontmost_app(char *name_buf, int name_cap, char *bundle_buf, int bundle_cap) {
@@ -86,53 +280,132 @@ int soteria_macos_frontmost_app(char *name_buf, int name_cap, char *bundle_buf, 
     }
 }
 
-int soteria_macos_find_window(const char *app_query,
-                              int isolate_agent_browser, int pinned_pid, uint32_t pinned_wid,
-                              uint32_t *out_wid,
-                              int *out_pid,
-                              double *out_x,
-                              double *out_y,
-                              double *out_w,
-                              double *out_h,
-                              char *title_buf,
-                              int title_cap) {
+int soteria_macos_discover_windows(const char *app_query,
+                                   int isolate_agent_browser,
+                                   uint32_t window_id_filter,
+                                   const char *window_title_filter,
+                                   char *json_out,
+                                   int json_cap) {
     @autoreleasepool {
-        if (!app_query || !*app_query) return -1;
-        NSString *query = [[NSString stringWithUTF8String:app_query] lowercaseString];
+        if (!app_query || !*app_query) {
+            copy_cstr(@"{\"status\":\"invalid_query\",\"windows\":[]}", json_out, json_cap);
+            return -1;
+        }
+        NSString *queryRaw = [NSString stringWithUTF8String:app_query];
+        NSString *query = [[queryRaw stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]] lowercaseString];
+        NSString *titleFilter = (window_title_filter && *window_title_filter)
+            ? [[NSString stringWithUTF8String:window_title_filter] lowercaseString]
+            : nil;
         BOOL want_agent_browser = (isolate_agent_browser != 0) || [query isEqualToString:@"agent-browser"];
 
-        NSMutableSet<NSNumber *> *matching_pids = [NSMutableSet set];
+        NSMutableArray<NSRunningApplication *> *regularMatches = [NSMutableArray array];
+        NSMutableArray<NSRunningApplication *> *allMatches = [NSMutableArray array];
+
         for (NSRunningApplication *app in [NSWorkspace sharedWorkspace].runningApplications) {
             if (app.terminated) continue;
             NSString *name = [(app.localizedName ?: @"") lowercaseString];
             NSString *bundle = [(app.bundleIdentifier ?: @"") lowercaseString];
-            BOOL is_chrome = [bundle isEqualToString:@"com.google.chrome"];
+            BOOL is_chrome = [bundle isEqualToString:@"com.google.chrome"] || [name isEqualToString:@"google chrome"];
+            BOOL matched = NO;
             if (want_agent_browser) {
-                if (is_chrome && pid_is_agent_browser(app.processIdentifier)) {
-                    [matching_pids addObject:@(app.processIdentifier)];
-                }
+                matched = is_chrome && pid_is_agent_browser(app.processIdentifier);
             } else {
                 if (is_chrome && pid_is_agent_browser(app.processIdentifier)) {
-                    // Never hijack agent browser unless explicitly requested.
                     continue;
                 }
                 if ([name isEqualToString:query] || [bundle isEqualToString:query]) {
-                    [matching_pids addObject:@(app.processIdentifier)];
+                    matched = YES;
+                } else if (([query isEqualToString:@"chrome"] || [query isEqualToString:@"google-chrome"] || [query isEqualToString:@"google chrome"]) && is_chrome) {
+                    matched = YES;
+                }
+            }
+            if (matched) {
+                [allMatches addObject:app];
+                if (app.activationPolicy == NSApplicationActivationPolicyRegular) {
+                    [regularMatches addObject:app];
                 }
             }
         }
-        if (matching_pids.count != 1) return -1;
+
+        NSArray<NSRunningApplication *> *pool = regularMatches.count > 0 ? regularMatches : allMatches;
+        if (pool.count == 0) {
+            NSDictionary *res = @{
+                @"status": @"app_not_running",
+                @"app": queryRaw,
+                @"agent_browser": @(want_agent_browser),
+                @"windows": @[]
+            };
+            NSData *jd = [NSJSONSerialization dataWithJSONObject:res options:0 error:nil];
+            NSString *js = jd ? [[NSString alloc] initWithData:jd encoding:NSUTF8StringEncoding] : @"{\"status\":\"app_not_running\",\"windows\":[]}";
+            copy_cstr(js, json_out, json_cap);
+            return 0;
+        }
+
+        NSMutableSet<NSNumber *> *matchingPids = [NSMutableSet set];
+        BOOL anyHostShielded = NO;
+        // Collect AX metadata per PID (only standard document windows vs utility/backing surfaces).
+        NSMutableDictionary<NSNumber *, NSDictionary *> *axByWid = [NSMutableDictionary dictionary];
+        NSMutableDictionary<NSNumber *, NSArray<NSDictionary *> *> *axFramesByPid = [NSMutableDictionary dictionary];
+
+        for (NSRunningApplication *app in pool) {
+            pid_t pid = app.processIdentifier;
+            [matchingPids addObject:@(pid)];
+            if (pid_is_host_ancestor(pid)) anyHostShielded = YES;
+
+            if (AXIsProcessTrusted()) {
+                AXUIElementRef root = AXUIElementCreateApplication(pid);
+                if (root) {
+                    AXUIElementSetMessagingTimeout(root, 0.35f);
+                    NSArray *axWins = ax_attr(root, kAXWindowsAttribute);
+                    NSMutableArray<NSDictionary *> *frameList = [NSMutableArray array];
+                    if ([axWins isKindOfClass:[NSArray class]]) {
+                        for (id wObj in axWins) {
+                            AXUIElementRef w = (__bridge AXUIElementRef)wObj;
+                            NSString *subrole = ax_attr(w, kAXSubroleAttribute) ?: @"";
+                            NSString *role = ax_attr(w, kAXRoleAttribute) ?: @"";
+                            NSString *axTitle = ax_attr(w, kAXTitleAttribute) ?: @"";
+                            BOOL isMain = [ax_attr(w, kAXMainAttribute) boolValue];
+                            BOOL minimized = [ax_attr(w, kAXMinimizedAttribute) boolValue];
+                            BOOL isStd = [subrole isEqualToString:(__bridge NSString *)kAXStandardWindowSubrole] ||
+                                         ([role isEqualToString:(__bridge NSString *)kAXWindowRole] && subrole.length == 0);
+                            NSNumber *winNum = ax_attr(w, CFSTR("AXWindowNumber"));
+                            CGRect b = CGRectZero;
+                            BOOL hasRect = ax_rect(w, &b);
+                            NSDictionary *entry = @{
+                                @"standard": @(isStd),
+                                @"title": axTitle,
+                                @"main": @(isMain),
+                                @"minimized": @(minimized),
+                                @"has_rect": @(hasRect),
+                                @"x": @(b.origin.x),
+                                @"y": @(b.origin.y),
+                                @"w": @(b.size.width),
+                                @"h": @(b.size.height)
+                            };
+                            if ([winNum isKindOfClass:[NSNumber class]] && winNum.unsignedIntValue > 0) {
+                                axByWid[winNum] = entry;
+                            }
+                            if (hasRect) {
+                                [frameList addObject:entry];
+                            }
+                        }
+                    }
+                    axFramesByPid[@(pid)] = frameList;
+                    CFRelease(root);
+                }
+            }
+        }
 
         CFArrayRef listRef = CGWindowListCopyWindowInfo(
             kCGWindowListOptionAll | kCGWindowListExcludeDesktopElements,
             kCGNullWindowID);
         NSArray<NSDictionary *> *list = (__bridge_transfer NSArray<NSDictionary *> *)listRef;
-        BOOL found = NO;
+
+        NSMutableArray<NSDictionary *> *rawCandidates = [NSMutableArray array];
         for (NSDictionary *info in list) {
             NSNumber *pidNum = info[(id)kCGWindowOwnerPID];
-            if (!pidNum || ![matching_pids containsObject:pidNum]) continue;
-            int layer = [info[(id)kCGWindowLayer] intValue];
-            if (layer != 0) continue;
+            if (!pidNum || ![matchingPids containsObject:pidNum]) continue;
+            if ([info[(id)kCGWindowLayer] intValue] != 0) continue;
             NSDictionary *rawBounds = info[(id)kCGWindowBounds];
             CGRect bounds = CGRectZero;
             if (!rawBounds || !CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)rawBounds, &bounds)) {
@@ -141,18 +414,213 @@ int soteria_macos_find_window(const char *app_query,
             if (bounds.size.width < 80.0 || bounds.size.height < 80.0) continue;
 
             uint32_t wid = [info[(id)kCGWindowNumber] unsignedIntValue];
-            if (pinned_wid && (wid != pinned_wid || pidNum.intValue != pinned_pid)) continue;
-            if (found) return -1; // Several windows require a more specific selection.
-            found = YES;
-            if (out_wid) *out_wid = (uint32_t)[info[(id)kCGWindowNumber] unsignedIntValue];
-            if (out_pid) *out_pid = [pidNum intValue];
-            if (out_x) *out_x = bounds.origin.x;
-            if (out_y) *out_y = bounds.origin.y;
-            if (out_w) *out_w = bounds.size.width;
-            if (out_h) *out_h = bounds.size.height;
-            copy_cstr(info[(id)kCGWindowName] ?: @"", title_buf, title_cap);
+            NSString *cgTitle = info[(id)kCGWindowName] ?: @"";
+            BOOL onScreen = [info[(id)kCGWindowIsOnscreen] boolValue];
+
+            NSDictionary *axMeta = axByWid[@(wid)];
+            if (!axMeta) {
+                for (NSDictionary *candAx in (axFramesByPid[pidNum] ?: @[])) {
+                    if ([candAx[@"has_rect"] boolValue] &&
+                        fabs([candAx[@"x"] doubleValue] - bounds.origin.x) <= 4.0 &&
+                        fabs([candAx[@"y"] doubleValue] - bounds.origin.y) <= 4.0 &&
+                        fabs([candAx[@"w"] doubleValue] - bounds.size.width) <= 4.0 &&
+                        fabs([candAx[@"h"] doubleValue] - bounds.size.height) <= 4.0) {
+                        axMeta = candAx;
+                        break;
+                    }
+                }
+            }
+
+            NSString *axTitle = axMeta[@"title"] ?: @"";
+            NSString *title = cgTitle.length > 0 ? cgTitle : axTitle;
+            BOOL isStdAx = axMeta ? [axMeta[@"standard"] boolValue] : NO;
+            BOOL isMain = axMeta ? [axMeta[@"main"] boolValue] : NO;
+            BOOL minimized = axMeta ? [axMeta[@"minimized"] boolValue] : NO;
+
+            [rawCandidates addObject:@{
+                @"window_id": @(wid),
+                @"pid": pidNum,
+                @"title": title ?: @"",
+                @"x": @(bounds.origin.x),
+                @"y": @(bounds.origin.y),
+                @"width": @(bounds.size.width),
+                @"height": @(bounds.size.height),
+                @"on_screen": @(onScreen),
+                @"standard_ax": @(isStdAx),
+                @"is_main": @(isMain),
+                @"minimized": @(minimized),
+                @"host_app": @(pid_is_host_ancestor(pidNum.intValue))
+            }];
         }
-        return found ? 0 : -1;
+
+        if (rawCandidates.count == 0) {
+            NSDictionary *res = @{
+                @"status": @"no_windows",
+                @"app": queryRaw,
+                @"host_app": @(anyHostShielded),
+                @"pids": [matchingPids allObjects],
+                @"windows": @[]
+            };
+            NSData *jd = [NSJSONSerialization dataWithJSONObject:res options:0 error:nil];
+            copy_cstr(jd ? [[NSString alloc] initWithData:jd encoding:NSUTF8StringEncoding] : @"{}", json_out, json_cap);
+            return 0;
+        }
+
+        // Apply explicit filters or narrow away Chrome/AppKit non-standard offscreen helper surfaces.
+        NSArray<NSDictionary *> *selected = rawCandidates;
+        if (window_id_filter > 0) {
+            selected = [rawCandidates filteredArrayUsingPredicate:[NSPredicate predicateWithBlock:^BOOL(NSDictionary *w, NSDictionary *b) {
+                return [w[@"window_id"] unsignedIntValue] == window_id_filter;
+            }]];
+        } else if (titleFilter.length > 0) {
+            selected = [rawCandidates filteredArrayUsingPredicate:[NSPredicate predicateWithBlock:^BOOL(NSDictionary *w, NSDictionary *b) {
+                NSString *t = [(w[@"title"] ?: @"") lowercaseString];
+                return [t containsString:titleFilter];
+            }]];
+        } else {
+            // Tier 1: Visible (on_screen) + standard AX window (eliminates Chromium backing/compositor surfaces).
+            NSArray *tier1 = [rawCandidates filteredArrayUsingPredicate:[NSPredicate predicateWithBlock:^BOOL(NSDictionary *w, NSDictionary *b) {
+                return [w[@"on_screen"] boolValue] && [w[@"standard_ax"] boolValue] && ![w[@"minimized"] boolValue];
+            }]];
+            if (tier1.count > 0) {
+                selected = tier1;
+            } else {
+                // Tier 2: Visible onscreen windows with an explicit title (or any onscreen when app exposes none with title).
+                NSArray *tier2 = [rawCandidates filteredArrayUsingPredicate:[NSPredicate predicateWithBlock:^BOOL(NSDictionary *w, NSDictionary *b) {
+                    return [w[@"on_screen"] boolValue] && [(w[@"title"] ?: @"") length] > 0;
+                }]];
+                if (tier2.count > 0) {
+                    selected = tier2;
+                } else {
+                    NSArray *tier3 = [rawCandidates filteredArrayUsingPredicate:[NSPredicate predicateWithBlock:^BOOL(NSDictionary *w, NSDictionary *b) {
+                        return [w[@"on_screen"] boolValue];
+                    }]];
+                    if (tier3.count > 0) {
+                        selected = tier3;
+                    } else {
+                        NSArray *tier4 = [rawCandidates filteredArrayUsingPredicate:[NSPredicate predicateWithBlock:^BOOL(NSDictionary *w, NSDictionary *b) {
+                            return [w[@"standard_ax"] boolValue];
+                        }]];
+                        if (tier4.count > 0) selected = tier4;
+                    }
+                }
+            }
+        }
+
+        NSString *status = @"ok";
+        if (selected.count == 0) {
+            status = (window_id_filter > 0 || titleFilter.length > 0) ? @"filter_no_match" : @"no_windows";
+            selected = rawCandidates;
+        } else if (selected.count > 1) {
+            status = @"ambiguous";
+        }
+
+        NSDictionary *res = @{
+            @"status": status,
+            @"app": queryRaw,
+            @"host_app": @(anyHostShielded),
+            @"windows": selected
+        };
+        NSData *jd = [NSJSONSerialization dataWithJSONObject:res options:0 error:nil];
+        copy_cstr(jd ? [[NSString alloc] initWithData:jd encoding:NSUTF8StringEncoding] : @"{}", json_out, json_cap);
+        return 0;
+    }
+}
+
+int soteria_macos_launch_target(const char *app_query,
+                                int isolate_agent_browser,
+                                const char *optional_url,
+                                char *err_buf,
+                                int err_cap) {
+    @autoreleasepool {
+        if (!app_query || !*app_query) {
+            copy_cstr(@"Missing target app name.", err_buf, err_cap);
+            return -1;
+        }
+        NSString *query = [NSString stringWithUTF8String:app_query];
+        NSString *lower = [query lowercaseString];
+        BOOL want_agent_browser = (isolate_agent_browser != 0) || [lower isEqualToString:@"agent-browser"];
+
+        NSString *fsApp = nil;
+        if (app_is_fullscreen_frontmost(&fsApp)) {
+            copy_cstr([NSString stringWithFormat:@"Blocked: `%@` is currently fullscreen; refusing to launch a background app window over it.", fsApp], err_buf, err_cap);
+            return -1;
+        }
+
+        NSWorkspace *ws = [NSWorkspace sharedWorkspace];
+        if (want_agent_browser) {
+            NSString *profile = agent_browser_profile_dir();
+            NSFileManager *fm = [NSFileManager defaultManager];
+            if (![fm fileExistsAtPath:profile]) {
+                [fm createDirectoryAtPath:profile
+              withIntermediateDirectories:YES
+                               attributes:@{NSFilePosixPermissions: @(0700)}
+                                    error:nil];
+                NSDictionary *localState = @{@"profile": @{@"info_cache": @{@"Default": @{@"name": @"Agent", @"is_using_default_name": @NO}}}};
+                NSData *lsData = [NSJSONSerialization dataWithJSONObject:localState options:0 error:nil];
+                if (lsData) {
+                    [lsData writeToFile:[profile stringByAppendingPathComponent:@"Local State"] atomically:YES];
+                }
+            }
+            NSURL *chromeUrl = [ws URLForApplicationWithBundleIdentifier:@"com.google.Chrome"];
+            if (!chromeUrl) {
+                copy_cstr(@"Google Chrome is not installed on this Mac.", err_buf, err_cap);
+                return -1;
+            }
+            NSMutableArray<NSString *> *args = [@[
+                @"-na", chromeUrl.path,
+                @"-g",
+                @"--args",
+                [@"--user-data-dir=" stringByAppendingString:profile],
+                @"--no-first-run",
+                @"--no-default-browser-check",
+                @"--disable-backgrounding-occluded-windows",
+                @"--disable-renderer-backgrounding",
+                @"--disable-background-timer-throttling",
+                @"--force-renderer-accessibility=complete"
+            ] mutableCopy];
+            if (optional_url && *optional_url) {
+                [args addObject:[NSString stringWithUTF8String:optional_url]];
+            }
+            NSTask *task = [[NSTask alloc] init];
+            task.executableURL = [NSURL fileURLWithPath:@"/usr/bin/open"];
+            task.arguments = args;
+            task.standardOutput = [NSFileHandle fileHandleWithNullDevice];
+            task.standardError = [NSFileHandle fileHandleWithNullDevice];
+            NSError *err = nil;
+            if (![task launchAndReturnError:&err]) {
+                copy_cstr(err ? err.localizedDescription : @"Failed to launch AgentBrowser.", err_buf, err_cap);
+                return -1;
+            }
+            [task waitUntilExit];
+            if (task.terminationStatus != 0) {
+                copy_cstr(@"open -g failed launching AgentBrowser.", err_buf, err_cap);
+                return -1;
+            }
+            return 0;
+        }
+
+        // General non-activating app launch for arbitrary approved macOS apps
+        NSMutableArray<NSString *> *args = [@[@"-g", @"-a", query] mutableCopy];
+        if (optional_url && *optional_url) {
+            [args addObject:[NSString stringWithUTF8String:optional_url]];
+        }
+        NSTask *task = [[NSTask alloc] init];
+        task.executableURL = [NSURL fileURLWithPath:@"/usr/bin/open"];
+        task.arguments = args;
+        task.standardOutput = [NSFileHandle fileHandleWithNullDevice];
+        task.standardError = [NSFileHandle fileHandleWithNullDevice];
+        NSError *err = nil;
+        if (![task launchAndReturnError:&err]) {
+            copy_cstr(err ? err.localizedDescription : @"Failed to launch target app.", err_buf, err_cap);
+            return -1;
+        }
+        [task waitUntilExit];
+        if (task.terminationStatus != 0) {
+            copy_cstr([NSString stringWithFormat:@"Could not find or open application `%@`.", query], err_buf, err_cap);
+            return -1;
+        }
+        return 0;
     }
 }
 
@@ -268,22 +736,19 @@ int soteria_macos_read_ax_text(int pid, uint32_t wid, int max_chars, char *out_b
             copy_cstr(@"", out_buf, out_cap);
             return -1;
         }
+        enable_web_ax_if_needed((pid_t)pid);
         AXUIElementRef root = AXUIElementCreateApplication((pid_t)pid);
         if (!root) return -1;
         AXUIElementSetMessagingTimeout(root, 1.5f);
-        // Some apps publish AXWindowNumber. If there is no exact ID mapping,
-        // use OCR of the pinned CG window rather than guessing from focus/order.
-        NSArray *windows = ax_attr(root, kAXWindowsAttribute);
-        AXUIElementRef winRef = NULL;
-        for (id window in windows) {
-            AXUIElementRef candidate = (__bridge AXUIElementRef)window;
-            NSNumber *number = ax_attr(candidate, CFSTR("AXWindowNumber"));
-            if (wid && [number isKindOfClass:NSNumber.class] && number.unsignedIntValue == wid) {
-                winRef = candidate;
-                break;
-            }
+
+        CGRect cg_bounds = CGRectZero;
+        get_cg_window_bounds((pid_t)pid, wid, &cg_bounds);
+        AXUIElementRef winRef = resolve_ax_window_for_cg(root, wid, cg_bounds);
+        if (!winRef) {
+            CFRelease(root);
+            copy_cstr(@"", out_buf, out_cap);
+            return -1;
         }
-        if (!winRef) { CFRelease(root); return -1; }
 
         CFAbsoluteTime deadline = CFAbsoluteTimeGetCurrent() + 1.2;
         int web_probe_visited = 0;
@@ -300,11 +765,478 @@ int soteria_macos_read_ax_text(int pid, uint32_t wid, int max_chars, char *out_b
         } else {
             walk_ax_collect_web_and_text(winRef, NO, NO, lines, dedup, &visited, &total_chars, budget, deadline);
         }
+        CFRelease(winRef);
         CFRelease(root);
 
         NSString *joined = [lines componentsJoinedByString:@"\n"];
         copy_cstr(joined, out_buf, out_cap);
         return lines.count > 0 ? 0 : -1;
+    }
+}
+
+// ── Background Target-Scoped AX + Process-Scoped CGEventPostToPid Dispatch ────
+
+static BOOL try_ax_press_chain(AXUIElementRef el) {
+    if (!el) return NO;
+    AXUIElementRef cur = el;
+    CFRetain(cur);
+    for (int hop = 0; hop < 4 && cur; hop++) {
+        NSString *subrole = ax_attr(cur, kAXSubroleAttribute);
+        if ([subrole isEqualToString:(__bridge NSString *)kAXSecureTextFieldSubrole]) {
+            CFRelease(cur);
+            return NO;
+        }
+        NSString *role = ax_attr(cur, kAXRoleAttribute);
+        if ([role isEqualToString:(__bridge NSString *)kAXTextFieldRole] ||
+            [role isEqualToString:(__bridge NSString *)kAXTextAreaRole] ||
+            [role isEqualToString:@"AXSearchField"]) {
+            if (AXUIElementSetAttributeValue(cur, kAXFocusedAttribute, kCFBooleanTrue) == kAXErrorSuccess) {
+                CFRelease(cur);
+                return YES;
+            }
+        }
+        NSArray<NSString *> *actions = ax_action_names(cur);
+        if ([actions containsObject:(__bridge NSString *)kAXPressAction]) {
+            if (AXUIElementPerformAction(cur, kAXPressAction) == kAXErrorSuccess) {
+                CFRelease(cur);
+                return YES;
+            }
+        }
+        if (ax_is_settable(cur, kAXSelectedAttribute)) {
+            if (AXUIElementSetAttributeValue(cur, kAXSelectedAttribute, kCFBooleanTrue) == kAXErrorSuccess) {
+                CFRelease(cur);
+                return YES;
+            }
+        }
+        if ([actions containsObject:(__bridge NSString *)kAXPickAction]) {
+            if (AXUIElementPerformAction(cur, kAXPickAction) == kAXErrorSuccess) {
+                CFRelease(cur);
+                return YES;
+            }
+        }
+        if (hop > 0 && ([role isEqualToString:(__bridge NSString *)kAXWindowRole] ||
+                        [role isEqualToString:@"AXWebArea"] ||
+                        [role isEqualToString:(__bridge NSString *)kAXScrollAreaRole])) {
+            break;
+        }
+        AXUIElementRef parent = (__bridge AXUIElementRef)ax_attr(cur, kAXParentAttribute);
+        if (!parent) break;
+        CFRetain(parent);
+        CFRelease(cur);
+        cur = parent;
+    }
+    if (cur) CFRelease(cur);
+    return NO;
+}
+
+int soteria_macos_click(int pid,
+                        uint32_t wid,
+                        double x,
+                        double y,
+                        int num_clicks,
+                        int button_type,
+                        uint64_t hold_flags,
+                        int allow_pid_event,
+                        char *channel_buf,
+                        int channel_cap,
+                        int *out_restored) {
+    @autoreleasepool {
+        if (out_restored) *out_restored = 0;
+        if (pid <= 0) {
+            copy_cstr(@"invalid_pid", channel_buf, channel_cap);
+            return -1;
+        }
+        if (pid_is_host_ancestor((pid_t)pid)) {
+            copy_cstr(@"host_app_protected", channel_buf, channel_cap);
+            return -1;
+        }
+        CGRect wb = CGRectZero;
+        if (!get_cg_window_bounds((pid_t)pid, wid, &wb)) {
+            copy_cstr(@"target_window_gone", channel_buf, channel_cap);
+            return -1;
+        }
+        if (!CGRectContainsPoint(wb, CGPointMake(x, y))) {
+            copy_cstr(@"point_outside_target_window", channel_buf, channel_cap);
+            return -1;
+        }
+
+        NSRunningApplication *front = [NSWorkspace sharedWorkspace].frontmostApplication;
+        pid_t prior_pid = front ? front.processIdentifier : 0;
+        if (prior_pid == pid && user_hid_recently_active()) {
+            copy_cstr(@"user_active_in_target", channel_buf, channel_cap);
+            return -1;
+        }
+
+        // Channel 1: Semantic Accessibility hit-test & AXPress/AXSelected inside target PID + WID.
+        if (AXIsProcessTrusted() && button_type == 0 && num_clicks == 1) {
+            enable_web_ax_if_needed((pid_t)pid);
+            AXUIElementRef appRef = AXUIElementCreateApplication((pid_t)pid);
+            if (appRef) {
+                AXUIElementSetMessagingTimeout(appRef, 1.0f);
+                AXUIElementRef hit = NULL;
+                if (AXUIElementCopyElementAtPosition(appRef, (float)x, (float)y, &hit) == kAXErrorSuccess && hit) {
+                    NSString *subrole = ax_attr(hit, kAXSubroleAttribute);
+                    if ([subrole isEqualToString:(__bridge NSString *)kAXSecureTextFieldSubrole]) {
+                        CFRelease(hit);
+                        CFRelease(appRef);
+                        copy_cstr(@"secure_field_excluded", channel_buf, channel_cap);
+                        return -1;
+                    }
+                    if (!element_belongs_to_window(hit, wid, wb)) {
+                        CFRelease(hit);
+                        CFRelease(appRef);
+                        copy_cstr(@"element_window_mismatch", channel_buf, channel_cap);
+                        return -1;
+                    }
+                    if (try_ax_press_chain(hit)) {
+                        CFRelease(hit);
+                        CFRelease(appRef);
+                        if (out_restored) *out_restored = restore_focus_if_stolen(prior_pid, (pid_t)pid);
+                        copy_cstr(@"AXPress", channel_buf, channel_cap);
+                        return 0;
+                    }
+                    CFRelease(hit);
+                }
+                CFRelease(appRef);
+            }
+        }
+
+        // Channel 2: Process-scoped CoreGraphics event to PID (NO cursor warp, NO kCGHIDEventTap).
+        if (!allow_pid_event) {
+            copy_cstr(@"ax_unsupported_and_pid_event_disabled", channel_buf, channel_cap);
+            return -1;
+        }
+
+        CGEventSourceRef src = CGEventSourceCreate(kCGEventSourceStatePrivate);
+        if (!src) {
+            copy_cstr(@"cgevent_source_failed", channel_buf, channel_cap);
+            return -1;
+        }
+        CGPoint pt = CGPointMake(x, y);
+        CGMouseButton btn = kCGMouseButtonLeft;
+        CGEventType evDown = kCGEventLeftMouseDown;
+        CGEventType evUp = kCGEventLeftMouseUp;
+        if (button_type == 1) {
+            btn = kCGMouseButtonRight;
+            evDown = kCGEventRightMouseDown;
+            evUp = kCGEventRightMouseUp;
+        } else if (button_type == 2) {
+            btn = kCGMouseButtonCenter;
+            evDown = kCGEventOtherMouseDown;
+            evUp = kCGEventOtherMouseUp;
+        }
+        int clicks = num_clicks > 0 ? MIN(num_clicks, 3) : 1;
+        CGEventRef moveEv = CGEventCreateMouseEvent(src, kCGEventMouseMoved, pt, btn);
+        if (moveEv) {
+            CGEventSetFlags(moveEv, (CGEventFlags)hold_flags);
+            CGEventPostToPid((pid_t)pid, moveEv);
+            CFRelease(moveEv);
+        }
+        for (int c = 1; c <= clicks; c++) {
+            CGEventRef dEv = CGEventCreateMouseEvent(src, evDown, pt, btn);
+            CGEventRef uEv = CGEventCreateMouseEvent(src, evUp, pt, btn);
+            if (dEv) {
+                CGEventSetIntegerValueField(dEv, kCGMouseEventClickState, c);
+                CGEventSetFlags(dEv, (CGEventFlags)hold_flags);
+                CGEventPostToPid((pid_t)pid, dEv);
+                CFRelease(dEv);
+            }
+            usleep(12000);
+            if (uEv) {
+                CGEventSetIntegerValueField(uEv, kCGMouseEventClickState, c);
+                CGEventSetFlags(uEv, (CGEventFlags)hold_flags);
+                CGEventPostToPid((pid_t)pid, uEv);
+                CFRelease(uEv);
+            }
+            if (c < clicks) usleep(25000);
+        }
+        CFRelease(src);
+        usleep(40000);
+        if (out_restored) *out_restored = restore_focus_if_stolen(prior_pid, (pid_t)pid);
+        copy_cstr(@"PidMouse", channel_buf, channel_cap);
+        return 0;
+    }
+}
+
+static void post_pid_keycode(pid_t pid, CGEventSourceRef src, CGKeyCode code, CGEventFlags flags) {
+    CGEventRef kd = CGEventCreateKeyboardEvent(src, code, true);
+    CGEventRef ku = CGEventCreateKeyboardEvent(src, code, false);
+    if (kd) {
+        CGEventSetFlags(kd, flags);
+        CGEventPostToPid(pid, kd);
+        CFRelease(kd);
+    }
+    usleep(3000);
+    if (ku) {
+        CGEventSetFlags(ku, flags);
+        CGEventPostToPid(pid, ku);
+        CFRelease(ku);
+    }
+}
+
+int soteria_macos_type_text(int pid,
+                            uint32_t wid,
+                            int has_xy,
+                            double x,
+                            double y,
+                            const char *text_cstr,
+                            int overwrite,
+                            int press_enter,
+                            char *channel_buf,
+                            int channel_cap,
+                            int *out_restored) {
+    @autoreleasepool {
+        if (out_restored) *out_restored = 0;
+        if (pid <= 0 || !text_cstr) {
+            copy_cstr(@"invalid_args", channel_buf, channel_cap);
+            return -1;
+        }
+        if (pid_is_host_ancestor((pid_t)pid)) {
+            copy_cstr(@"host_app_protected", channel_buf, channel_cap);
+            return -1;
+        }
+        CGRect wb = CGRectZero;
+        if (!get_cg_window_bounds((pid_t)pid, wid, &wb)) {
+            copy_cstr(@"target_window_gone", channel_buf, channel_cap);
+            return -1;
+        }
+        if (has_xy && !CGRectContainsPoint(wb, CGPointMake(x, y))) {
+            copy_cstr(@"point_outside_target_window", channel_buf, channel_cap);
+            return -1;
+        }
+        NSString *text = [NSString stringWithUTF8String:text_cstr] ?: @"";
+        NSRunningApplication *front = [NSWorkspace sharedWorkspace].frontmostApplication;
+        pid_t prior_pid = front ? front.processIdentifier : 0;
+        if (prior_pid == pid && user_hid_recently_active()) {
+            copy_cstr(@"user_active_in_target", channel_buf, channel_cap);
+            return -1;
+        }
+
+        AXUIElementRef targetEl = NULL;
+        if (AXIsProcessTrusted()) {
+            enable_web_ax_if_needed((pid_t)pid);
+            AXUIElementRef appRef = AXUIElementCreateApplication((pid_t)pid);
+            if (appRef) {
+                AXUIElementSetMessagingTimeout(appRef, 1.0f);
+                if (has_xy) {
+                    AXUIElementCopyElementAtPosition(appRef, (float)x, (float)y, &targetEl);
+                } else {
+                    id foc = ax_attr(appRef, kAXFocusedUIElementAttribute);
+                    if (foc) targetEl = (AXUIElementRef)CFRetain((__bridge CFTypeRef)foc);
+                }
+                if (targetEl) {
+                    NSString *subrole = ax_attr(targetEl, kAXSubroleAttribute);
+                    if ([subrole isEqualToString:(__bridge NSString *)kAXSecureTextFieldSubrole]) {
+                        CFRelease(targetEl);
+                        CFRelease(appRef);
+                        copy_cstr(@"secure_field_excluded", channel_buf, channel_cap);
+                        return -1;
+                    }
+                    if (!element_belongs_to_window(targetEl, wid, wb)) {
+                        CFRelease(targetEl);
+                        CFRelease(appRef);
+                        copy_cstr(@"element_window_mismatch", channel_buf, channel_cap);
+                        return -1;
+                    }
+                    AXUIElementSetAttributeValue(targetEl, kAXFocusedAttribute, kCFBooleanTrue);
+                    if (ax_is_settable(targetEl, kAXValueAttribute)) {
+                        NSString *finalVal = text;
+                        if (!overwrite) {
+                            NSString *cur = ax_attr(targetEl, kAXValueAttribute);
+                            if ([cur isKindOfClass:[NSString class]]) {
+                                id rangeObj = ax_attr(targetEl, kAXSelectedTextRangeAttribute);
+                                CFRange r = CFRangeMake(0, 0);
+                                if (rangeObj && AXValueGetValue((__bridge AXValueRef)rangeObj, kAXValueTypeCFRange, &r) &&
+                                    r.location >= 0 && r.length >= 0 && (NSUInteger)(r.location + r.length) <= cur.length) {
+                                    finalVal = [cur stringByReplacingCharactersInRange:NSMakeRange((NSUInteger)r.location, (NSUInteger)r.length) withString:text];
+                                } else {
+                                    finalVal = [cur stringByAppendingString:text];
+                                }
+                            }
+                        }
+                        if (AXUIElementSetAttributeValue(targetEl, kAXValueAttribute, (__bridge CFStringRef)finalVal) == kAXErrorSuccess) {
+                            if (press_enter) {
+                                CGEventSourceRef src = CGEventSourceCreate(kCGEventSourceStatePrivate);
+                                if (src) {
+                                    usleep(12000);
+                                    post_pid_keycode((pid_t)pid, src, 36, 0);
+                                    CFRelease(src);
+                                }
+                            }
+                            CFRelease(targetEl);
+                            CFRelease(appRef);
+                            if (out_restored) *out_restored = restore_focus_if_stolen(prior_pid, (pid_t)pid);
+                            copy_cstr(press_enter ? @"AXSetValue+PidReturn" : @"AXSetValue", channel_buf, channel_cap);
+                            return 0;
+                        }
+                    }
+                    CFRelease(targetEl);
+                    targetEl = NULL;
+                }
+                CFRelease(appRef);
+            }
+        }
+
+        // Fallback: focus target if coordinates given (via PidMouse click) then type via PidUnicode.
+        CGEventSourceRef src = CGEventSourceCreate(kCGEventSourceStatePrivate);
+        if (!src) {
+            copy_cstr(@"cgevent_source_failed", channel_buf, channel_cap);
+            return -1;
+        }
+        if (has_xy) {
+            CGPoint pt = CGPointMake(x, y);
+            CGEventRef dEv = CGEventCreateMouseEvent(src, kCGEventLeftMouseDown, pt, kCGMouseButtonLeft);
+            CGEventRef uEv = CGEventCreateMouseEvent(src, kCGEventLeftMouseUp, pt, kCGMouseButtonLeft);
+            if (dEv) { CGEventPostToPid((pid_t)pid, dEv); CFRelease(dEv); }
+            usleep(12000);
+            if (uEv) { CGEventPostToPid((pid_t)pid, uEv); CFRelease(uEv); }
+            usleep(40000);
+        }
+        if (overwrite) {
+            post_pid_keycode((pid_t)pid, src, 0, kCGEventFlagMaskCommand); // Cmd+A
+            usleep(12000);
+            post_pid_keycode((pid_t)pid, src, 51, 0); // Delete
+            usleep(12000);
+        }
+        for (NSUInteger i = 0; i < text.length; i++) {
+            unichar ch = [text characterAtIndex:i];
+            if (ch == '\n' || ch == '\r') {
+                post_pid_keycode((pid_t)pid, src, 36, 0);
+                continue;
+            }
+            if (ch == '\t') {
+                post_pid_keycode((pid_t)pid, src, 48, 0);
+                continue;
+            }
+            // Handle surrogate pairs cleanly as UTF-16 slice of 1 or 2 code units.
+            NSUInteger len = 1;
+            if (CFStringIsSurrogateHighCharacter(ch) && i + 1 < text.length) {
+                len = 2;
+            }
+            UniChar buf[2];
+            buf[0] = ch;
+            if (len == 2) buf[1] = [text characterAtIndex:i + 1];
+            CGEventRef kd = CGEventCreateKeyboardEvent(src, 0, true);
+            CGEventRef ku = CGEventCreateKeyboardEvent(src, 0, false);
+            if (kd) {
+                CGEventKeyboardSetUnicodeString(kd, (UniCharCount)len, buf);
+                CGEventPostToPid((pid_t)pid, kd);
+                CFRelease(kd);
+            }
+            if (ku) {
+                CGEventKeyboardSetUnicodeString(ku, (UniCharCount)len, buf);
+                CGEventPostToPid((pid_t)pid, ku);
+                CFRelease(ku);
+            }
+            usleep(1200);
+            if (len == 2) i++;
+        }
+        if (press_enter) {
+            usleep(15000);
+            post_pid_keycode((pid_t)pid, src, 36, 0);
+        }
+        CFRelease(src);
+        usleep(35000);
+        if (out_restored) *out_restored = restore_focus_if_stolen(prior_pid, (pid_t)pid);
+        copy_cstr(@"PidUnicode", channel_buf, channel_cap);
+        return 0;
+    }
+}
+
+int soteria_macos_key_and_scroll(int pid,
+                                 uint32_t wid,
+                                 int is_scroll,
+                                 double x,
+                                 double y,
+                                 int dx,
+                                 int dy,
+                                 int keycode,
+                                 uint64_t cg_flags,
+                                 char *channel_buf,
+                                 int channel_cap,
+                                 int *out_restored) {
+    @autoreleasepool {
+        if (out_restored) *out_restored = 0;
+        if (pid <= 0) {
+            copy_cstr(@"invalid_pid", channel_buf, channel_cap);
+            return -1;
+        }
+        if (pid_is_host_ancestor((pid_t)pid)) {
+            copy_cstr(@"host_app_protected", channel_buf, channel_cap);
+            return -1;
+        }
+        CGRect wb = CGRectZero;
+        if (!get_cg_window_bounds((pid_t)pid, wid, &wb)) {
+            copy_cstr(@"target_window_gone", channel_buf, channel_cap);
+            return -1;
+        }
+        if (is_scroll && !CGRectContainsPoint(wb, CGPointMake(x, y))) {
+            copy_cstr(@"point_outside_target_window", channel_buf, channel_cap);
+            return -1;
+        }
+
+        // Refuse global OS app/desktop switchers
+        if (!is_scroll && (cg_flags & kCGEventFlagMaskCommand) && (keycode == 48 || keycode == 49)) {
+            copy_cstr(@"global_os_shortcut_blocked", channel_buf, channel_cap);
+            return -1;
+        }
+
+        // Refuse typing keys into a focused secure field
+        if (!is_scroll && AXIsProcessTrusted()) {
+            AXUIElementRef appRef = AXUIElementCreateApplication((pid_t)pid);
+            if (appRef) {
+                AXUIElementSetMessagingTimeout(appRef, 0.35f);
+                AXUIElementRef foc = (__bridge AXUIElementRef)ax_attr(appRef, kAXFocusedUIElementAttribute);
+                if (foc) {
+                    NSString *subrole = ax_attr(foc, kAXSubroleAttribute);
+                    if ([subrole isEqualToString:(__bridge NSString *)kAXSecureTextFieldSubrole]) {
+                        CFRelease(appRef);
+                        copy_cstr(@"secure_field_excluded", channel_buf, channel_cap);
+                        return -1;
+                    }
+                }
+                CFRelease(appRef);
+            }
+        }
+
+        NSRunningApplication *front = [NSWorkspace sharedWorkspace].frontmostApplication;
+        pid_t prior_pid = front ? front.processIdentifier : 0;
+        if (prior_pid == pid && user_hid_recently_active()) {
+            copy_cstr(@"user_active_in_target", channel_buf, channel_cap);
+            return -1;
+        }
+
+        CGEventSourceRef src = CGEventSourceCreate(kCGEventSourceStatePrivate);
+        if (!src) {
+            copy_cstr(@"cgevent_source_failed", channel_buf, channel_cap);
+            return -1;
+        }
+
+        if (is_scroll) {
+            CGEventRef moveEv = CGEventCreateMouseEvent(src, kCGEventMouseMoved, CGPointMake(x, y), kCGMouseButtonLeft);
+            if (moveEv) {
+                CGEventPostToPid((pid_t)pid, moveEv);
+                CFRelease(moveEv);
+            }
+            CGEventRef sc = CGEventCreateScrollWheelEvent2(
+                src, kCGScrollEventUnitLine, 2, dy, dx, 0);
+            if (sc) {
+                CGEventPostToPid((pid_t)pid, sc);
+                CFRelease(sc);
+            }
+            CFRelease(src);
+            usleep(25000);
+            if (out_restored) *out_restored = restore_focus_if_stolen(prior_pid, (pid_t)pid);
+            copy_cstr(@"PidScroll", channel_buf, channel_cap);
+            return 0;
+        }
+
+        post_pid_keycode((pid_t)pid, src, (CGKeyCode)keycode, (CGEventFlags)cg_flags);
+        CFRelease(src);
+        usleep(30000);
+        if (out_restored) *out_restored = restore_focus_if_stolen(prior_pid, (pid_t)pid);
+        copy_cstr(@"PidKey", channel_buf, channel_cap);
+        return 0;
     }
 }
 
@@ -331,12 +1263,38 @@ int soteria_macos_read_ax_text(int pid, uint32_t wid, int max_chars, char *out_b
 }
 @end
 
+@interface SoteriaPreviewReticleView : NSView
+@property (nonatomic, assign) BOOL hasNormCursor;
+@property (nonatomic, assign) double normX;
+@property (nonatomic, assign) double normY;
+@property (nonatomic, assign) BOOL clickPulse;
+@end
+
+@implementation SoteriaPreviewReticleView
+- (void)drawRect:(NSRect)dirtyRect {
+    if (!self.hasNormCursor) return;
+    CGFloat px = (CGFloat)(MAX(0.0, MIN(1.0, self.normX)) * self.bounds.size.width);
+    CGFloat py = (CGFloat)((1.0 - MAX(0.0, MIN(1.0, self.normY))) * self.bounds.size.height);
+    CGFloat r = self.clickPulse ? 11.0 : 8.0;
+    NSRect ringRect = NSMakeRect(px - r, py - r, r * 2.0, r * 2.0);
+    NSBezierPath *ring = [NSBezierPath bezierPathWithOvalInRect:ringRect];
+    [[NSColor colorWithSRGBRed:0.15 green:0.88 blue:0.98 alpha:0.95] setStroke];
+    ring.lineWidth = self.clickPulse ? 2.6 : 1.8;
+    [ring stroke];
+    NSRect dotRect = NSMakeRect(px - 2.5, py - 2.5, 5.0, 5.0);
+    NSBezierPath *dot = [NSBezierPath bezierPathWithOvalInRect:dotRect];
+    [[NSColor colorWithSRGBRed:0.25 green:0.98 blue:0.90 alpha:0.98] setFill];
+    [dot fill];
+}
+@end
+
 @interface SoteriaHudController : NSObject
 @property (nonatomic, strong) NSPanel *pillPanel;
 @property (nonatomic, strong) NSPanel *ghostPanel;
 @property (nonatomic, strong) NSTextField *titleLabel;
 @property (nonatomic, strong) NSTextField *detailLabel;
 @property (nonatomic, strong) NSImageView *previewImage;
+@property (nonatomic, strong) SoteriaPreviewReticleView *reticleView;
 @property (nonatomic, strong) SoteriaGhostCursorView *ghostView;
 @property (nonatomic, assign) CGPoint ghostStart;
 @property (nonatomic, assign) CGPoint ghostTarget;
@@ -371,12 +1329,16 @@ int soteria_macos_read_ax_text(int pid, uint32_t wid, int max_chars, char *out_b
     glass.layer.cornerRadius = 12.0;
     glass.layer.masksToBounds = YES;
 
-    self.previewImage = [[NSImageView alloc] initWithFrame:NSMakeRect(8, 64, 410, 232)];
+    NSRect imgRect = NSMakeRect(8, 64, 410, 232);
+    self.previewImage = [[NSImageView alloc] initWithFrame:imgRect];
     self.previewImage.imageScaling = NSImageScaleProportionallyUpOrDown;
     self.previewImage.wantsLayer = YES;
     self.previewImage.layer.cornerRadius = 6.0;
     self.previewImage.layer.masksToBounds = YES;
     [glass addSubview:self.previewImage];
+
+    self.reticleView = [[SoteriaPreviewReticleView alloc] initWithFrame:imgRect];
+    [glass addSubview:self.reticleView];
 
     self.titleLabel = [NSTextField labelWithString:@"Soteria Agent-S"];
     self.titleLabel.frame = NSMakeRect(12, 40, 402, 20);
@@ -418,7 +1380,6 @@ int soteria_macos_read_ax_text(int pid, uint32_t wid, int max_chars, char *out_b
     double eased = p * p * p * (p * (p * 6.0 - 15.0) + 10.0);
     double cx = self.ghostStart.x + (self.ghostTarget.x - self.ghostStart.x) * eased;
     double cy = self.ghostStart.y + (self.ghostTarget.y - self.ghostStart.y) * eased;
-    // Flip top-left logical display y to Cocoa bottom-left screen origin.
     NSScreen *main = NSScreen.screens.firstObject;
     double sh = main ? main.frame.size.height : 900.0;
     [self.ghostPanel setFrameOrigin:NSMakePoint(cx - 17.0, (sh - cy) - 17.0)];
@@ -442,6 +1403,18 @@ int soteria_macos_read_ax_text(int pid, uint32_t wid, int max_chars, char *out_b
     NSString *imgPath = cmd[@"image_path"];
     if ([imgPath isKindOfClass:NSString.class]) {
         self.previewImage.image = [[NSImage alloc] initWithContentsOfFile:imgPath];
+    }
+    NSNumber *nx = cmd[@"norm_x"];
+    NSNumber *ny = cmd[@"norm_y"];
+    if ([nx isKindOfClass:[NSNumber class]] && [ny isKindOfClass:[NSNumber class]]) {
+        self.reticleView.hasNormCursor = YES;
+        self.reticleView.normX = nx.doubleValue;
+        self.reticleView.normY = ny.doubleValue;
+        self.reticleView.clickPulse = [cmd[@"click_pulse"] boolValue];
+        [self.reticleView setNeedsDisplay:YES];
+    } else if ([type isEqualToString:@"show"]) {
+        self.reticleView.hasNormCursor = NO;
+        [self.reticleView setNeedsDisplay:YES];
     }
     if ([type isEqualToString:@"frame"]) return;
     NSString *title = cmd[@"title"] ?: @"Soteria Agent-S";

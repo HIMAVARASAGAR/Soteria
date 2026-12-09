@@ -188,6 +188,35 @@ impl Worker {
         worker
     }
 
+    pub fn set_read_only(&mut self, read_only: bool) {
+        if !read_only {
+            return;
+        }
+        let mut sys = construct_simple_worker_procedural_memory(
+            &self.platform,
+            &[
+                "click",
+                "switch_applications",
+                "open",
+                "type",
+                "drag_and_drop",
+                "highlight_text_span",
+                "set_cell_values",
+                "call_code_agent",
+                "scroll",
+                "hotkey",
+                "hold_and_press",
+            ],
+        );
+        sys.push_str(
+            "\nREAD-ONLY OBSERVATION MODE ACTIVE:\n\
+             Do NOT click, type, scroll, open apps, or change focus.\n\
+             Inspect the provided screenshot directly. Optionally call `agent.read_page()` once if readable DOM/AX text helps, then call `agent.save_to_knowledge([...])` or `agent.done()` immediately once verified.",
+        );
+        self.base_worker_sys_prompt = sys;
+        self.reset();
+    }
+
     pub fn note_recovery_feedback(&mut self, feedback: impl Into<String>) {
         self.pending_recovery_feedback = Some(feedback.into());
         self.skip_next_reflection = false;

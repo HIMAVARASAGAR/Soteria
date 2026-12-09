@@ -89,7 +89,7 @@ impl AgentS3 {
             .reflection_model
             .clone()
             .unwrap_or_else(|| config.worker_model.clone());
-        let worker = Worker::new_with_reflection_model(
+        let mut worker = Worker::new_with_reflection_model(
             env.platform_name(),
             config.worker_model,
             reflection_model,
@@ -99,6 +99,7 @@ impl AgentS3 {
             config.code_agent_budget,
             env.code_controller_enabled(),
         );
+        worker.set_read_only(env.is_read_only());
         Self {
             worker,
             max_steps: config.max_steps.clamp(1, 100),
@@ -295,9 +296,15 @@ impl AgentS3 {
                         || lower.contains("does not accept screenshot")
                         || lower.contains("rejected screenshot")
                         || lower.contains("blocked:")
+                        || lower.contains("is not running")
+                        || lower.contains("0 capturable windows")
+                        || lower.contains("matching open windows")
+                        || lower.contains("matched the specified")
+                        || lower.contains("no such file or directory")
                         || lower.contains("unauthorized")
                         || consecutive_transient_errors >= 2;
                     if fatal {
+                        env.close_hud();
                         return Err(err);
                     }
                     consecutive_transient_errors += 1;
@@ -368,7 +375,8 @@ impl AgentS3 {
 
             match &info.grounded {
                 GroundedCommand::Done => {
-                    if executed_mutating_actions == 0
+                    if !env.is_read_only()
+                        && executed_mutating_actions == 0
                         && !records.iter().any(|r: &AgentSStepRecord| {
                             matches!(r.grounded, GroundedCommand::ReadPage { .. })
                                 && !r.execution_output.starts_with("ERROR:")
@@ -415,8 +423,8 @@ impl AgentS3 {
 
                     let v_started = std::time::Instant::now();
                     final_observation_summary = build_final_observation_summary(env, &obs).await;
-                    if self.verify_outcome_with_llm
-                        && let Some(gap) = verify_screen_outcome_with_llm(
+                    if self.verify_outcome_with_llm {
+                        match verify_screen_outcome_with_llm(
                             instruction,
                             &obs,
                             final_observation_summary.as_deref(),
@@ -425,25 +433,44 @@ impl AgentS3 {
                             cancel.clone(),
                         )
                         .await
-                    {
-                        telemetry.verify_ms += v_started.elapsed().as_millis() as u64;
-                        self.worker.note_recovery_feedback(format!(
-                            "Outcome verification failed against the user's original request: {gap}. \
-                             Do NOT substitute a different site or claim partial completion. Fix the remaining steps on screen."
-                        ));
-                        if let Some(ref tx) = progress_tx {
-                            let _ = tx.send(AgentSProgress {
-                                step: step_idx + 1,
-                                max_steps: self.max_steps,
-                                summary: format!(
-                                    "Step {}/{}: outcome verifier rejected premature Done",
-                                    step_idx + 1,
-                                    self.max_steps
-                                ),
-                                detail_line: gap,
-                            });
+                        {
+                            Err(gap) => {
+                                telemetry.verify_ms += v_started.elapsed().as_millis() as u64;
+                                self.worker.note_recovery_feedback(format!(
+                                    "Outcome verification failed against the user's original request: {gap}. \
+                                     Do NOT substitute a different site or claim partial completion. Fix the remaining steps on screen."
+                                ));
+                                if let Some(ref tx) = progress_tx {
+                                    let _ = tx.send(AgentSProgress {
+                                        step: step_idx + 1,
+                                        max_steps: self.max_steps,
+                                        summary: format!(
+                                            "Step {}/{}: outcome verifier rejected premature Done",
+                                            step_idx + 1,
+                                            self.max_steps
+                                        ),
+                                        detail_line: gap,
+                                    });
+                                }
+                                continue;
+                            }
+                            Ok(Some(verified_obs)) => {
+                                let cleaned = soteria_core::redaction::redact_secrets(
+                                    &soteria_core::redaction::sanitize_terminal_text(&verified_obs),
+                                );
+                                match &mut final_observation_summary {
+                                    Some(existing) => {
+                                        existing.push_str("\nVisual verification: ");
+                                        existing.push_str(&cleaned);
+                                    }
+                                    None => {
+                                        final_observation_summary =
+                                            Some(format!("Visual verification: {cleaned}"));
+                                    }
+                                }
+                            }
+                            Ok(None) => {}
                         }
-                        continue;
                     }
                     telemetry.verify_ms += v_started.elapsed().as_millis() as u64;
 
@@ -812,7 +839,7 @@ async fn verify_screen_outcome_with_llm(
     provider: &dyn ProviderAdapter,
     model: &str,
     cancel: CancellationToken,
-) -> Option<String> {
+) -> Result<Option<String>, String> {
     use base64::Engine as _;
     use soteria_providers::{ProviderImageInput, ProviderMessage, Reasoning};
 
@@ -826,7 +853,7 @@ async fn verify_screen_outcome_with_llm(
          - Typing a search query without pressing Enter (so search results never loaded) is INCOMPLETE.\n\
          - Landing on an unrelated homepage or substitute site is INCOMPLETE.\n\
          - Claiming to read a page when only browser chrome/tabs are visible and no content was read is INCOMPLETE.\n\
-         If ALL parts of the instruction are genuinely satisfied, reply starting with `VERIFIED: ` and summarize what is visibly displayed.\n\
+         If ALL parts of the instruction are genuinely satisfied, reply starting with `VERIFIED: ` and summarize concretely what is visibly displayed.\n\
          Otherwise reply starting with `INCOMPLETE: ` followed by what is missing."
     );
     let msg = ProviderMessage::UserMultimodal {
@@ -848,20 +875,22 @@ async fn verify_screen_outcome_with_llm(
     )
     .await
     else {
-        return Some("Outcome verifier unavailable".into());
+        return Err("Outcome verifier unavailable".into());
     };
     let trimmed = out.trim();
     if let Some(rest) = trimmed.strip_prefix("INCOMPLETE:") {
-        Some(rest.trim().to_string())
+        Err(rest.trim().to_string())
     } else if trimmed.to_ascii_lowercase().starts_with("incomplete") {
-        Some(trimmed.to_string())
-    } else if trimmed
-        .strip_prefix("VERIFIED:")
-        .is_some_and(|v| !v.trim().is_empty())
-    {
-        None
+        Err(trimmed.to_string())
+    } else if let Some(rest) = trimmed.strip_prefix("VERIFIED:") {
+        let s = rest.trim();
+        if s.is_empty() {
+            Err("Verifier returned no explicit verdict".into())
+        } else {
+            Ok(Some(s.to_string()))
+        }
     } else {
-        Some("Verifier returned no explicit verdict".into())
+        Err("Verifier returned no explicit verdict".into())
     }
 }
 

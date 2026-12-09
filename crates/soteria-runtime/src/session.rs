@@ -1194,14 +1194,6 @@ Operational HID: {hid_state} | Overall host readiness: {}",
         });
         let resolved_target =
             resolved_target.ok_or("Blocked: specify the application to observe")?;
-        let resolved_target = if matches!(
-            resolved_target.trim().to_ascii_lowercase().as_str(),
-            "google chrome" | "chrome" | "google-chrome"
-        ) {
-            "agent-browser".to_string()
-        } else {
-            resolved_target
-        };
         let resolved_bg = background.unwrap_or(true);
         let env = soteria_agent_s::HostDesktopEnvironment::with_options(
             &self.cwd,

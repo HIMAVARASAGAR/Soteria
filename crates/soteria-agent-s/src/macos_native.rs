@@ -1,6 +1,7 @@
 //! Safe Rust wrapper around documented macOS AppKit / CoreGraphics / Accessibility helpers
-//! compiled from `native/macos_bridge.m` (and graceful no-op stubs on other OS targets).
+//! compiled from `native/macos_bridge.m` (and graceful stubs on other OS targets).
 
+use serde::Deserialize;
 #[cfg(target_os = "macos")]
 use std::ffi::{CStr, CString};
 use std::io::Write;
@@ -8,7 +9,7 @@ use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::Mutex;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct TargetWindowInfo {
     pub window_id: u32,
     pub pid: i32,
@@ -17,6 +18,35 @@ pub struct TargetWindowInfo {
     pub width: f64,
     pub height: f64,
     pub title: String,
+    #[serde(default)]
+    pub on_screen: bool,
+    #[serde(default)]
+    pub standard_ax: bool,
+    #[serde(default)]
+    pub is_main: bool,
+    #[serde(default)]
+    pub minimized: bool,
+    #[serde(default)]
+    pub host_app: bool,
+}
+
+#[derive(Debug, Clone)]
+pub enum WindowDiscoveryResult {
+    Found(TargetWindowInfo),
+    AppNotRunning {
+        app: String,
+        agent_browser: bool,
+    },
+    NoWindows {
+        app: String,
+        pids: Vec<i32>,
+    },
+    Ambiguous {
+        app: String,
+        windows: Vec<TargetWindowInfo>,
+        filter_miss: bool,
+    },
+    Unsupported(String),
 }
 
 #[derive(Debug, Clone)]
@@ -24,6 +54,12 @@ pub struct FrontmostAppInfo {
     pub pid: i32,
     pub name: String,
     pub bundle_id: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct MacActionOutcome {
+    pub channel: String,
+    pub focus_restored: bool,
 }
 
 #[cfg(target_os = "macos")]
@@ -34,19 +70,20 @@ unsafe extern "C" {
         bundle_buf: *mut std::ffi::c_char,
         bundle_cap: std::ffi::c_int,
     ) -> std::ffi::c_int;
-    fn soteria_macos_find_window(
+    fn soteria_macos_discover_windows(
         app_query: *const std::ffi::c_char,
         isolate_agent_browser: std::ffi::c_int,
-        pinned_pid: i32,
-        pinned_wid: u32,
-        out_wid: *mut u32,
-        out_pid: *mut std::ffi::c_int,
-        out_x: *mut f64,
-        out_y: *mut f64,
-        out_w: *mut f64,
-        out_h: *mut f64,
-        title_buf: *mut std::ffi::c_char,
-        title_cap: std::ffi::c_int,
+        window_id_filter: u32,
+        window_title_filter: *const std::ffi::c_char,
+        json_out: *mut std::ffi::c_char,
+        json_cap: std::ffi::c_int,
+    ) -> std::ffi::c_int;
+    fn soteria_macos_launch_target(
+        app_query: *const std::ffi::c_char,
+        isolate_agent_browser: std::ffi::c_int,
+        optional_url: *const std::ffi::c_char,
+        err_buf: *mut std::ffi::c_char,
+        err_cap: std::ffi::c_int,
     ) -> std::ffi::c_int;
     fn soteria_macos_read_ax_text(
         pid: std::ffi::c_int,
@@ -55,7 +92,60 @@ unsafe extern "C" {
         out_buf: *mut std::ffi::c_char,
         out_cap: std::ffi::c_int,
     ) -> std::ffi::c_int;
+    fn soteria_macos_click(
+        pid: std::ffi::c_int,
+        wid: u32,
+        x: f64,
+        y: f64,
+        num_clicks: std::ffi::c_int,
+        button_type: std::ffi::c_int,
+        hold_flags: u64,
+        allow_pid_event: std::ffi::c_int,
+        channel_buf: *mut std::ffi::c_char,
+        channel_cap: std::ffi::c_int,
+        out_restored: *mut std::ffi::c_int,
+    ) -> std::ffi::c_int;
+    fn soteria_macos_type_text(
+        pid: std::ffi::c_int,
+        wid: u32,
+        has_xy: std::ffi::c_int,
+        x: f64,
+        y: f64,
+        text_cstr: *const std::ffi::c_char,
+        overwrite: std::ffi::c_int,
+        press_enter: std::ffi::c_int,
+        channel_buf: *mut std::ffi::c_char,
+        channel_cap: std::ffi::c_int,
+        out_restored: *mut std::ffi::c_int,
+    ) -> std::ffi::c_int;
+    fn soteria_macos_key_and_scroll(
+        pid: std::ffi::c_int,
+        wid: u32,
+        is_scroll: std::ffi::c_int,
+        x: f64,
+        y: f64,
+        dx: std::ffi::c_int,
+        dy: std::ffi::c_int,
+        keycode: std::ffi::c_int,
+        cg_flags: u64,
+        channel_buf: *mut std::ffi::c_char,
+        channel_cap: std::ffi::c_int,
+        out_restored: *mut std::ffi::c_int,
+    ) -> std::ffi::c_int;
     fn soteria_macos_cu_hud_run() -> std::ffi::c_int;
+}
+
+#[derive(Debug, Deserialize)]
+struct DiscoverWindowsJson {
+    status: String,
+    #[serde(default)]
+    app: String,
+    #[serde(default)]
+    agent_browser: bool,
+    #[serde(default)]
+    pids: Vec<i32>,
+    #[serde(default)]
+    windows: Vec<TargetWindowInfo>,
 }
 
 pub fn frontmost_app() -> Option<FrontmostAppInfo> {
@@ -87,57 +177,130 @@ pub fn frontmost_app() -> Option<FrontmostAppInfo> {
     }
 }
 
+pub fn discover_windows(
+    app_query: &str,
+    isolate_agent_browser: bool,
+    window_id_filter: Option<u32>,
+    window_title_filter: Option<&str>,
+) -> WindowDiscoveryResult {
+    #[cfg(target_os = "macos")]
+    {
+        let Ok(c_query) = CString::new(app_query) else {
+            return WindowDiscoveryResult::Unsupported("Invalid app name".into());
+        };
+        let c_title = window_title_filter.and_then(|t| CString::new(t).ok());
+        let mut out = vec![0i8; 32_768];
+        let rc = unsafe {
+            soteria_macos_discover_windows(
+                c_query.as_ptr(),
+                i32::from(isolate_agent_browser),
+                window_id_filter.unwrap_or(0),
+                c_title.as_ref().map_or(std::ptr::null(), |s| s.as_ptr()),
+                out.as_mut_ptr(),
+                out.len() as std::ffi::c_int,
+            )
+        };
+        let raw = unsafe { CStr::from_ptr(out.as_ptr()) }.to_string_lossy();
+        let Ok(parsed) = serde_json::from_str::<DiscoverWindowsJson>(&raw) else {
+            return WindowDiscoveryResult::Unsupported(format!(
+                "Window discovery bridge error (rc={rc}): {raw}"
+            ));
+        };
+        let app_label = if parsed.app.is_empty() {
+            app_query.to_string()
+        } else {
+            parsed.app
+        };
+        match parsed.status.as_str() {
+            "ok" => {
+                if let Some(w) = parsed.windows.into_iter().next() {
+                    WindowDiscoveryResult::Found(w)
+                } else {
+                    WindowDiscoveryResult::NoWindows {
+                        app: app_label,
+                        pids: parsed.pids,
+                    }
+                }
+            }
+            "app_not_running" => WindowDiscoveryResult::AppNotRunning {
+                app: app_label,
+                agent_browser: parsed.agent_browser,
+            },
+            "no_windows" => WindowDiscoveryResult::NoWindows {
+                app: app_label,
+                pids: parsed.pids,
+            },
+            "ambiguous" | "filter_no_match" => WindowDiscoveryResult::Ambiguous {
+                app: app_label,
+                windows: parsed.windows,
+                filter_miss: parsed.status == "filter_no_match",
+            },
+            other => WindowDiscoveryResult::Unsupported(format!("Discovery status `{other}`")),
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (
+            app_query,
+            isolate_agent_browser,
+            window_id_filter,
+            window_title_filter,
+        );
+        WindowDiscoveryResult::Unsupported("Window discovery requires macOS".into())
+    }
+}
+
 pub fn find_window(
     app_query: &str,
     isolate_agent_browser: bool,
     pinned: Option<&TargetWindowInfo>,
 ) -> Option<TargetWindowInfo> {
+    match discover_windows(
+        app_query,
+        isolate_agent_browser,
+        pinned.map(|w| w.window_id),
+        None,
+    ) {
+        WindowDiscoveryResult::Found(w) => Some(w),
+        _ => None,
+    }
+}
+
+pub fn launch_target(
+    app_query: &str,
+    isolate_agent_browser: bool,
+    url: Option<&str>,
+) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     {
-        let c_query = CString::new(app_query).ok()?;
-        let mut wid = 0u32;
-        let mut pid = 0i32;
-        let mut x = 0.0f64;
-        let mut y = 0.0f64;
-        let mut w = 0.0f64;
-        let mut h = 0.0f64;
-        let mut title = vec![0i8; 512];
+        let c_query = CString::new(app_query).map_err(|_| "Invalid app query".to_string())?;
+        let c_url = url.and_then(|u| CString::new(u).ok());
+        let mut err_buf = vec![0i8; 512];
         let rc = unsafe {
-            soteria_macos_find_window(
+            soteria_macos_launch_target(
                 c_query.as_ptr(),
                 i32::from(isolate_agent_browser),
-                pinned.map_or(0, |w| w.pid),
-                pinned.map_or(0, |w| w.window_id),
-                &mut wid,
-                &mut pid,
-                &mut x,
-                &mut y,
-                &mut w,
-                &mut h,
-                title.as_mut_ptr(),
+                c_url.as_ref().map_or(std::ptr::null(), |u| u.as_ptr()),
+                err_buf.as_mut_ptr(),
                 512,
             )
         };
-        if rc != 0 || wid == 0 {
-            return None;
+        if rc != 0 {
+            let msg = unsafe { CStr::from_ptr(err_buf.as_ptr()) }
+                .to_string_lossy()
+                .into_owned();
+            return Err(if msg.is_empty() {
+                format!("Failed to launch `{app_query}` non-activating.")
+            } else {
+                msg
+            });
         }
-        let t = unsafe { CStr::from_ptr(title.as_ptr()) }
-            .to_string_lossy()
-            .into_owned();
-        Some(TargetWindowInfo {
-            window_id: wid,
-            pid,
-            x,
-            y,
-            width: w,
-            height: h,
-            title: t,
-        })
+        Ok(())
     }
     #[cfg(not(target_os = "macos"))]
     {
-        let _ = (app_query, isolate_agent_browser, pinned);
-        None
+        let _ = (app_query, isolate_agent_browser, url);
+        Err("macOS native launch unavailable".into())
     }
 }
 
@@ -164,6 +327,262 @@ pub fn read_ax_text(pid: i32, wid: u32, max_chars: usize) -> Option<String> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+pub fn click(
+    pid: i32,
+    wid: u32,
+    x: f64,
+    y: f64,
+    num_clicks: i32,
+    button_type: i32,
+    hold_flags: u64,
+    allow_pid_event: bool,
+) -> Result<MacActionOutcome, String> {
+    #[cfg(target_os = "macos")]
+    {
+        let mut chan = vec![0i8; 64];
+        let mut restored = 0i32;
+        let rc = unsafe {
+            soteria_macos_click(
+                pid,
+                wid,
+                x,
+                y,
+                num_clicks,
+                button_type,
+                hold_flags,
+                i32::from(allow_pid_event),
+                chan.as_mut_ptr(),
+                64,
+                &mut restored,
+            )
+        };
+        let channel = unsafe { CStr::from_ptr(chan.as_ptr()) }
+            .to_string_lossy()
+            .into_owned();
+        if rc != 0 {
+            return Err(format!("Background click on wid={wid} failed ({channel})"));
+        }
+        Ok(MacActionOutcome {
+            channel,
+            focus_restored: restored != 0,
+        })
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (
+            pid,
+            wid,
+            x,
+            y,
+            num_clicks,
+            button_type,
+            hold_flags,
+            allow_pid_event,
+        );
+        Err("macOS native bridge unavailable".into())
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn type_text(
+    pid: i32,
+    wid: u32,
+    xy: Option<(f64, f64)>,
+    text: &str,
+    overwrite: bool,
+    enter: bool,
+) -> Result<MacActionOutcome, String> {
+    #[cfg(target_os = "macos")]
+    {
+        let c_text =
+            CString::new(text).map_err(|_| "Text contains interior NUL byte".to_string())?;
+        let mut chan = vec![0i8; 64];
+        let mut restored = 0i32;
+        let (has_xy, x, y) = match xy {
+            Some((px, py)) => (1, px, py),
+            None => (0, 0.0, 0.0),
+        };
+        let rc = unsafe {
+            soteria_macos_type_text(
+                pid,
+                wid,
+                has_xy,
+                x,
+                y,
+                c_text.as_ptr(),
+                i32::from(overwrite),
+                i32::from(enter),
+                chan.as_mut_ptr(),
+                64,
+                &mut restored,
+            )
+        };
+        let channel = unsafe { CStr::from_ptr(chan.as_ptr()) }
+            .to_string_lossy()
+            .into_owned();
+        if rc != 0 {
+            return Err(format!(
+                "Background text input on wid={wid} failed ({channel})"
+            ));
+        }
+        Ok(MacActionOutcome {
+            channel,
+            focus_restored: restored != 0,
+        })
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (pid, wid, xy, text, overwrite, enter);
+        Err("macOS native bridge unavailable".into())
+    }
+}
+
+pub fn macos_keycode_and_flags(keys: &[String]) -> Option<(i32, u64)> {
+    const CMD_MASK: u64 = 1 << 20;
+    const SHIFT_MASK: u64 = 1 << 17;
+    const CTRL_MASK: u64 = 1 << 18;
+    const ALT_MASK: u64 = 1 << 19;
+
+    let mut flags = 0u64;
+    let mut main_code: Option<i32> = None;
+    for k in keys {
+        match k.trim().to_ascii_lowercase().as_str() {
+            "cmd" | "command" | "meta" | "win" | "super" => flags |= CMD_MASK,
+            "shift" => flags |= SHIFT_MASK,
+            "alt" | "option" | "opt" => flags |= ALT_MASK,
+            "ctrl" | "control" => flags |= CTRL_MASK,
+            "enter" | "return" => main_code = Some(36),
+            "tab" => main_code = Some(48),
+            "space" => main_code = Some(49),
+            "delete" | "backspace" => main_code = Some(51),
+            "forwarddelete" => main_code = Some(117),
+            "esc" | "escape" => main_code = Some(53),
+            "home" => main_code = Some(115),
+            "end" => main_code = Some(119),
+            "pageup" | "page_up" => main_code = Some(116),
+            "pagedown" | "page_down" => main_code = Some(121),
+            "left" => main_code = Some(123),
+            "right" => main_code = Some(124),
+            "down" => main_code = Some(125),
+            "up" => main_code = Some(126),
+            "a" => main_code = Some(0),
+            "b" => main_code = Some(11),
+            "c" => main_code = Some(8),
+            "d" => main_code = Some(2),
+            "e" => main_code = Some(14),
+            "f" => main_code = Some(3),
+            "g" => main_code = Some(5),
+            "h" => main_code = Some(4),
+            "i" => main_code = Some(34),
+            "j" => main_code = Some(38),
+            "k" => main_code = Some(40),
+            "l" => main_code = Some(37),
+            "m" => main_code = Some(46),
+            "n" => main_code = Some(45),
+            "o" => main_code = Some(31),
+            "p" => main_code = Some(35),
+            "q" => main_code = Some(12),
+            "r" => main_code = Some(15),
+            "s" => main_code = Some(1),
+            "t" => main_code = Some(17),
+            "u" => main_code = Some(32),
+            "v" => main_code = Some(9),
+            "w" => main_code = Some(13),
+            "x" => main_code = Some(7),
+            "y" => main_code = Some(16),
+            "z" => main_code = Some(6),
+            "0" => main_code = Some(29),
+            "1" => main_code = Some(18),
+            "2" => main_code = Some(19),
+            "3" => main_code = Some(20),
+            "4" => main_code = Some(21),
+            "5" => main_code = Some(23),
+            "6" => main_code = Some(22),
+            "7" => main_code = Some(26),
+            "8" => main_code = Some(28),
+            "9" => main_code = Some(25),
+            "-" | "minus" => main_code = Some(27),
+            "=" | "plus" => main_code = Some(24),
+            "[" => main_code = Some(33),
+            "]" => main_code = Some(30),
+            ";" => main_code = Some(41),
+            "'" => main_code = Some(39),
+            "," => main_code = Some(43),
+            "." => main_code = Some(47),
+            "/" => main_code = Some(44),
+            "\\" => main_code = Some(42),
+            "`" => main_code = Some(50),
+            "f1" => main_code = Some(122),
+            "f2" => main_code = Some(120),
+            "f3" => main_code = Some(99),
+            "f4" => main_code = Some(118),
+            "f5" => main_code = Some(96),
+            "f6" => main_code = Some(97),
+            "f7" => main_code = Some(98),
+            "f8" => main_code = Some(100),
+            "f9" => main_code = Some(101),
+            "f10" => main_code = Some(109),
+            "f11" => main_code = Some(103),
+            "f12" => main_code = Some(111),
+            _ => return None,
+        }
+    }
+    main_code.map(|kc| (kc, flags))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn key_or_scroll(
+    pid: i32,
+    wid: u32,
+    is_scroll: bool,
+    x: f64,
+    y: f64,
+    dx: i32,
+    dy: i32,
+    keycode: i32,
+    cg_flags: u64,
+) -> Result<MacActionOutcome, String> {
+    #[cfg(target_os = "macos")]
+    {
+        let mut chan = vec![0i8; 64];
+        let mut restored = 0i32;
+        let rc = unsafe {
+            soteria_macos_key_and_scroll(
+                pid,
+                wid,
+                i32::from(is_scroll),
+                x,
+                y,
+                dx,
+                dy,
+                keycode,
+                cg_flags,
+                chan.as_mut_ptr(),
+                64,
+                &mut restored,
+            )
+        };
+        let channel = unsafe { CStr::from_ptr(chan.as_ptr()) }
+            .to_string_lossy()
+            .into_owned();
+        if rc != 0 {
+            return Err(format!(
+                "Background key/scroll on wid={wid} failed ({channel})"
+            ));
+        }
+        Ok(MacActionOutcome {
+            channel,
+            focus_restored: restored != 0,
+        })
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (pid, wid, is_scroll, x, y, dx, dy, keycode, cg_flags);
+        Err("macOS native bridge unavailable".into())
+    }
+}
+
 pub fn run_cu_hud_process() -> i32 {
     #[cfg(target_os = "macos")]
     unsafe {
@@ -175,7 +594,7 @@ pub fn run_cu_hud_process() -> i32 {
     }
 }
 
-/// Optional subprocess handle driving `soteria --cu-hud` for live floating preview + ghost cursor.
+/// Subprocess handle driving `soteria --cu-hud` for floating preview + ghost cursor.
 pub struct LiveOverlayHud {
     child: Mutex<Option<Child>>,
 }
@@ -205,7 +624,6 @@ impl LiveOverlayHud {
         let Ok(exe) = std::env::current_exe() else {
             return;
         };
-        // Avoid spawning inside unit test binaries unless explicitly `--cu-hud` is supported
         if exe.file_name().is_some_and(|n| n != "soteria") {
             return;
         }
@@ -225,6 +643,7 @@ impl LiveOverlayHud {
         title: &str,
         detail: &str,
         cursor: Option<(f64, f64, bool)>,
+        norm_cursor: Option<(f64, f64, bool)>,
         image_path: Option<&Path>,
     ) {
         self.ensure_started();
@@ -245,6 +664,11 @@ impl LiveOverlayHud {
             obj["cursor_y"] = serde_json::json!(y);
             obj["click_pulse"] = serde_json::json!(pulse);
         }
+        if let Some((nx, ny, pulse)) = norm_cursor {
+            obj["norm_x"] = serde_json::json!(nx);
+            obj["norm_y"] = serde_json::json!(ny);
+            obj["click_pulse"] = serde_json::json!(pulse);
+        }
         if let Some(p) = image_path {
             obj["image_path"] = serde_json::json!(p.display().to_string());
         }
@@ -252,14 +676,17 @@ impl LiveOverlayHud {
         let _ = stdin.flush();
     }
 
-    pub fn refresh_frame(&self, path: Option<&Path>) {
+    pub fn refresh_frame(&self, path: Option<&Path>, norm_cursor: Option<(f64, f64, bool)>) {
         let mut child = self.child.lock().expect("hud child");
         if let Some(stdin) = child.as_mut().and_then(|c| c.stdin.as_mut()) {
-            let _ = writeln!(
-                stdin,
-                "{}",
-                serde_json::json!({"type": "frame", "image_path": path})
-            );
+            let mut obj = serde_json::json!({"type": "frame", "image_path": path});
+            if let Some((nx, ny, pulse)) = norm_cursor {
+                obj["norm_x"] = serde_json::json!(nx);
+                obj["norm_y"] = serde_json::json!(ny);
+                obj["click_pulse"] = serde_json::json!(pulse);
+            }
+            let _ = writeln!(stdin, "{}", obj);
+            let _ = stdin.flush();
         }
     }
 
@@ -270,6 +697,8 @@ impl LiveOverlayHud {
                 let _ = writeln!(stdin, "{{\"type\":\"quit\"}}");
                 let _ = stdin.flush();
             }
+            std::thread::sleep(std::time::Duration::from_millis(40));
+            let _ = child.kill();
             let _ = child.wait();
         }
     }
