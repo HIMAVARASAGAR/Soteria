@@ -261,9 +261,7 @@ impl HookRegistry {
 
         for rule in matching {
             // Workspace hooks require explicit Trusted mode.
-            if matches!(rule.source_kind, HookSourceKind::Workspace)
-                && trust_mode != TrustMode::Trusted
-            {
+            if trust_mode != TrustMode::Trusted {
                 skipped_untrusted += 1;
                 continue;
             }
@@ -299,6 +297,16 @@ impl HookRegistry {
                         stderr_acc.push('\n');
                     }
                     stderr_acc.push_str(&err);
+                    if matches!(event, HookEvent::PreToolUse | HookEvent::UserPromptSubmit) {
+                        return HookExecutionOutcome {
+                            blocked: true,
+                            reason: Some(err),
+                            stdout: stdout_acc,
+                            stderr: stderr_acc,
+                            hooks_run,
+                            skipped_untrusted,
+                        };
+                    }
                 }
             }
         }
@@ -327,13 +335,13 @@ async fn run_single_hook(
     payload: &Value,
     cwd: &Path,
 ) -> Result<SingleHookOutput, String> {
-    let mut cmd = if cfg!(windows) {
-        let mut c = tokio::process::Command::new("cmd");
-        c.args(["/C", &rule.command]);
-        c
-    } else {
-        sandboxed_command_async(cwd, "sh", &["-lc", &rule.command], true)
-    };
+    let mut cmd = sandboxed_command_async(
+        cwd,
+        "/bin/sh",
+        &["-c", &rule.command],
+        soteria_security::sandbox::WorkspaceAccess::ReadOnly,
+    )
+    .map_err(|err| format!("Hook sandbox unavailable: {err}"))?;
     cmd.current_dir(cwd)
         .env_clear()
         .envs(child_environment())
@@ -381,7 +389,12 @@ async fn run_single_hook(
     let stderr = sanitize_terminal_text(&redact_secrets(&stderr_raw))
         .trim()
         .to_string();
-    let code = output.status.code().unwrap_or(1);
+    let code = output.status.code().ok_or_else(|| {
+        format!(
+            "Hook {} terminated before returning a decision",
+            rule.source
+        )
+    })?;
 
     let mut blocked = code == 2;
     let mut reason = if blocked {

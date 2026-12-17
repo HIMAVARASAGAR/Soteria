@@ -80,7 +80,7 @@ fn adversarial_read_only_overrides_permissive_allow_rules() {
     let trusted = WorkspaceTrustPolicy::new("/repo", TrustMode::Trusted);
     assert_eq!(
         rules.evaluate(&trusted, "Bash", false, None, Some("echo hi")),
-        ToolAuthorization::Allow
+        ToolAuthorization::NeedsApproval
     );
     assert!(matches!(
         rules.evaluate(&trusted, "Bash", false, None, Some("rm -rf /")),

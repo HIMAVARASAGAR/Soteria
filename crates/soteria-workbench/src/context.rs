@@ -219,12 +219,12 @@ pub fn build_context_accounting_report_with_limits(
             is_deferred: false,
         },
         ContextCategory {
-            name: "MCP tools (deferred)".into(),
+            name: "Deferred MCP tools".into(),
             tokens: demand.deferred_mcp_tokens,
             is_deferred: true,
         },
         ContextCategory {
-            name: "System tools (deferred)".into(),
+            name: "Deferred system tools".into(),
             tokens: demand.deferred_system_tool_tokens,
             is_deferred: true,
         },
@@ -358,7 +358,7 @@ impl AutoCompactCircuitBreaker {
 
 impl std::fmt::Display for RequestSizeReport {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        writeln!(f, "Request context size")?;
+        writeln!(f, "Soteria request budget")?;
         writeln!(
             f,
             "Estimated context load: {} tokens (roughly {} bytes at 4 bytes/token)",
@@ -375,7 +375,7 @@ impl std::fmt::Display for RequestSizeReport {
         }
         writeln!(f, "Wire size depends on provider encoding and attachments.")?;
         if self.contributors.is_empty() {
-            return write!(f, "No request contributors found for the current context.");
+            return write!(f, "There are no items to measure in this turn.");
         }
         writeln!(f, "\nTop contributors")?;
         for row in self.contributors.iter().take(10) {

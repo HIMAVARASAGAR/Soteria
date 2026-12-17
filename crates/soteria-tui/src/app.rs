@@ -132,6 +132,12 @@ pub enum ModalState {
 
 #[derive(Debug, Clone)]
 pub enum TranscriptItem {
+    WorkSummary {
+        duration_ms: u64,
+        outcome: soteria_core::events::TurnOutcome,
+        history_len: usize,
+        expanded: bool,
+    },
     User {
         text: String,
     },
@@ -213,6 +219,7 @@ pub struct AppStateSnapshot {
     pub transcript: Vec<TranscriptItem>,
     pub expanded_tools: HashSet<String>,
     pub expand_details: bool,
+    pub exit_hint: Option<(char, Instant)>,
     pub active_turn_id: Option<String>,
     pub active_turn_spinner: Option<ActiveTurnSpinner>,
     pub queued_prompts: Vec<String>,
@@ -233,6 +240,72 @@ pub enum ConversationChange {
     Fresh,
     Resume(String),
     Branch,
+}
+
+fn finish_transcript_turn(
+    items: &mut Vec<TranscriptItem>,
+    duration_ms: u64,
+    outcome: soteria_core::events::TurnOutcome,
+) {
+    use soteria_core::events::TurnOutcome;
+    let start = items
+        .iter()
+        .rposition(|item| matches!(item, TranscriptItem::User { .. }))
+        .map_or(0, |i| i + 1);
+    for item in &mut items[start..] {
+        if let TranscriptItem::ToolEvent {
+            is_running,
+            is_error,
+            summary,
+            status_glyph,
+            ..
+        } = item
+            && *is_running
+        {
+            *is_running = false;
+            *is_error = true;
+            *status_glyph = '×';
+            *summary = "Interrupted".into();
+        }
+    }
+    let mut end = items.len();
+    if outcome == TurnOutcome::Completed
+        && let Some(TranscriptItem::Assistant {
+            turn_id,
+            text,
+            thinking,
+            ..
+        }) = items.last_mut()
+        && !text.trim().is_empty()
+    {
+        if thinking.is_some() {
+            let final_item = TranscriptItem::Assistant {
+                turn_id: turn_id.clone(),
+                text: std::mem::take(text),
+                thinking: None,
+                thinking_expanded: false,
+            };
+            items.push(final_item);
+        } else {
+            end -= 1;
+        }
+    } else if matches!(
+        items.last(),
+        Some(TranscriptItem::SystemNotice { is_error: true, .. })
+    ) {
+        end -= 1;
+    }
+    if end > start || outcome != TurnOutcome::Completed {
+        items.insert(
+            start,
+            TranscriptItem::WorkSummary {
+                duration_ms,
+                outcome,
+                history_len: end.saturating_sub(start),
+                expanded: false,
+            },
+        );
+    }
 }
 
 fn conversation_transcript(session: &RuntimeSession) -> Vec<TranscriptItem> {
@@ -379,6 +452,22 @@ fn conversation_transcript(session: &RuntimeSession) -> Vec<TranscriptItem> {
                     });
                 }
             }
+            "turn_end" => {
+                if let Ok(end) = serde_json::from_str::<serde_json::Value>(&m.content)
+                    && let (Some(ms), Ok(outcome)) = (
+                        end["duration_ms"].as_u64(),
+                        serde_json::from_value(end["outcome"].clone()),
+                    )
+                {
+                    if let Some(reason) = end["error"].as_str() {
+                        out.push(TranscriptItem::SystemNotice {
+                            text: reason.into(),
+                            is_error: true,
+                        });
+                    }
+                    finish_transcript_turn(&mut out, ms, outcome);
+                }
+            }
             _ => {}
         }
     }
@@ -437,6 +526,7 @@ pub async fn run_interactive_tui(
         transcript: conversation_transcript(&session),
         expanded_tools: HashSet::new(),
         expand_details: false,
+        exit_hint: None,
         active_turn_id: None,
         active_turn_spinner: None,
         queued_prompts: session.queued_prompts(),
@@ -487,7 +577,8 @@ pub async fn run_interactive_tui(
         state.scroll_from_bottom = state.scroll_from_bottom.min(hits.transcript_max_scroll);
 
         tokio::select! {
-            _ = tick.tick(), if state.active_turn_spinner.is_some() => {
+            _ = tick.tick(), if state.active_turn_spinner.is_some() || state.exit_hint.is_some() => {
+                if state.exit_hint.is_some_and(|(_, until)| Instant::now() >= until) { state.exit_hint = None; }
                 if let Some(sp) = &mut state.active_turn_spinner {
                     sp.frame_idx = sp.frame_idx.wrapping_add(1);
                 }
@@ -900,7 +991,13 @@ fn apply_runtime_event(state: &mut AppStateSnapshot, ev: RuntimeEvent, session: 
                 state.modal = ModalState::None;
             }
         }
-        RuntimeEvent::TurnCompleted { cancelled, .. } => {
+        RuntimeEvent::TurnCompleted {
+            cancelled,
+            duration_ms,
+            outcome,
+            ..
+        } => {
+            finish_transcript_turn(&mut state.transcript, duration_ms, outcome);
             state.active_turn_id = None;
             state.active_turn_spinner = None;
             if let Some(u) = session.last_usage() {
@@ -997,8 +1094,25 @@ fn handle_key_event(
     if key.modifiers.contains(KeyModifiers::CONTROL)
         && matches!(key.code, KeyCode::Char('c') | KeyCode::Char('d'))
     {
-        session.cancel_active_turn();
-        return true;
+        if key.kind != KeyEventKind::Press {
+            return false;
+        }
+        let KeyCode::Char(ch) = key.code else {
+            unreachable!()
+        };
+        let now = Instant::now();
+        if state
+            .exit_hint
+            .is_some_and(|(previous, until)| previous == ch && now <= until)
+        {
+            session.cancel_active_turn();
+            return true;
+        }
+        if ch == 'c' {
+            session.cancel_active_turn();
+        }
+        state.exit_hint = Some((ch, now + Duration::from_millis(800)));
+        return false;
     }
 
     match &mut state.modal {
@@ -1026,10 +1140,11 @@ fn handle_key_event(
             selected_idx,
         } => {
             let req_id = request.id.clone();
+            let count = request.choices.len().clamp(2, 3);
             match key.code {
-                KeyCode::Left | KeyCode::Up => *selected_idx = (*selected_idx + 2) % 3,
+                KeyCode::Left | KeyCode::Up => *selected_idx = (*selected_idx + count - 1) % count,
                 KeyCode::Right | KeyCode::Down | KeyCode::Tab => {
-                    *selected_idx = (*selected_idx + 1) % 3
+                    *selected_idx = (*selected_idx + 1) % count
                 }
                 KeyCode::Esc | KeyCode::Char('n') => {
                     session.resolve_permission(&req_id, ApprovalChoice::Deny);
@@ -1561,6 +1676,13 @@ fn handle_mouse_event(
                 .find(|(rect, _)| rect.contains((x, y).into()))
             {
                 match target {
+                    TranscriptHit::Work(idx) => {
+                        if let Some(TranscriptItem::WorkSummary { expanded, .. }) =
+                            state.transcript.get_mut(*idx)
+                        {
+                            *expanded = !*expanded;
+                        }
+                    }
                     TranscriptHit::Tool(tool_id) => {
                         if !state.expanded_tools.remove(tool_id) {
                             state.expanded_tools.insert(tool_id.clone());
@@ -1897,8 +2019,8 @@ fn handle_composer_submit(
                     text: "/model opens the catalog. /model <id> selects an identifier. /model default restores the configured model.".into(),
                     is_error: false,
                 }),
-                "list" | "show" | "display" | "current" | "view" | "get" | "check" | "describe"
-                | "print" | "version" | "about" | "status" | "?" => {
+                "?" | "about" | "check" | "current" | "describe" | "display" | "get" | "list"
+                | "print" | "show" | "status" | "version" | "view" => {
                     state.transcript.push(TranscriptItem::SystemNotice {
                         text: format!(
                             "Current model: {} (reasoning: {})",
@@ -2346,7 +2468,7 @@ fn handle_composer_submit(
                                     format!(
                                         "Agent-S3 {} · {} step(s).",
                                         rep.completion_status,
-                                        rep.steps.len()
+                                        rep.telemetry.planning_steps
                                     ),
                                     rep.completion_status != "DONE",
                                 ),
@@ -2379,12 +2501,14 @@ fn handle_composer_submit(
             &session.cwd,
             "/bin/sh",
             &["-c", trimmed],
-            true,
+            soteria_security::sandbox::WorkspaceAccess::Writable,
         )
-        .env_clear()
-        .envs(soteria_security::child_env::child_environment())
-        .current_dir(&session.cwd)
-        .output();
+        .and_then(|mut cmd| {
+            cmd.env_clear()
+                .envs(soteria_security::child_env::child_environment())
+                .current_dir(&session.cwd)
+                .output()
+        });
         match out {
             Ok(o) => {
                 let combined = format!(

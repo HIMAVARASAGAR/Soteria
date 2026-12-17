@@ -347,6 +347,12 @@ impl RuntimeTool for EditFileTool {
         let Some(new_s) = input.get("new_string").and_then(|v| v.as_str()) else {
             return err_res("Missing `new_string`".into(), "Missing new_string".into());
         };
+        if is_sensitive_credential_path(workspace_root, Path::new(raw_path)) {
+            return err_res(
+                "Access to this credential path is blocked".into(),
+                "Path blocked".into(),
+            );
+        }
         let resolved = match ensure_contained_path(workspace_root, Path::new(raw_path)) {
             Ok(p) => p,
             Err(e) => {
@@ -371,7 +377,7 @@ impl RuntimeTool for EditFileTool {
         let updated = existing.replacen(old_s, new_s, 1);
         let (insertions, deletions, unified_diff) =
             compute_unified_diff(raw_path, &existing, &updated);
-        match tokio::fs::write(&resolved, updated).await {
+        match write_workspace_file(workspace_root, &resolved, updated.as_bytes()) {
             Ok(()) => ToolExecutionResult {
                 output: format!("Updated {raw_path} (+{insertions} -{deletions})\n{unified_diff}"),
                 is_error: false,
@@ -386,6 +392,40 @@ impl RuntimeTool for EditFileTool {
             Err(e) => err_res(format!("Write failed: {e}"), "Write failed".into()),
         }
     }
+}
+
+#[cfg(unix)]
+struct ShellProcessGroup(i32);
+
+#[cfg(unix)]
+impl Drop for ShellProcessGroup {
+    fn drop(&mut self) {
+        // The child is spawned as leader of a new process group for this call.
+        unsafe {
+            libc::killpg(self.0, libc::SIGKILL);
+        }
+    }
+}
+
+async fn drain_output(mut stream: impl tokio::io::AsyncRead + Unpin) -> std::io::Result<String> {
+    use tokio::io::AsyncReadExt;
+    let mut kept = Vec::new();
+    let mut buf = [0; 4096];
+    let mut truncated = false;
+    loop {
+        let n = stream.read(&mut buf).await?;
+        if n == 0 {
+            break;
+        }
+        let keep = n.min((24 * 1024usize).saturating_sub(kept.len()));
+        kept.extend_from_slice(&buf[..keep]);
+        truncated |= keep < n;
+    }
+    let mut text = String::from_utf8_lossy(&kept).into_owned();
+    if truncated {
+        text.push_str("\n[output truncated]");
+    }
+    Ok(text)
 }
 
 pub struct BashTool;
@@ -422,42 +462,142 @@ impl RuntimeTool for BashTool {
             return err_res("Missing `command`".into(), "Missing command".into());
         };
 
-        let mut cmd = sandboxed_command_async(workspace_root, "/bin/sh", &["-c", command], true);
+        if let Some(reason) = soteria_security::approval::host_shell_denial(command) {
+            return err_res(reason.into(), "Denied by policy".into());
+        }
+        let mut cmd = match sandboxed_command_async(
+            workspace_root,
+            "/bin/sh",
+            &["-c", command],
+            soteria_security::sandbox::WorkspaceAccess::Writable,
+        ) {
+            Ok(cmd) => cmd,
+            Err(err) => return err_res(err.to_string(), "Sandbox unavailable".into()),
+        };
         cmd.env_clear()
             .envs(soteria_security::child_env::child_environment())
             .current_dir(workspace_root);
         cmd.kill_on_drop(true);
 
-        let child = tokio::select! {
-            _ = cancel.cancelled() => {
-                return err_res("Shell execution cancelled".into(), "Cancelled".into());
-            }
-            res = cmd.output() => res,
-        };
-        match child {
-            Ok(out) => {
-                let code = out.status.code().unwrap_or(-1);
-                let stdout = String::from_utf8_lossy(&out.stdout);
-                let stderr = String::from_utf8_lossy(&out.stderr);
-                let combined = format!("{stdout}{stderr}");
-                let safe = bound_tool_output(
-                    &sanitize_terminal_text(&redact_secrets(&combined)),
-                    24 * 1024,
+        cmd.stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        #[cfg(unix)]
+        cmd.process_group(0);
+        let mut child = match cmd.spawn() {
+            Ok(child) => child,
+            Err(err) => {
+                return err_res(
+                    format!("Confined shell could not start: {err}"),
+                    "Sandbox unavailable".into(),
                 );
+            }
+        };
+        #[cfg(unix)]
+        let group = ShellProcessGroup(child.id().expect("spawned child") as i32);
+        let stdout = child.stdout.take().expect("piped stdout");
+        let stderr = child.stderr.take().expect("piped stderr");
+        let wait = async {
+            let status = child.wait().await;
+            #[cfg(unix)]
+            drop(group);
+            status
+        };
+        let result = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return err_res("Shell execution cancelled".into(), "Cancelled".into()),
+            _ = tokio::time::sleep(std::time::Duration::from_secs(120)) => return err_res("Shell exceeded its 120 second deadline".into(), "Timed out".into()),
+            result = async { tokio::try_join!(wait, drain_output(stdout), drain_output(stderr)) } => result,
+        };
+        match result {
+            Ok((status, stdout, stderr)) => {
+                let code = status.code().unwrap_or(-1);
+                let output = match (stdout.is_empty(), stderr.is_empty()) {
+                    (true, true) => format!("(exit {code})"),
+                    (_, true) => stdout,
+                    (true, _) => format!("stderr:\n{stderr}"),
+                    _ => format!("{stdout}\nstderr:\n{stderr}"),
+                };
                 ToolExecutionResult {
-                    output: if safe.is_empty() {
-                        format!("(exit {code})")
-                    } else {
-                        safe
-                    },
-                    is_error: !out.status.success(),
+                    output: sanitize_terminal_text(&redact_secrets(&output)),
+                    is_error: !status.success(),
                     summary: format!("Exit {code}"),
                     file_diff: None,
                 }
             }
-            Err(e) => err_res(format!("Spawn failed: {e}"), "Spawn failed".into()),
+            Err(err) => err_res(format!("Shell failed: {err}"), "Shell failed".into()),
         }
     }
+}
+
+/// Commit through the resolved parent directory. A swapped symlink cannot redirect
+/// the operation and an existing hard link is replaced without changing other links.
+#[cfg(unix)]
+fn write_workspace_file(root: &Path, path: &Path, content: &[u8]) -> std::io::Result<()> {
+    use rustix::fs::{AtFlags, Mode, OFlags, mkdirat, open, openat, renameat, unlinkat};
+    use std::io::Write;
+    let root = root.canonicalize()?;
+    let relative = path.strip_prefix(&root).map_err(std::io::Error::other)?;
+    let name = relative
+        .file_name()
+        .ok_or_else(|| std::io::Error::other("Expected file name"))?;
+    let dirs = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW;
+    let mut dir = open(&root, dirs, Mode::empty())?;
+    for component in relative.parent().into_iter().flat_map(Path::components) {
+        let std::path::Component::Normal(child) = component else {
+            return Err(std::io::Error::other("Expected resolved directory"));
+        };
+        dir = match openat(&dir, child, dirs, Mode::empty()) {
+            Err(rustix::io::Errno::NOENT) => {
+                match mkdirat(&dir, child, Mode::from_raw_mode(0o755)) {
+                    Ok(()) | Err(rustix::io::Errno::EXIST) => {}
+                    Err(err) => return Err(err.into()),
+                }
+                openat(&dir, child, dirs, Mode::empty())?
+            }
+            result => result?,
+        };
+    }
+    let mode = match rustix::fs::statat(&dir, name, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(st)
+            if rustix::fs::FileType::from_raw_mode(st.st_mode)
+                == rustix::fs::FileType::RegularFile =>
+        {
+            Some(st.st_mode & 0o777)
+        }
+        Ok(_) => return Err(std::io::Error::other("Expected regular file")),
+        Err(rustix::io::Errno::NOENT) => None,
+        Err(err) => return Err(err.into()),
+    };
+    let temp = format!(".soteria-write-{}", uuid::Uuid::new_v4());
+    let fd = openat(
+        &dir,
+        temp.as_str(),
+        OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC,
+        Mode::from_raw_mode(0o600),
+    )?;
+    let mut file = std::fs::File::from(fd);
+    let result = (|| {
+        file.write_all(content)?;
+        if let Some(mode) = mode {
+            rustix::fs::fchmod(&file, Mode::from_raw_mode(mode))?;
+        }
+        renameat(&dir, temp.as_str(), &dir, name)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = unlinkat(&dir, temp.as_str(), AtFlags::empty());
+    }
+    result
+}
+
+#[cfg(not(unix))]
+fn write_workspace_file(root: &Path, path: &Path, content: &[u8]) -> std::io::Result<()> {
+    let resolved = ensure_contained_path(root, path).map_err(std::io::Error::other)?;
+    if let Some(parent) = resolved.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(resolved, content)
 }
 
 pub struct WriteFileTool;
@@ -500,6 +640,12 @@ impl RuntimeTool for WriteFileTool {
         let Some(content) = input.get("content").and_then(|v| v.as_str()) else {
             return err_res("Missing `content`".into(), "Missing content".into());
         };
+        if is_sensitive_credential_path(workspace_root, Path::new(raw_path)) {
+            return err_res(
+                "Access to this credential path is blocked".into(),
+                "Path blocked".into(),
+            );
+        }
         let resolved = match ensure_contained_path(workspace_root, Path::new(raw_path)) {
             Ok(p) => p,
             Err(e) => {
@@ -514,10 +660,7 @@ impl RuntimeTool for WriteFileTool {
         };
         let (insertions, deletions, unified_diff) =
             compute_unified_diff(raw_path, prior.as_deref().unwrap_or(""), content);
-        if let Some(parent) = resolved.parent() {
-            let _ = tokio::fs::create_dir_all(parent).await;
-        }
-        match tokio::fs::write(&resolved, content).await {
+        match write_workspace_file(workspace_root, &resolved, content.as_bytes()) {
             Ok(()) => ToolExecutionResult {
                 output: format!(
                     "Wrote {} bytes to {raw_path} (+{insertions} -{deletions})\n{unified_diff}",
@@ -593,8 +736,8 @@ impl RuntimeTool for GrepTool {
             if !entry.file_type().is_some_and(|ft| ft.is_file()) {
                 continue;
             }
-            if entry.path().canonicalize().is_ok_and(|c| {
-                !c.starts_with(&canon_root) || is_sensitive_credential_path(workspace_root, &c)
+            if !entry.path().canonicalize().is_ok_and(|c| {
+                c.starts_with(&canon_root) && !is_sensitive_credential_path(workspace_root, &c)
             }) {
                 continue;
             }

@@ -7,6 +7,7 @@
 #import <ApplicationServices/ApplicationServices.h>
 #import <CoreGraphics/CoreGraphics.h>
 #import <Foundation/Foundation.h>
+#import <ScreenCaptureKit/ScreenCaptureKit.h>
 #include <math.h>
 #include <stdint.h>
 #include <string.h>
@@ -14,6 +15,14 @@
 #include <unistd.h>
 
 extern void CGEventPostToPid(pid_t pid, CGEventRef event);
+
+void soteria_capture_permissions(bool *screen, bool *ax, uint32_t *width, uint32_t *height) {
+    *screen = CGPreflightScreenCaptureAccess();
+    *ax = AXIsProcessTrusted();
+    CGRect bounds = CGDisplayBounds(CGMainDisplayID());
+    *width = (uint32_t)bounds.size.width;
+    *height = (uint32_t)bounds.size.height;
+}
 
 static void copy_cstr(NSString *src, char *buf, int cap) {
     if (!buf || cap <= 0) return;
@@ -215,30 +224,12 @@ static AXUIElementRef resolve_ax_window_for_cg(AXUIElementRef appRef, uint32_t w
             return w;
         }
     }
-    if (cg_bounds.size.width > 1.0 && cg_bounds.size.height > 1.0) {
-        for (id wObj in windows) {
-            AXUIElementRef w = (__bridge AXUIElementRef)wObj;
-            CGRect ab = CGRectZero;
-            if (ax_rect(w, &ab) &&
-                fabs(ab.origin.x - cg_bounds.origin.x) <= 4.0 &&
-                fabs(ab.origin.y - cg_bounds.origin.y) <= 4.0 &&
-                fabs(ab.size.width - cg_bounds.size.width) <= 4.0 &&
-                fabs(ab.size.height - cg_bounds.size.height) <= 4.0) {
-                CFRetain(w);
-                return w;
-            }
-        }
-    }
-    if (windows.count == 1) {
-        AXUIElementRef w = (__bridge AXUIElementRef)windows[0];
-        CFRetain(w);
-        return w;
-    }
+    // AXWindowNumber is optional. Geometry alone does not establish identity.
     return NULL;
 }
 
 static BOOL element_belongs_to_window(AXUIElementRef el, uint32_t target_wid, CGRect target_bounds) {
-    if (!el || target_wid == 0) return YES;
+    if (!el || target_wid == 0) return NO;
     AXUIElementRef win = (__bridge AXUIElementRef)ax_attr(el, kAXWindowAttribute);
     if (!win) {
         AXUIElementRef cur = el;
@@ -251,7 +242,7 @@ static BOOL element_belongs_to_window(AXUIElementRef el, uint32_t target_wid, CG
             cur = (__bridge AXUIElementRef)ax_attr(cur, kAXParentAttribute);
         }
     }
-    if (!win) return YES;
+    if (!win) return NO;
     NSNumber *num = ax_attr(win, CFSTR("AXWindowNumber"));
     if ([num isKindOfClass:[NSNumber class]]) {
         return num.unsignedIntValue == target_wid;
@@ -263,7 +254,7 @@ static BOOL element_belongs_to_window(AXUIElementRef el, uint32_t target_wid, CG
                fabs(wb.size.width - target_bounds.size.width) <= 6.0 &&
                fabs(wb.size.height - target_bounds.size.height) <= 6.0;
     }
-    return YES;
+    return NO;
 }
 
 int soteria_macos_frontmost_app(char *name_buf, int name_cap, char *bundle_buf, int bundle_cap) {
@@ -736,13 +727,15 @@ int soteria_macos_read_ax_text(int pid, uint32_t wid, int max_chars, char *out_b
             copy_cstr(@"", out_buf, out_cap);
             return -1;
         }
-        enable_web_ax_if_needed((pid_t)pid);
         AXUIElementRef root = AXUIElementCreateApplication((pid_t)pid);
         if (!root) return -1;
         AXUIElementSetMessagingTimeout(root, 1.5f);
 
         CGRect cg_bounds = CGRectZero;
-        get_cg_window_bounds((pid_t)pid, wid, &cg_bounds);
+        if (!wid || !get_cg_window_bounds((pid_t)pid, wid, &cg_bounds)) {
+            CFRelease(root);
+            return -1;
+        }
         AXUIElementRef winRef = resolve_ax_window_for_cg(root, wid, cg_bounds);
         if (!winRef) {
             CFRelease(root);
@@ -1288,6 +1281,18 @@ int soteria_macos_key_and_scroll(int pid,
 }
 @end
 
+// Query only the selected CG window when validating the preview. A title change
+// invalidates this observation session just as it does in the provider capture path.
+static BOOL preview_target_matches(pid_t pid, CGWindowID wid, NSString *title) {
+    if (pid <= 0 || wid == 0) return NO;
+    NSArray *infos = CFBridgingRelease(CGWindowListCopyWindowInfo(kCGWindowListOptionIncludingWindow, wid));
+    NSDictionary *info = infos.firstObject;
+    return [info[(id)kCGWindowNumber] unsignedIntValue] == wid &&
+        [info[(id)kCGWindowOwnerPID] intValue] == pid &&
+        [info[(id)kCGWindowIsOnscreen] boolValue] &&
+        [(info[(id)kCGWindowName] ?: @"") isEqualToString:title];
+}
+
 @interface SoteriaHudController : NSObject
 @property (nonatomic, strong) NSPanel *pillPanel;
 @property (nonatomic, strong) NSPanel *ghostPanel;
@@ -1301,6 +1306,13 @@ int soteria_macos_key_and_scroll(int pid,
 @property (nonatomic, assign) NSTimeInterval motionStart;
 @property (nonatomic, assign) NSTimeInterval motionDuration;
 @property (nonatomic, strong) NSTimer *timer;
+@property (nonatomic, assign) CGWindowID previewWindow;
+@property (nonatomic, assign) pid_t previewPid;
+@property (nonatomic, copy) NSString *previewTitle;
+@property (nonatomic, strong) SCContentFilter *previewFilter API_AVAILABLE(macos(12.3));
+@property (nonatomic, assign) BOOL fetchingFrame;
+@property (nonatomic, assign) NSTimeInterval nextFrame;
+
 @end
 
 @implementation SoteriaHudController
@@ -1372,7 +1384,62 @@ int soteria_macos_key_and_scroll(int pid,
                                                  repeats:YES];
 }
 
+- (void)bindPreview:(NSDictionary *)cmd API_AVAILABLE(macos(14.2)) {
+    if (self.previewWindow) return;
+    self.previewWindow = [cmd[@"wid"] unsignedIntValue];
+    self.previewPid = [cmd[@"pid"] intValue];
+    self.previewTitle = cmd[@"window_title"] ?: @"";
+    if (!preview_target_matches(self.previewPid, self.previewWindow, self.previewTitle)) return;
+    [SCShareableContent getShareableContentExcludingDesktopWindows:YES onScreenWindowsOnly:YES
+        completionHandler:^(SCShareableContent *content, NSError *error) {
+            for (SCWindow *window in content.windows) {
+                if (window.windowID == self.previewWindow && window.owningApplication.processID == self.previewPid) {
+                    dispatch_async(dispatch_get_main_queue(), ^{
+                        self.previewFilter = [[SCContentFilter alloc] initWithDesktopIndependentWindow:window];
+                    });
+                    break;
+                }
+            }
+        }];
+}
+
+- (void)refreshPreview API_AVAILABLE(macos(14.2)) {
+    NSTimeInterval now = NSProcessInfo.processInfo.systemUptime;
+    if (!self.previewFilter || self.fetchingFrame || now < self.nextFrame) return;
+    self.nextFrame = now + 0.25;
+    if (!preview_target_matches(self.previewPid, self.previewWindow, self.previewTitle)) {
+        self.previewFilter = nil;
+        self.previewImage.image = nil;
+        self.detailLabel.stringValue = @"Selected window changed";
+        return;
+    }
+    CGRect bounds = self.previewFilter.contentRect;
+    CGFloat scale = MIN(1, MIN(820 / MAX(1, bounds.size.width), 464 / MAX(1, bounds.size.height)));
+    SCStreamConfiguration *cfg = [SCStreamConfiguration new];
+    cfg.width = MAX(1, bounds.size.width * scale);
+    cfg.height = MAX(1, bounds.size.height * scale);
+    cfg.showsCursor = NO;
+    cfg.ignoreShadowsSingleWindow = YES;
+    cfg.includeChildWindows = NO;
+    self.fetchingFrame = YES;
+    [SCScreenshotManager captureImageWithFilter:self.previewFilter configuration:cfg
+        completionHandler:^(CGImageRef frame, NSError *error) {
+            NSImage *image = frame ? [[NSImage alloc] initWithCGImage:frame size:NSZeroSize] : nil;
+            dispatch_async(dispatch_get_main_queue(), ^{
+                self.fetchingFrame = NO;
+                if (image && preview_target_matches(self.previewPid, self.previewWindow, self.previewTitle)) {
+                    self.previewImage.image = image;
+                } else {
+                    self.previewFilter = nil;
+                    self.previewImage.image = nil;
+                    self.detailLabel.stringValue = @"Live preview unavailable";
+                }
+            });
+        }];
+}
+
 - (void)tick {
+    if (@available(macOS 14.2, *)) { if (self.pillPanel.visible) [self refreshPreview]; }
     if (!self.ghostPanel.visible) return;
     NSTimeInterval now = [NSProcessInfo processInfo].systemUptime;
     double elapsed = MAX(0.0, now - self.motionStart);
@@ -1401,7 +1468,7 @@ int soteria_macos_key_and_scroll(int pid,
         return;
     }
     NSString *imgPath = cmd[@"image_path"];
-    if ([imgPath isKindOfClass:NSString.class]) {
+    if (!self.previewWindow && [imgPath isKindOfClass:NSString.class]) {
         self.previewImage.image = [[NSImage alloc] initWithContentsOfFile:imgPath];
     }
     NSNumber *nx = cmd[@"norm_x"];
@@ -1416,7 +1483,10 @@ int soteria_macos_key_and_scroll(int pid,
         self.reticleView.hasNormCursor = NO;
         [self.reticleView setNeedsDisplay:YES];
     }
-    if ([type isEqualToString:@"frame"]) return;
+    if ([type isEqualToString:@"frame"]) {
+        if (@available(macOS 14.2, *)) { [self bindPreview:cmd]; }
+        return;
+    }
     NSString *title = cmd[@"title"] ?: @"Soteria Agent-S";
     NSString *detail = cmd[@"detail"] ?: @"Running";
     self.titleLabel.stringValue = title;

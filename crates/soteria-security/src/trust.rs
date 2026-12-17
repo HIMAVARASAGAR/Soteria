@@ -28,7 +28,7 @@ pub enum ToolAuthorization {
 pub struct WorkspaceTrustPolicy {
     pub trust_mode: TrustMode,
     pub workspace_root: PathBuf,
-    pub session_allowed_tools: HashSet<String>,
+    session_grants: HashSet<String>,
 }
 
 impl WorkspaceTrustPolicy {
@@ -36,7 +36,7 @@ impl WorkspaceTrustPolicy {
         Self {
             trust_mode,
             workspace_root: workspace_root.into(),
-            session_allowed_tools: HashSet::new(),
+            session_grants: HashSet::new(),
         }
     }
 
@@ -51,7 +51,7 @@ impl WorkspaceTrustPolicy {
     /// BEFORE permissive allowlists or bypasses.
     pub fn evaluate_tool(
         &self,
-        tool_name: &str,
+        _tool_name: &str,
         is_tool_read_only: bool,
         target_path: Option<&Path>,
     ) -> ToolAuthorization {
@@ -84,17 +84,21 @@ impl WorkspaceTrustPolicy {
             return ToolAuthorization::Allow;
         }
 
-        if self.session_allowed_tools.contains(tool_name) {
-            ToolAuthorization::Allow
-        } else {
-            ToolAuthorization::NeedsApproval
+        ToolAuthorization::NeedsApproval
+    }
+
+    pub fn has_session_grant(&self, key: &str) -> bool {
+        !self.is_read_only() && self.session_grants.contains(key)
+    }
+
+    pub fn grant_exact_request(&mut self, key: String) {
+        if !self.is_read_only() {
+            self.session_grants.insert(key);
         }
     }
 
-    pub fn allow_for_session(&mut self, tool_name: impl Into<String>) {
-        if !self.is_read_only() {
-            self.session_allowed_tools.insert(tool_name.into());
-        }
+    pub fn clear_session_grants(&mut self) {
+        self.session_grants.clear();
     }
 }
 
@@ -320,7 +324,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("soteria-ro-{}", std::process::id()));
         let _ = fs::create_dir_all(&dir);
         let mut pol = WorkspaceTrustPolicy::new(&dir, TrustMode::ReadOnly);
-        pol.allow_for_session("Edit");
+        pol.grant_exact_request("Edit".into());
         assert!(matches!(
             pol.evaluate_tool("Edit", false, None),
             ToolAuthorization::Deny(_)
@@ -370,8 +374,8 @@ mod tests {
         let _ = fs::remove_dir_all(&base);
         fs::create_dir_all(&ws).unwrap();
         let mut pol = WorkspaceTrustPolicy::new(&ws, TrustMode::Trusted);
-        pol.allow_for_session("Write");
-        pol.allow_for_session("Edit");
+        pol.grant_exact_request("Write".into());
+        pol.grant_exact_request("Edit".into());
 
         // Outside-workspace writes stay strictly DENIED even in Trusted mode + session allowlist
         assert!(matches!(

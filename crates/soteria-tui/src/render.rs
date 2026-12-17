@@ -528,6 +528,23 @@ fn render_footer(
         ));
     }
 
+    if let Some((key, until)) = state.exit_hint
+        && std::time::Instant::now() < until
+    {
+        frame.render_widget(
+            Paragraph::new(format!(
+                "Press Ctrl-{} again to exit",
+                key.to_ascii_uppercase()
+            ))
+            .style(theme.muted_style()),
+            Rect {
+                y: area.y + 1,
+                height: 1,
+                ..area
+            },
+        );
+        return;
+    }
     let hints = match &state.modal {
         ModalState::TrustDialog { .. } => "Tab/←→ focus · Enter select · Esc cancel ",
         ModalState::Approval { .. } => "Tab/←→ choose · Enter confirm · Esc deny ",
@@ -786,9 +803,9 @@ fn render_approval_modal(
         rows[0],
     );
 
-    let buttons = ["Deny", "Allow once", "Allow session"];
+    let buttons = ["Deny", "Allow once", "Allow identical request"];
     let mut x_cursor = rows[1].x;
-    for (idx, label) in buttons.iter().enumerate() {
+    for (idx, label) in buttons.iter().take(req.choices.len()).enumerate() {
         let active = idx == selected_idx;
         let text = if active {
             format!(" › {label} ")

@@ -14,7 +14,7 @@ use crate::tools::ToolRegistry;
 use chrono::Utc;
 use soteria_core::events::{
     ExecutionPhase, RuntimeEvent, RuntimeSessionDiagnostics, RuntimeSessionStatus, SemanticEvent,
-    StreamDeltaKind,
+    StreamDeltaKind, TurnOutcome,
 };
 use soteria_core::workbench::{ApprovalChoice, ExecutionTier, FileChangeRecord, WorkbenchState};
 use soteria_providers::{
@@ -36,8 +36,19 @@ use tokio::sync::{broadcast, mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+#[derive(Debug, thiserror::Error)]
+enum TurnError {
+    #[error(transparent)]
+    Provider(#[from] ProviderError),
+    #[error("Blocked: {0}")]
+    Blocked(String),
+    #[error("Incomplete: {0}")]
+    Partial(String),
+}
+
 struct PendingApprovalEntry {
-    tool_name: String,
+    grant_key: Option<String>,
+    choices: Vec<ApprovalChoice>,
     tool_use_id: String,
     tx: oneshot::Sender<ApprovalChoice>,
 }
@@ -705,7 +716,7 @@ impl RuntimeSession {
         {
             let mut g = self.inner.lock().expect("session mutex");
             if mode != TrustMode::Trusted {
-                g.trust_policy.session_allowed_tools.clear();
+                g.trust_policy.clear_session_grants();
                 if let Some(cancel) = &g.active_turn_cancel {
                     cancel.cancel();
                 }
@@ -818,14 +829,14 @@ impl RuntimeSession {
         });
         specs.push(ProviderToolSpec {
             name: "ComputerUse".into(),
-            description: "Inspect one approved application window with Agent-S3. Window pixels may be sent to the configured vision providers. On the host, input, launching apps and scripts are blocked. Chrome targets the isolated AgentBrowser profile. Use only for an explicit window inspection request.".into(),
+            description: "Inspect one approved application window with Agent-S3. Window pixels may be sent to the configured vision providers. On the host, input, launching apps and scripts are blocked. Use the exact selected app or explicitly select agent-browser for its isolated profile. Use only for an explicit window inspection request.".into(),
             parameters: serde_json::json!({
                 "type": "object",
                 "properties": {
                     "instruction": { "type": "string", "description": "Non-empty task goal for the Agent-S3 computer-use agent." },
                     "max_steps": { "type": "integer", "description": "Maximum GUI/code steps (1-25)." },
                     "enable_code_agent": { "type": "boolean", "description": "Host window inspection does not support code execution." },
-                    "target_app": { "type": "string", "description": "Exact target app name (e.g. 'Google Chrome', 'agent-browser', 'Safari') for window-scoped capture and non-intrusive background control." },
+                    "target_app": { "type": "string", "description": "Exact target app name (e.g. 'Google Chrome', 'agent-browser', 'Safari') for read-only window observation." },
                     "background": { "type": "boolean", "description": "Prefer non-intrusive background/isolated window mode without hijacking the user's desktop cursor or session (default: true when target_app/browser task)." }
                 },
                 "required": ["instruction", "target_app"]
@@ -1159,13 +1170,6 @@ Operational HID: {hid_state} | Overall host readiness: {}",
         if let Some(model) = crate::computer_use::grounding_model_override(&cu_cfg) {
             ground_model = model;
         }
-        let (reflection_provider, reflection_model) = crate::computer_use::resolve_role_adapter(
-            &self.storage,
-            Some(&worker_provider),
-            Some(&worker_model),
-            cu_cfg.reflection.as_ref(),
-        )?;
-
         if self.trust_mode() != TrustMode::Trusted {
             return Err(
                 "ComputerUse / Agent-S requires Trusted workspace permission (/security trust)."
@@ -1179,21 +1183,7 @@ Operational HID: {hid_state} | Overall host readiness: {}",
         if probe.accessibility_granted == Some(false) {
             return Err("macOS Accessibility permission is not granted for this terminal/app (check System Settings -> Privacy & Security -> Accessibility).".into());
         }
-        let lower_instr = instruction.to_ascii_lowercase();
-        let auto_browser = target_app.is_none()
-            && (lower_instr.contains("chrome")
-                || lower_instr.contains("browser")
-                || lower_instr.contains("search google")
-                || lower_instr.contains("google search"));
-        let resolved_target = target_app.or_else(|| {
-            if auto_browser {
-                Some("agent-browser".into())
-            } else {
-                None
-            }
-        });
-        let resolved_target =
-            resolved_target.ok_or("Blocked: specify the application to observe")?;
+        let resolved_target = target_app.ok_or("Blocked: specify the application to observe")?;
         let resolved_bg = background.unwrap_or(true);
         let env = soteria_agent_s::HostDesktopEnvironment::with_options(
             &self.cwd,
@@ -1212,7 +1202,7 @@ Operational HID: {hid_state} | Overall host readiness: {}",
         };
         let cfg = soteria_agent_s::AgentSConfig {
             worker_model: worker_model.clone(),
-            reflection_model: Some(reflection_model),
+            reflection_model: None,
             grounding_cfg: soteria_agent_s::GroundingConfig {
                 width: cu_cfg.grounding_width,
                 height: cu_cfg.grounding_height,
@@ -1221,7 +1211,7 @@ Operational HID: {hid_state} | Overall host readiness: {}",
             },
             max_steps: max_steps.clamp(1, 25),
             max_trajectory_length: cu_cfg.max_trajectory_length.clamp(1, 4),
-            enable_reflection: cu_cfg.enable_reflection,
+            enable_reflection: false,
             code_agent_budget: 20,
             verify_outcome_with_llm: true,
         };
@@ -1261,7 +1251,7 @@ Operational HID: {hid_state} | Overall host readiness: {}",
                 instruction,
                 worker_provider.as_ref(),
                 ground_provider.as_ref(),
-                reflection_provider.as_ref(),
+                worker_provider.as_ref(),
                 &env,
                 &approver,
                 cancel,
@@ -1928,13 +1918,18 @@ Active workspace (cwd): {}\n\
     pub fn resolve_permission(&self, request_id: &str, choice: ApprovalChoice) -> bool {
         let entry = {
             let mut g = self.inner.lock().expect("session mutex");
-            let e = g.pending_approvals.remove(request_id);
-            if matches!(
-                choice,
-                ApprovalChoice::AllowSession | ApprovalChoice::AllowPersistent
-            ) && let Some(ref entry) = e
+            if !g
+                .pending_approvals
+                .get(request_id)
+                .is_some_and(|e| e.choices.contains(&choice))
             {
-                g.trust_policy.allow_for_session(entry.tool_name.clone());
+                return false;
+            }
+            let e = g.pending_approvals.remove(request_id);
+            if choice == ApprovalChoice::AllowSession
+                && let Some(key) = e.as_ref().and_then(|entry| entry.grant_key.clone())
+            {
+                g.trust_policy.grant_exact_request(key);
             }
             if g.pending_approvals.is_empty()
                 && g.status == RuntimeSessionStatus::AwaitingPermission
@@ -2068,9 +2063,16 @@ Active workspace (cwd): {}\n\
 
         let final_status;
         let final_phase;
+        let outcome = match &turn_result {
+            _ if cancelled => TurnOutcome::Cancelled,
+            Ok(_) => TurnOutcome::Completed,
+            Err(TurnError::Blocked(_)) => TurnOutcome::Blocked,
+            Err(TurnError::Partial(_)) => TurnOutcome::Partial,
+            Err(_) => TurnOutcome::Failed,
+        };
         let mapped_result = match turn_result {
             Ok(text) => Ok(text),
-            Err(pe) => {
+            Err(TurnError::Provider(pe)) => {
                 let msg = pe.to_string();
                 if !cancelled {
                     if let Some(cls) = pe.classified_detail() {
@@ -2102,6 +2104,7 @@ Active workspace (cwd): {}\n\
                 }
                 Err(msg)
             }
+            Err(other) => Err(other.to_string()),
         };
         {
             let mut g = self.inner.lock().expect("session mutex");
@@ -2149,11 +2152,14 @@ Active workspace (cwd): {}\n\
             phase: final_phase,
             detail: None,
         });
+        let _ = self.storage.append_message_with_meta(&self.session_id, &Uuid::new_v4().to_string(),
+            "turn_end", &serde_json::json!({"duration_ms": duration_ms, "outcome": outcome, "error": mapped_result.as_ref().err()}).to_string(), None, None, None);
         let _ = self.events_tx.send(RuntimeEvent::TurnCompleted {
             session_id: self.session_id.clone(),
             turn_id,
             duration_ms,
             cancelled,
+            outcome,
         });
 
         mapped_result
@@ -2369,14 +2375,15 @@ Active workspace (cwd): {}\n\
         reasoning: soteria_providers::Reasoning,
         turn_id: &str,
         cancel: CancellationToken,
-    ) -> Result<String, ProviderError> {
-        let mut final_text = String::new();
+    ) -> Result<String, TurnError> {
         let mut loop_guard = ToolFailureLoopGuard::from_env();
         let mut fetched_urls: HashMap<String, u64> = HashMap::new();
+        let mut search_cache = HashMap::<String, (String, bool, String)>::new();
+        let mut call_ids = std::collections::HashSet::new();
 
         for _step in 0..24 {
             if cancel.is_cancelled() {
-                return Err(ProviderError::Cancelled);
+                return Err(ProviderError::Cancelled.into());
             }
 
             if self.context_usage().should_auto_compact {
@@ -2425,6 +2432,7 @@ Active workspace (cwd): {}\n\
             let mut tool_calls = Vec::new();
             let mut saw_thinking = false;
             let mut saw_text = false;
+            let mut step_usage = None;
             let mut sched_res: Option<
                 Result<Result<(), ProviderError>, crate::scheduler::SchedulerError>,
             > = None;
@@ -2433,7 +2441,7 @@ Active workspace (cwd): {}\n\
             while !stream_closed || sched_res.is_none() {
                 tokio::select! {
                     _ = cancel.cancelled() => {
-                        return Err(ProviderError::Cancelled);
+                        return Err(ProviderError::Cancelled.into());
                     }
                     res = &mut sched_fut, if sched_res.is_none() => {
                         let failed = !matches!(res, Ok(Ok(())));
@@ -2485,6 +2493,7 @@ Active workspace (cwd): {}\n\
                                 StreamChunk::Usage(u) => {
                                     if u.input_tokens > 0 || u.output_tokens > 0 {
                                         let mut g = self.inner.lock().expect("session mutex");
+                                        step_usage = Some(u.clone());
                                         g.last_usage = Some(u);
                                     }
                                 }
@@ -2500,11 +2509,19 @@ Active workspace (cwd): {}\n\
 
             match sched_res.expect("scheduler result settled") {
                 Ok(Ok(())) => {}
-                Ok(Err(pe)) => return Err(pe),
-                Err(se) => return Err(ProviderError::Transport(se.to_string())),
+                Ok(Err(pe)) => return Err(pe.into()),
+                Err(se) => return Err(ProviderError::Transport(se.to_string()).into()),
             }
             let collected_text = step_text;
             let collected_tools = tool_calls;
+            if collected_tools
+                .iter()
+                .any(|tc| tc.id.is_empty() || !call_ids.insert(tc.id.clone()))
+            {
+                return Err(TurnError::Partial(
+                    "Provider repeated or omitted a tool call ID. The batch was skipped.".into(),
+                ));
+            }
 
             {
                 let mut g = self.inner.lock().expect("session mutex");
@@ -2518,9 +2535,7 @@ Active workspace (cwd): {}\n\
                 });
             }
             let step_provider_name = provider.kind().display_name().to_string();
-            let usage_json = self
-                .last_usage()
-                .and_then(|u| serde_json::to_string(&u).ok());
+            let usage_json = step_usage.and_then(|u| serde_json::to_string(&u).ok());
             if !step_thinking.is_empty() {
                 let _ = self.storage.append_message_with_meta(
                     &self.session_id,
@@ -2533,7 +2548,6 @@ Active workspace (cwd): {}\n\
                 );
             }
             if !collected_text.is_empty() {
-                final_text = collected_text.clone();
                 let _ = self.storage.append_message_with_meta(
                     &self.session_id,
                     &Uuid::new_v4().to_string(),
@@ -2556,15 +2570,16 @@ Active workspace (cwd): {}\n\
             }
 
             if collected_tools.is_empty() {
-                return Ok(final_text);
+                return Ok(collected_text);
             }
 
             // Execute requested tool calls strictly through TrustPolicy + SemanticEventStore.
             self.set_phase(ExecutionPhase::Tool, None);
             let mut step_outcomes: Vec<(String, serde_json::Value, String, bool)> = Vec::new();
-            for tc in collected_tools {
+            let mut pending = collected_tools.into_iter();
+            while let Some(tc) = pending.next() {
                 if cancel.is_cancelled() {
-                    return Err(ProviderError::Cancelled);
+                    return Err(ProviderError::Cancelled.into());
                 }
 
                 self.emit_semantic(SemanticEvent::ToolStarted {
@@ -2633,16 +2648,40 @@ Active workspace (cwd): {}\n\
                         self.emit_semantic(SemanticEvent::ToolProgress {
                             tool_use_id: tc.id.clone(),
                             summary: prog_summary.clone(),
-                            detail_line: Some(format!("args: {}", tc.arguments)),
+                            detail_line: None,
                         });
                         let _ = self.events_tx.send(RuntimeEvent::ToolProgress {
                             session_id: self.session_id.clone(),
                             tool_use_id: tc.id.clone(),
                             summary: prog_summary,
-                            detail_line: Some(format!("args: {}", tc.arguments)),
+                            detail_line: None,
                         });
-                        self.execute_registered_tool(tool, &tc, &mut fetched_urls, &cancel)
-                            .await?
+                        if tool.name() == "WebSearch" {
+                            let key = tc.arguments.to_string();
+                            if let Some(hit) = search_cache.get(&key) {
+                                self.emit_semantic(SemanticEvent::ToolCompleted {
+                                    tool_use_id: tc.id.clone(),
+                                    tool_name: Some(tc.name.clone()),
+                                    summary: Some("Reused search results from this turn".into()),
+                                });
+                                (
+                                    hit.0.clone(),
+                                    hit.1,
+                                    "Reused search results from this turn".into(),
+                                )
+                            } else {
+                                let result = self
+                                    .execute_registered_tool(tool, &tc, &mut fetched_urls, &cancel)
+                                    .await?;
+                                if !result.1 && search_cache.len() < 16 {
+                                    search_cache.insert(key, result.clone());
+                                }
+                                result
+                            }
+                        } else {
+                            self.execute_registered_tool(tool, &tc, &mut fetched_urls, &cancel)
+                                .await?
+                        }
                     } else if tc.name.eq_ignore_ascii_case("ComputerUse") {
                         let allowed = match self
                             .authorize_tool_call(
@@ -2661,7 +2700,7 @@ Active workspace (cwd): {}\n\
                                     tool_use_id: tc.id.clone(),
                                     error: err.to_string(),
                                 });
-                                return Err(err);
+                                return Err(err.into());
                             }
                         };
                         match allowed {
@@ -2724,8 +2763,7 @@ Active workspace (cwd): {}\n\
                                         Ok(rep) => {
                                             let summary = format!(
                                                 "ComputerUse {} ({} step(s))",
-                                                rep.completion_status,
-                                                rep.steps.len()
+                                                rep.completion_status, rep.telemetry.planning_steps
                                             );
                                             let body = serde_json::to_string_pretty(&rep)
                                                 .unwrap_or_else(|_| summary.clone());
@@ -2755,13 +2793,13 @@ Active workspace (cwd): {}\n\
                                 }
                             }
                         }
-                    } else if let Some((server_name, mcp_tool, is_read_only)) =
+                    } else if let Some((server_name, mcp_tool, _hint)) =
                         self.mcp.resolve_qualified_tool(&tc.name)
                     {
                         let allowed = self
                             .authorize_tool_call(
                                 &tc.name,
-                                is_read_only,
+                                false,
                                 None,
                                 &tc.id,
                                 &tc.arguments,
@@ -2839,20 +2877,27 @@ Active workspace (cwd): {}\n\
                     }
                 };
 
+                let policy_denied = matches!(
+                    summary.as_str(),
+                    "Denied by policy"
+                        | "Path blocked"
+                        | "Blocked by PreToolUse hook"
+                        | "Sandbox unavailable"
+                ) || summary.starts_with("ComputerUse BLOCKED");
+                let incomplete_observation = tc.name == "ComputerUse" && is_error;
                 let tool_output = soteria_core::redaction::redact_secrets(&tool_output);
                 let detail_output = if tool_output.trim().is_empty() {
                     None
                 } else {
                     let sanitized = soteria_core::redaction::sanitize_terminal_text(&tool_output);
-                    let snippet: String = sanitized.chars().take(1200).collect();
-                    Some(snippet)
+                    Some(sanitized)
                 };
 
                 let _ = self.events_tx.send(RuntimeEvent::ToolCompleted {
                     session_id: self.session_id.clone(),
                     tool_use_id: tc.id.clone(),
                     is_error,
-                    summary: Some(summary),
+                    summary: Some(summary.clone()),
                     output: detail_output,
                 });
 
@@ -2863,6 +2908,7 @@ Active workspace (cwd): {}\n\
                     "tool_use_id": tc.id,
                     "tool_name": tc_name,
                     "arguments": tc_args,
+                    "summary": summary,
                     "is_error": is_error,
                     "output": tc_out,
                 });
@@ -2893,6 +2939,29 @@ Active workspace (cwd): {}\n\
                         is_error,
                     });
                 }
+                if policy_denied || incomplete_observation {
+                    // Every tool use in the assistant message needs a corresponding result
+                    // before a later user turn can be sent to the provider.
+                    let mut g = self.inner.lock().expect("session mutex");
+                    for skipped in pending {
+                        g.messages.push(ProviderMessage::Tool {
+                            tool_call_id: skipped.id,
+                            name: skipped.name,
+                            content: "Skipped because an earlier action stopped this turn.".into(),
+                            is_error: true,
+                        });
+                    }
+                    let reason = if incomplete_observation {
+                        summary
+                    } else {
+                        tool_output
+                    };
+                    return Err(if policy_denied {
+                        TurnError::Blocked(reason)
+                    } else {
+                        TurnError::Partial(reason)
+                    });
+                }
                 step_outcomes.push((tc_name, tc_args, tc_out, is_error));
             }
 
@@ -2906,11 +2975,13 @@ Active workspace (cwd): {}\n\
                 })
                 .collect();
             if let LoopGuardDecision::Tripped { message, .. } = loop_guard.record_step(&borrowed) {
-                return Err(ProviderError::Protocol(message));
+                return Err(TurnError::Partial(message));
             }
         }
 
-        Ok(final_text)
+        Err(TurnError::Partial(
+            "Turn reached the tool step limit before a final response".into(),
+        ))
     }
 
     async fn authorize_tool_call(
@@ -2922,23 +2993,28 @@ Active workspace (cwd): {}\n\
         arguments: &serde_json::Value,
         cancel: &CancellationToken,
     ) -> Result<Result<(), String>, ProviderError> {
-        let policy_name = if tool_name == "ComputerUse" {
-            format!(
-                "ComputerUse:{}",
-                arguments
-                    .get("target_app")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .trim()
-                    .to_lowercase()
-            )
-        } else {
-            tool_name.to_owned()
-        };
+        if tool_name == "Bash"
+            && let Some(reason) = arguments["command"]
+                .as_str()
+                .and_then(soteria_security::approval::host_shell_denial)
+        {
+            return Ok(Err(reason.into()));
+        }
+        let grant_key = soteria_security::approval::session_grant_key(tool_name, arguments);
         let auth = {
             let g = self.inner.lock().expect("session mutex");
-            g.trust_policy
-                .evaluate_tool(&policy_name, is_read_only, target)
+            let base = g
+                .trust_policy
+                .evaluate_tool(tool_name, is_read_only, target);
+            if base == ToolAuthorization::NeedsApproval
+                && grant_key
+                    .as_ref()
+                    .is_some_and(|key| g.trust_policy.has_session_grant(key))
+            {
+                ToolAuthorization::Allow
+            } else {
+                base
+            }
         };
         match auth {
             ToolAuthorization::Allow => Ok(Ok(())),
@@ -2963,7 +3039,8 @@ Active workspace (cwd): {}\n\
                     g.pending_approvals.insert(
                         req_id.clone(),
                         PendingApprovalEntry {
-                            tool_name: policy_name,
+                            grant_key,
+                            choices: approval.choices.clone(),
                             tool_use_id: tool_use_id.to_string(),
                             tx,
                         },

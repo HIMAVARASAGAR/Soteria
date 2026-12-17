@@ -8,24 +8,24 @@ use std::time::Duration;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FailureCategory {
-    ConnectionRefused,
-    LocalhostResolutionFailed,
-    RequestTimeout,
-    NetworkError,
     AuthInvalid,
-    RateLimited,
-    ModelRetired,
-    ModelNotFound,
+    ConnectionRefused,
+    ContextOverflow,
     EndpointNotFound,
-    UnsupportedParameter,
-    VisionNotSupported,
+    LocalhostResolutionFailed,
+    MalformedProviderResponse,
+    ModelNotFound,
+    ModelRetired,
+    NetworkError,
+    ProviderUnavailable,
+    RateLimited,
+    RequestTimeout,
     RequestTooLarge,
     TokenRateLimit,
-    ContextOverflow,
     ToolCallIncompatible,
-    MalformedProviderResponse,
-    ProviderUnavailable,
     Unknown,
+    UnsupportedParameter,
+    VisionNotSupported,
 }
 
 impl FailureCategory {
@@ -251,7 +251,7 @@ pub fn classify_network_error(err: &reqwest::Error, url: &str) -> ClassifiedFail
     {
         (
             FailureCategory::RequestTimeout,
-            "Provider took too long to respond. Check local model load time or increase timeout."
+            "Soteria timed out waiting for the model. Try again once it has loaded or extend the timeout."
                 .to_string(),
         )
     } else if is_local
@@ -259,24 +259,23 @@ pub fn classify_network_error(err: &reqwest::Error, url: &str) -> ClassifiedFail
     {
         (
             FailureCategory::LocalhostResolutionFailed,
-            "Localhost resolution failed. Retry with 127.0.0.1 and confirm your local server is listening."
+            "Use 127.0.0.1 in the provider URL if localhost does not resolve. Check the server port."
                 .to_string(),
         )
     } else if err.is_connect() || lower.contains("connection refused") {
         (
             FailureCategory::ConnectionRefused,
             if is_local {
-                "Connection to local provider refused. Ensure the local endpoint is running."
-                    .to_string()
+                "Start your local model server and check its port in /provider.".to_string()
             } else {
-                "Connection refused by provider endpoint. Verify base URL and network access."
+                "The endpoint refused the connection. Check the URL in /provider and your network settings."
                     .to_string()
             },
         )
     } else {
         (
             FailureCategory::NetworkError,
-            "Network transport failed before a provider response was received.".to_string(),
+            "The connection ended before Soteria received an answer.".to_string(),
         )
     };
 
@@ -340,9 +339,9 @@ pub fn classify_http_failure(
             Some(status),
             message,
             Some(if expired {
-                "OAuth token expired. Re-authenticate and retry.".into()
+                "Sign in again to renew your OAuth access.".into()
             } else {
-                "Authentication failed. Verify API key or credential configuration.".into()
+                "The provider rejected the credentials. Review the key in /provider.".into()
             }),
             false,
             None,
@@ -424,10 +423,11 @@ pub fn classify_http_failure(
 
     if status == 404 {
         let hint = match hostname {
-            Some(h) if !is_local => format!(
-                "Endpoint at {h} returned 404. Verify provider base URL and model compatibility."
-            ),
-            _ => "Endpoint not found (404). Confirm base URL includes /v1 for OpenAI-compatible servers.".into(),
+            Some(h) if !is_local => {
+                format!("HTTP 404 from {h}. Check the model and route in /provider.")
+            }
+            _ => "HTTP 404. Check the endpoint path in /provider. Some servers need a /v1 suffix."
+                .into(),
         };
         return failure(
             FailureCategory::EndpointNotFound,

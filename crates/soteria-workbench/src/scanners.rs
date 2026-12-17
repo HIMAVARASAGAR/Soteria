@@ -83,7 +83,7 @@ static SECRET_RULES: LazyLock<Vec<(&'static str, &'static str, FindingSeverity, 
                 "aws-access-key",
                 "AWS Access Key ID",
                 FindingSeverity::Critical,
-                Regex::new(r"\b((?:A3T[A-Z0-9]|AKIA|ASIA|ABIA|ACCA)[0-9A-Z]{16})\b").unwrap(),
+                Regex::new(r"\b(A(?:[BKS]IA|CCA|3T[A-Z0-9])[0-9A-Z]{16})\b").unwrap(),
             ),
             (
                 "github-pat",

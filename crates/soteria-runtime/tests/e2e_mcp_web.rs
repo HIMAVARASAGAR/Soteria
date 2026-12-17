@@ -382,9 +382,14 @@ async fn legacy_sse_mcp_client_connects_lists_and_calls_tools() {
         oauth: None,
         disabled: false,
     };
-    let (mut client, init) = McpClient::connect_from_config(&cfg, None, CancellationToken::new())
-        .await
-        .unwrap();
+    let (mut client, init) = McpClient::connect_from_config(
+        std::path::Path::new("."),
+        &cfg,
+        None,
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
     assert_eq!(init.server_name.as_deref(), Some("mock-mcp"));
     let tools = client.list_tools(CancellationToken::new()).await.unwrap();
     assert_eq!(tools.len(), 2);

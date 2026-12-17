@@ -13,7 +13,7 @@ A provider-independent Rust workspace for building software, inspecting systems,
 [![Rust](https://img.shields.io/badge/Rust-2024-CEC5E5?style=flat-square&logo=rust&logoColor=white&labelColor=191921)](https://www.rust-lang.org/)
 [![Workspace](https://img.shields.io/badge/workspace-9_crates-CEC5E5?style=flat-square&labelColor=191921)](#architecture)
 [![Status](https://img.shields.io/badge/status-active_development-E3BD83?style=flat-square&labelColor=191921)](#development-status)
-[![Version](https://img.shields.io/badge/workspace-v0.19.0-CEC5E5?style=flat-square&labelColor=191921)](Cargo.toml)
+[![Version](https://img.shields.io/badge/workspace-v0.19.0--beta.1-CEC5E5?style=flat-square&labelColor=191921)](Cargo.toml)
 
 [![Stars](https://img.shields.io/github/stars/HIMAVARASAGAR/Soteria?style=flat-square&color=CEC5E5&labelColor=191921&logo=github)](https://github.com/HIMAVARASAGAR/Soteria/stargazers)
 [![Forks](https://img.shields.io/github/forks/HIMAVARASAGAR/Soteria?style=flat-square&color=CEC5E5&labelColor=191921&logo=github)](https://github.com/HIMAVARASAGAR/Soteria/forks)
@@ -27,7 +27,7 @@ A provider-independent Rust workspace for building software, inspecting systems,
 </div>
 
 > [!IMPORTANT]
-> **The Rust migration is now on `main`.** Soteria is an active engineering project, not a production-qualified security product. Host ComputerUse is limited to read-only window observation in the current checkpoint. Authorization, isolation and completion handling are under active review. Existing releases and packages may still refer to the legacy implementation.
+> **Native Rust beta for Apple Silicon.** Use the npm `beta` tag for this build. The default `latest` tag still installs the legacy implementation. This is a development release. ComputerUse is experimental, with read-only window observation and live host input disabled. Review every permission request.
 
 ## Overview
 
@@ -108,7 +108,31 @@ This is a conceptual view of the intended execution boundaries, not a certificat
 
 ## Quick start
 
-The current Rust implementation is built from source. A recent Rust toolchain supporting Edition 2024 is required. The macOS native subsystem also requires the Apple command-line development tools. Development and live desktop testing have primarily taken place on macOS.
+### Install the native beta
+
+Use arm64 npm on an Apple Silicon Mac. The package contains the compiled executable and has no install scripts or runtime dependencies on Rust, Cargo, Node.js or Bun.
+
+```sh
+npm install -g @himavarasagar/soteria@beta
+soteria --version
+soteria --trust-read-only
+```
+
+For a standalone installation, download the [macOS arm64 archive and SHA256SUMS](https://github.com/HIMAVARASAGAR/Soteria/releases/tag/v0.19.0-beta.1) into the same directory, then run the following commands.
+
+```sh
+grep 'darwin-arm64.tar.gz$' SHA256SUMS | shasum -a 256 -c -
+tar -xzf soteria-v0.19.0-beta.1-darwin-arm64.tar.gz
+cd soteria-v0.19.0-beta.1-darwin-arm64
+shasum -a 256 -c SHA256SUMS
+./bin/soteria --version
+```
+
+Verified on **macOS 27.2.1 arm64**. Earlier macOS versions, Intel Macs, Linux and Windows are unverified. The binary has an ad hoc signature and no Apple notarization. Gatekeeper may block a download and Keychain may ask for access again after updates. ComputerUse may require Screen Recording and Accessibility permissions. The live desktop test and live provider accounts are outside automated verification.
+
+### Build from source
+
+Contributors need a recent Rust toolchain supporting Edition 2024 and the Apple command-line development tools on macOS.
 
 ```sh
 git clone https://github.com/HIMAVARASAGAR/Soteria.git
@@ -179,7 +203,7 @@ Current priorities:
 - Improve agent termination, verified task completion, model efficiency and recovery behavior.
 - Refine scoped ComputerUse observation and native previews before enabling interactive host control.
 - Improve conversation grouping, readable tool details and inline visual artifacts.
-- Qualify supported platforms, complete functional parity and establish a Rust release pipeline.
+- Verify additional platforms and continue functional parity testing.
 
 Future image-generation integrations and richer visual workflows are planned, not implemented features.
 
@@ -192,7 +216,7 @@ cargo test --workspace --release
 cargo build --workspace --release
 ```
 
-Platform permissions, network availability and external services can affect some tests. These commands are verification instructions, not a live CI status claim.
+See [the release guide](RELEASING.md) for locked builds, archive checks and beta publication. Platform permissions, network availability and external services can affect some tests. These commands are verification instructions, not a live CI status claim.
 
 ### Engineering documentation
 
@@ -232,7 +256,7 @@ Report security-sensitive issues privately to the maintainer through the [contac
 
 The native ComputerUse subsystem derives from [Simular AI's Agent-S](https://github.com/simular-ai/Agent-S) and includes documented design influences from [Cua Driver](https://github.com/trycua/cua), [Hybrid-Computer-Use](https://github.com/microsoft/Hybrid-Computer-Use) and [OpenComputer](https://github.com/00cyre/opencomputer). See the [subsystem NOTICE](crates/soteria-agent-s/NOTICE) and [traceability document](AGENT_S_TRACEABILITY.md) for attribution.
 
-The Rust workspace manifest declares MIT, and the Agent-S crate declares Apache-2.0. The current root does not yet contain a complete license file. The historical branch has separate proprietary-source restrictions documented in its [license notice](https://github.com/HIMAVARASAGAR/Soteria/blob/legacy/LICENSE). Licensing and redistribution rights must be reconciled before treating the entire project or its history as freely redistributable.
+Soteria-owned Rust code in this version is available under [PolyForm Noncommercial 1.0.0](LICENSE). The [Agent-S crate](crates/soteria-agent-s/LICENSE) remains Apache-2.0. Third-party materials retain their original terms. See [third-party notices](THIRD_PARTY_NOTICES.txt) and the [provenance review](RELEASING.md#provenance-review). This license change does not apply to prior versions, previously granted rights or the [legacy branch](https://github.com/HIMAVARASAGAR/Soteria/blob/legacy/LICENSE).
 
 ---
 

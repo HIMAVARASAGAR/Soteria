@@ -12,6 +12,7 @@ use unicode_width::UnicodeWidthStr;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TranscriptHit {
+    Work(usize),
     Tool(String),
     Thinking(usize),
     Diagnostic(usize),
@@ -57,8 +58,49 @@ pub fn build_visual_transcript(
             }
         };
 
+    let mut hidden_until = 0;
     for (idx, item) in state.transcript.iter().enumerate() {
+        if idx < hidden_until {
+            continue;
+        }
         match item {
+            TranscriptItem::WorkSummary {
+                duration_ms,
+                outcome,
+                history_len,
+                expanded,
+            } => {
+                use soteria_core::events::TurnOutcome;
+                let label = match outcome {
+                    TurnOutcome::Completed => {
+                        let labels = soteria_core::TURN_COMPLETION_VERBS;
+                        labels[idx % labels.len()]
+                    }
+                    TurnOutcome::Blocked => "Turn blocked at",
+                    TurnOutcome::Partial => "Partial result in",
+                    TurnOutcome::Cancelled => "Turn cancelled at",
+                    TurnOutcome::Failed => "Turn failed at",
+                };
+                let seconds = duration_ms / 1000;
+                let time = if seconds >= 60 {
+                    format!("{}m {}s", seconds / 60, seconds % 60)
+                } else {
+                    format!("{seconds}s")
+                };
+                let show = *expanded || state.expand_details;
+                let glyph = if show { "▾" } else { "›" };
+                push_wrapped(
+                    &mut rows,
+                    Line::from(Span::styled(
+                        format!("{label} {time} {glyph}"),
+                        theme.muted_style(),
+                    )),
+                    Some(TranscriptHit::Work(idx)),
+                );
+                if !show {
+                    hidden_until = idx + 1 + history_len;
+                }
+            }
             TranscriptItem::User { text } => {
                 in_assistant_turn = false;
                 current_turn_id = None;
@@ -144,7 +186,7 @@ pub fn build_visual_transcript(
                         hit.clone(),
                     );
                     if show_thinking {
-                        for tl in th.lines().take(60) {
+                        for tl in th.lines() {
                             push_wrapped(
                                 &mut rows,
                                 Line::from(Span::styled(
@@ -224,15 +266,10 @@ pub fn build_visual_transcript(
                         }
                     })
                     .unwrap_or_default();
-                let steps_tag = if !progress_lines.is_empty() && !show_detail {
-                    format!(" ({} step(s))", progress_lines.len())
-                } else {
-                    String::new()
-                };
                 let live_summary = if *is_running && *streaming_chars > 0 {
                     format!("{summary} ({streaming_chars} chars)")
                 } else {
-                    format!("{summary}{steps_tag}{timing_tag}")
+                    format!("{summary}{timing_tag}")
                 };
                 let hit = Some(TranscriptHit::Tool(tool_use_id.clone()));
                 push_wrapped(
@@ -300,28 +337,35 @@ pub fn build_visual_transcript(
                 }
                 if show_detail {
                     if let Some(args) = arguments
-                        && !args.trim().is_empty()
+                        .as_ref()
+                        .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
+                        && let Some(fields) = args.as_object()
                     {
-                        push_wrapped(
-                            &mut rows,
-                            Line::from(Span::styled(
-                                "    │ Arguments:",
-                                Style::default()
-                                    .bg(theme.surface)
-                                    .fg(theme.accent)
-                                    .add_modifier(Modifier::BOLD),
-                            )),
-                            hit.clone(),
-                        );
-                        for al in args.lines().take(24) {
-                            push_wrapped(
-                                &mut rows,
-                                Line::from(Span::styled(
-                                    format!("    │   {al}"),
-                                    Style::default().bg(theme.surface).fg(theme.muted),
-                                )),
-                                hit.clone(),
-                            );
+                        for (key, value) in fields {
+                            if key == "description"
+                                || (matches!(tool_name.as_str(), "Edit" | "Write")
+                                    && matches!(
+                                        key.as_str(),
+                                        "content" | "old_string" | "new_string"
+                                    ))
+                            {
+                                continue;
+                            }
+                            let text = match value.as_str() {
+                                Some(v) if key == "command" => format!("$ {v}"),
+                                Some(v) => format!("{key}: {v}"),
+                                None => format!("{key}: {value}"),
+                            };
+                            for line in text.lines() {
+                                push_wrapped(
+                                    &mut rows,
+                                    Line::from(Span::styled(
+                                        format!("    │ {line}"),
+                                        theme.muted_style(),
+                                    )),
+                                    hit.clone(),
+                                );
+                            }
                         }
                     }
                     if approval_note.is_some() || duration_ms.is_some() {
@@ -341,11 +385,14 @@ pub fn build_visual_transcript(
                             hit.clone(),
                         );
                     }
-                    if !progress_lines.is_empty() {
+                    if progress_lines
+                        .iter()
+                        .any(|l| !l.contains(" — args: ") && !l.starts_with("Executing "))
+                    {
                         push_wrapped(
                             &mut rows,
                             Line::from(Span::styled(
-                                format!("    │ Progress ({} steps):", progress_lines.len()),
+                                "    │ Progress",
                                 Style::default()
                                     .bg(theme.surface)
                                     .fg(theme.accent)
@@ -353,7 +400,10 @@ pub fn build_visual_transcript(
                             )),
                             hit.clone(),
                         );
-                        for pl in progress_lines.iter().take(48) {
+                        for pl in progress_lines
+                            .iter()
+                            .filter(|l| !l.contains(" — args: ") && !l.starts_with("Executing "))
+                        {
                             push_wrapped(
                                 &mut rows,
                                 Line::from(Span::styled(
@@ -370,10 +420,7 @@ pub fn build_visual_transcript(
                             || d.starts_with("Updated ")
                             || d.starts_with("Wrote ");
                         if looks_like_diff {
-                            for dl in render_diff_lines(d, theme, theme.surface)
-                                .into_iter()
-                                .take(80)
-                            {
+                            for dl in render_diff_lines(d, theme, theme.surface).into_iter() {
                                 let mut spans = vec![Span::styled(
                                     "    │ ",
                                     Style::default().bg(theme.surface).fg(theme.border),
@@ -382,7 +429,7 @@ pub fn build_visual_transcript(
                                 push_wrapped(&mut rows, Line::from(spans), hit.clone());
                             }
                         } else {
-                            for dl in d.lines().take(60) {
+                            for dl in d.lines() {
                                 push_wrapped(
                                     &mut rows,
                                     Line::from(Span::styled(

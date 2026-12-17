@@ -22,6 +22,17 @@ static PRIVILEGE_SHELL_RE: LazyLock<Regex> =
 static URL_HOST_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"https?://([a-zA-Z0-9.-]+(?::\d+)?)").unwrap());
 
+/// Early rejection of recognizable host-control requests. The OS sandbox also
+/// restricts indirect or computed commands, which textual classification cannot decide.
+pub fn host_shell_denial(command: &str) -> Option<&'static str> {
+    static HOST_CONTROL: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+        r#"(?im)(?:^|[;&|(\n])\s*(?:[^\s;&|()]+/)?(?:osascript|open|pkill|killall|launchctl|screencapture|cliclick|sudo|doas)(?:\s|$)|--(?:no-sandbox|disable-setuid-sandbox|disable-process-singleton|remote-debugging-(?:port|pipe))(?:[=\s'"]|$)"#
+    ).unwrap()
+    });
+    HOST_CONTROL.is_match(command.trim()).then_some("Host automation, host process control and browser security overrides are disabled in the workspace shell.")
+}
+
 fn extract_hosts(text: &str) -> Vec<String> {
     let mut set = BTreeSet::new();
     for cap in URL_HOST_RE.captures_iter(text) {
@@ -40,6 +51,16 @@ fn str_field<'a>(obj: &'a Value, key: &str) -> Option<&'a str> {
         .and_then(|v| v.as_str())
         .map(str::trim)
         .filter(|s| !s.is_empty())
+}
+
+/// Only deterministic built-in file operations support reusable approvals.
+pub fn session_grant_key(tool: &str, input: &Value) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    if !matches!(tool, "Write" | "Edit") {
+        return None;
+    }
+    let bytes = serde_json::to_vec(&(tool, input)).ok()?;
+    Some(hex::encode(Sha256::digest(bytes)))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -132,12 +153,13 @@ pub fn build_structured_approval_request(
         || lower.contains("computer_use")
         || lower.contains("agent_s")
     {
-        let goal = str_field(input, "instruction").unwrap_or("desktop GUI task");
-        let short: String = goal.chars().take(120).collect();
-        format!("ComputerUse host GUI execution (NOT workspace-confined): {short}")
+        let goal = str_field(input, "instruction").unwrap_or("window observation");
+        let target = str_field(input, "target_app").unwrap_or("(unspecified)");
+        format!(
+            "Observe {target} and send selected window pixels to the vision provider for this request: {goal}"
+        )
     } else if let Some(cmd) = command {
-        let short: String = cmd.chars().take(140).collect();
-        format!("Execute {tool_name}: {short}")
+        format!("Execute {tool_name}: {cmd}")
     } else if let Some(u) = url {
         format!("Access {u}")
     } else if let Some(fp) = file_path {
@@ -146,25 +168,10 @@ pub fn build_structured_approval_request(
         format!("Invoke {tool_name}")
     };
 
-    let choices = match authority_required {
-        ApprovalAuthority::Network | ApprovalAuthority::ExternalSubmission => vec![
-            ApprovalChoice::AllowOnce,
-            ApprovalChoice::EditScope,
-            ApprovalChoice::AllowSession,
-            ApprovalChoice::Deny,
-        ],
-        ApprovalAuthority::Privilege => vec![
-            ApprovalChoice::AllowOnce,
-            ApprovalChoice::AllowSession,
-            ApprovalChoice::Deny,
-        ],
-        _ => vec![
-            ApprovalChoice::AllowOnce,
-            ApprovalChoice::AllowSession,
-            ApprovalChoice::AllowPersistent,
-            ApprovalChoice::Deny,
-        ],
-    };
+    let mut choices = vec![ApprovalChoice::Deny, ApprovalChoice::AllowOnce];
+    if session_grant_key(tool_name, input).is_some() {
+        choices.push(ApprovalChoice::AllowSession);
+    }
 
     StructuredApprovalRequest {
         id: id.into(),
@@ -234,6 +241,6 @@ mod tests {
         assert_eq!(cu.authority_required, ApprovalAuthority::Privilege);
         assert!(cu.effects.destructive);
         assert!(!cu.effects.reversible);
-        assert!(cu.reason.contains("NOT workspace-confined"));
+        assert!(cu.reason.contains("vision provider"));
     }
 }

@@ -8,7 +8,6 @@ use flate2::Compression;
 use flate2::read::ZlibDecoder;
 use flate2::write::ZlibEncoder;
 use serde::{Deserialize, Serialize};
-use soteria_security::child_env::child_environment;
 use soteria_security::trust::TrustMode;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -515,68 +514,10 @@ pub fn probe_host_computer_use() -> ComputerUseHostProbe {
         which_on_path("google-chrome") || which_on_path("chromium")
     };
 
-    let mut native_quartz_hid_available = false;
-    let mut pyautogui_available = false;
-    let mut screen_recording_granted = None;
-    let mut accessibility_granted = None;
-    let mut logical_screen_size = None;
-
-    if cfg!(target_os = "macos") && python3_available {
-        let probe_script = r#"
-import ctypes, json, os
-out = {"quartz": False, "screen": None, "ax": None, "w": None, "h": None, "pyautogui": False}
-try:
-    cg = ctypes.CDLL("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics")
-    app = ctypes.CDLL("/System/Library/Frameworks/ApplicationServices.framework/ApplicationServices")
-    if hasattr(cg, "CGPreflightScreenCaptureAccess"):
-        out["screen"] = bool(cg.CGPreflightScreenCaptureAccess())
-    if hasattr(app, "AXIsProcessTrusted"):
-        out["ax"] = bool(app.AXIsProcessTrusted())
-    if hasattr(cg, "CGMainDisplayID") and hasattr(cg, "CGEventCreateMouseEvent"):
-        mid = cg.CGMainDisplayID()
-        cg.CGDisplayPixelsWide.argtypes = [ctypes.c_uint32]
-        cg.CGDisplayPixelsWide.restype = ctypes.c_size_t
-        cg.CGDisplayPixelsHigh.argtypes = [ctypes.c_uint32]
-        cg.CGDisplayPixelsHigh.restype = ctypes.c_size_t
-        out["w"] = int(cg.CGDisplayPixelsWide(mid))
-        out["h"] = int(cg.CGDisplayPixelsHigh(mid))
-        out["quartz"] = os.path.exists("/usr/bin/osascript")
-except Exception:
-    pass
-try:
-    import pyautogui  # noqa: F401
-    out["pyautogui"] = True
-except Exception:
-    pass
-print(json.dumps(out))
-"#;
-        if let Ok(out) = std::process::Command::new("python3")
-            .env_clear()
-            .envs(child_environment())
-            .args(["-c", probe_script])
-            .output()
-            && out.status.success()
-            && let Ok(v) = serde_json::from_slice::<serde_json::Value>(&out.stdout)
-        {
-            native_quartz_hid_available = v["quartz"].as_bool().unwrap_or(false);
-            pyautogui_available = v["pyautogui"].as_bool().unwrap_or(false);
-            screen_recording_granted = v["screen"].as_bool();
-            accessibility_granted = v["ax"].as_bool();
-            if let (Some(w), Some(h)) = (v["w"].as_u64(), v["h"].as_u64())
-                && w > 0
-                && h > 0
-            {
-                logical_screen_size = Some((w as u32, h as u32));
-            }
-        }
-    } else if python3_available {
-        pyautogui_available = std::process::Command::new("python3")
-            .env_clear()
-            .envs(child_environment())
-            .args(["-c", "import pyautogui"])
-            .output()
-            .is_ok_and(|o| o.status.success());
-    }
+    let (screen_recording_granted, accessibility_granted, logical_screen_size) =
+        crate::macos_native::capture_permissions();
+    let native_quartz_hid_available = cfg!(target_os = "macos");
+    let pyautogui_available = false;
 
     ComputerUseHostProbe {
         os: std::env::consts::OS,
@@ -627,7 +568,6 @@ pub struct HostDesktopEnvironment {
     pub screen_height: u32,
     pub enable_code_agent: bool,
     pub prefer_background: bool,
-    pub read_only: bool,
     target_app: Mutex<Option<String>>,
     window_id_filter: Mutex<Option<u32>>,
     window_title_filter: Mutex<Option<String>>,
@@ -675,7 +615,7 @@ impl HostDesktopEnvironment {
         enable_code_agent: bool,
         target_app: Option<String>,
         prefer_background: bool,
-        read_only: bool,
+        _read_only: bool,
         window_id_filter: Option<u32>,
         window_title_filter: Option<String>,
     ) -> Self {
@@ -693,7 +633,6 @@ impl HostDesktopEnvironment {
             screen_height,
             enable_code_agent,
             prefer_background,
-            read_only,
             target_app: Mutex::new(target_app),
             window_id_filter: Mutex::new(window_id_filter),
             window_title_filter: Mutex::new(window_title_filter),
@@ -719,13 +658,11 @@ impl HostDesktopEnvironment {
             })?;
         let isolate_ab = app.eq_ignore_ascii_case("agent-browser");
         let name = normalize_macos_app_name(&app);
-        let pinned_wid = self
-            .target_window
-            .lock()
-            .expect("target window")
+        let mut pinned = self.target_window.lock().expect("target window");
+        let id_filter = pinned
             .as_ref()
-            .map(|w| w.window_id);
-        let id_filter = pinned_wid.or(*self.window_id_filter.lock().expect("wid filter"));
+            .map(|w| w.window_id)
+            .or(*self.window_id_filter.lock().expect("wid filter"));
         let title_filter = self
             .window_title_filter
             .lock()
@@ -738,22 +675,14 @@ impl HostDesktopEnvironment {
             id_filter,
             title_filter.as_deref(),
         );
-        // If a pinned window closed cleanly, fall back once to re-discovering with original filter.
-        let res = if pinned_wid.is_some() && !matches!(res, WindowDiscoveryResult::Found(_)) {
-            *self.target_window.lock().expect("target window") = None;
-            crate::macos_native::discover_windows(
-                name,
-                isolate_ab,
-                *self.window_id_filter.lock().expect("wid filter"),
-                title_filter.as_deref(),
-            )
-        } else {
-            res
-        };
-
+        if let Some(previous) = pinned.as_ref()
+            && !matches!(&res, WindowDiscoveryResult::Found(w) if w.pid == previous.pid && w.window_id == previous.window_id && w.title == previous.title)
+        {
+            return Err("Blocked: the selected window or document changed. Select the intended target again.".into());
+        }
         match res {
             WindowDiscoveryResult::Found(win) => {
-                *self.target_window.lock().expect("target window") = Some(win.clone());
+                *pinned = Some(win.clone());
                 Ok(win)
             }
             WindowDiscoveryResult::AppNotRunning { app, agent_browser } => {
@@ -773,19 +702,10 @@ impl HostDesktopEnvironment {
                 windows,
                 filter_miss,
             } => {
-                let listing: Vec<String> = windows
+                let listing: Vec<_> = windows
                     .iter()
                     .take(8)
-                    .map(|w| {
-                        format!(
-                            "[window_id={} title={:?} {}x{} onscreen={}]",
-                            w.window_id,
-                            w.title,
-                            w.width.round() as i32,
-                            w.height.round() as i32,
-                            w.on_screen
-                        )
-                    })
+                    .map(|w| format!("window_id={}", w.window_id))
                     .collect();
                 if filter_miss {
                     Err(format!(
@@ -863,21 +783,18 @@ impl ComputerEnvironment for HostDesktopEnvironment {
         false
     }
     fn is_read_only(&self) -> bool {
-        self.read_only
+        true
     }
     async fn ax_read_page(&self, max_chars: usize) -> Option<String> {
         let win = self.resolve_target_window().ok()?;
-        crate::macos_native::read_ax_text(win.pid, win.window_id, max_chars)
-            .map(|s| clean_observation(&s))
+        let text = crate::macos_native::read_ax_text(win.pid, win.window_id, max_chars)?;
+        self.resolve_target_window().ok()?;
+        Some(clean_observation(&text))
     }
     fn mode_summary(&self) -> String {
         let app = self.target_app.lock().expect("target app");
         let name = app.as_deref().unwrap_or("No target");
-        if self.read_only {
-            format!("{name} · read-only observe")
-        } else {
-            format!("{name} · background AX/PID")
-        }
+        format!("{name} · read-only observe")
     }
     fn notify_hud(
         &self,
@@ -953,6 +870,10 @@ impl ComputerEnvironment for HostDesktopEnvironment {
                 }
             ));
         }
+        let after = self.resolve_target_window()?;
+        if (win.x, win.y, win.width, win.height) != (after.x, after.y, after.width, after.height) {
+            return Err("Window geometry changed during capture".into());
+        }
         let bytes = std::fs::read(&frame.0)
             .map_err(|e| format!("Failed to read captured PNG {}: {e}", frame.0.display()))?;
         if bytes.len() <= 64 {
@@ -992,6 +913,7 @@ impl ComputerEnvironment for HostDesktopEnvironment {
         *self.preview_path.lock().expect("preview") = Some(frame);
         let norm = *self.last_norm_cursor.lock().expect("norm cursor");
         self.hud.refresh_frame(
+            &win,
             self.preview_path
                 .lock()
                 .expect("preview")
@@ -1010,7 +932,7 @@ impl ComputerEnvironment for HostDesktopEnvironment {
     }
 
     async fn execute_grounded(&self, cmd: &GroundedCommand) -> Result<String, String> {
-        if self.read_only && !cmd.is_read_only() {
+        if !cmd.is_read_only() {
             return Err(format!(
                 "Blocked: `{}` is disabled in read-only window observation mode (no clicks, typing, scrolling, or focus changes allowed).",
                 cmd.summary()
@@ -1331,7 +1253,6 @@ mod tests {
             screen_height: 1112,
             enable_code_agent: false,
             prefer_background: false,
-            read_only: false,
             target_app: Mutex::new(None),
             window_id_filter: Mutex::new(None),
             window_title_filter: Mutex::new(None),

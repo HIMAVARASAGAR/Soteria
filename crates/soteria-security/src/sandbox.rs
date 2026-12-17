@@ -168,19 +168,29 @@ pub fn build_macos_seatbelt_profile_with_denies(
     denied_read_paths: &[std::path::PathBuf],
 ) -> String {
     let mut profile = String::from(
-        "(version 1)\n(deny default)\n(allow process*)\n(allow sysctl-read)\n(allow mach*)\n(allow ipc*)\n(allow file-read*)\n",
+        "(version 1)\n(deny default)\n(allow process-fork)\n(allow process-exec*)\n(allow sysctl-read)\n(allow file-read-metadata)\n(allow file-read* (literal \"/\") (subpath \"/System/Library\") (subpath \"/System/Cryptexes\") (subpath \"/System/Volumes/Preboot/Cryptexes\") (subpath \"/usr\") (subpath \"/bin\") (subpath \"/sbin\") (subpath \"/Library/Developer\") (subpath \"/Applications/Xcode.app\") (subpath \"/opt/homebrew\") (subpath \"/private/etc\") (literal \"/dev/null\") (literal \"/dev/zero\") (literal \"/dev/urandom\") (literal \"/dev/random\"))\n",
     );
-    for denied in denied_read_paths {
-        let escaped = denied.display().to_string().replace('"', "\\\"");
-        profile.push_str(&format!("(deny file-read* (subpath \"{escaped}\"))\n"));
-    }
-    profile.push_str(
-        "(allow file-write* (literal \"/dev/null\") (literal \"/dev/tty\") (literal \"/dev/zero\") (literal \"/dev/dtracehelper\"))\n",
-    );
+    profile.push_str("(allow file-write* (literal \"/dev/null\") (literal \"/dev/zero\"))\n");
     if let Some(dir) = writable_dir {
         let abs = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
-        let escaped = abs.display().to_string().replace('"', "\\\"");
-        profile.push_str(&format!("(allow file-write* (subpath \"{escaped}\"))\n"));
+        let escaped = abs
+            .display()
+            .to_string()
+            .replace('\\', "\\\\")
+            .replace('"', "\\\"");
+        profile.push_str(&format!(
+            "(allow file-read* file-write* (subpath \"{escaped}\"))\n"
+        ));
+    }
+    for denied in denied_read_paths {
+        let escaped = denied
+            .display()
+            .to_string()
+            .replace('\\', "\\\\")
+            .replace('"', "\\\"");
+        profile.push_str(&format!(
+            "(deny file-read* file-write* (subpath \"{escaped}\"))\n"
+        ));
     }
     if allow_network {
         profile.push_str("(allow network*)\n");
@@ -190,43 +200,60 @@ pub fn build_macos_seatbelt_profile_with_denies(
     profile
 }
 
-/// Builds a `tokio::process::Command` confined by macOS Seatbelt (`sandbox-exec`) when available so
-/// writes outside `workspace_root` and reads of sensitive credentials fail at the OS kernel level.
-pub fn sandboxed_command_async(
-    workspace_root: &Path,
-    program: &str,
-    args: &[&str],
-    allow_network: bool,
-) -> tokio::process::Command {
-    if cfg!(target_os = "macos") && Path::new("/usr/bin/sandbox-exec").is_file() {
-        let profile = build_macos_seatbelt_profile(Some(workspace_root), allow_network);
-        let mut cmd = tokio::process::Command::new("/usr/bin/sandbox-exec");
-        cmd.arg("-p").arg(profile).arg(program).args(args);
-        cmd
-    } else {
-        let mut cmd = tokio::process::Command::new(program);
-        cmd.args(args);
-        cmd
-    }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkspaceAccess {
+    ReadOnly,
+    Writable,
 }
 
-/// Synchronous `std::process::Command` confined identically to `sandboxed_command_async`.
+/// Build both command variants from one fail-closed backend selection. Resolve the
+/// workspace before generating the profile, including when a caller supplies a symlink.
 pub fn sandboxed_command_std(
     workspace_root: &Path,
     program: &str,
     args: &[&str],
-    allow_network: bool,
-) -> std::process::Command {
-    if cfg!(target_os = "macos") && Path::new("/usr/bin/sandbox-exec").is_file() {
-        let profile = build_macos_seatbelt_profile(Some(workspace_root), allow_network);
-        let mut cmd = std::process::Command::new("/usr/bin/sandbox-exec");
-        cmd.arg("-p").arg(profile).arg(program).args(args);
-        cmd
-    } else {
-        let mut cmd = std::process::Command::new(program);
-        cmd.args(args);
-        cmd
+    access: WorkspaceAccess,
+) -> std::io::Result<std::process::Command> {
+    let root = workspace_root.canonicalize()?;
+    if !root.is_dir() || root.parent().is_none() {
+        return Err(std::io::Error::other(
+            "Invalid workspace for confined execution",
+        ));
     }
+    if cfg!(target_os = "macos") {
+        let mut cmd = std::process::Command::new("/usr/bin/sandbox-exec");
+        let mut profile = build_macos_seatbelt_profile(Some(&root), false);
+        if access == WorkspaceAccess::ReadOnly {
+            profile.push_str("(deny file-write*)\n(allow file-write* (literal \"/dev/null\"))\n");
+        }
+        cmd.arg("-p").arg(profile).arg(program).args(args);
+        return Ok(cmd);
+    }
+    if cfg!(target_os = "linux") {
+        let mut cmd = std::process::Command::new("/usr/bin/bwrap");
+        cmd.args(build_linux_bwrap_args(
+            &root,
+            access == WorkspaceAccess::Writable,
+            &[],
+        ))
+        .arg("--")
+        .arg(program)
+        .args(args);
+        return Ok(cmd);
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "A supported process sandbox is required",
+    ))
+}
+
+pub fn sandboxed_command_async(
+    workspace_root: &Path,
+    program: &str,
+    args: &[&str],
+    access: WorkspaceAccess,
+) -> std::io::Result<tokio::process::Command> {
+    sandboxed_command_std(workspace_root, program, args, access).map(Into::into)
 }
 
 /// Generates Linux Bubblewrap (`bwrap`) sandbox args pinning read-only host mounts and network unsharing.
@@ -240,6 +267,7 @@ pub fn build_linux_bwrap_args(
     let mut args = vec![
         "--unshare-all".into(),
         "--die-with-parent".into(),
+        "--new-session".into(),
         "--ro-bind".into(),
         "/usr".into(),
         "/usr".into(),
@@ -256,6 +284,11 @@ pub fn build_linux_bwrap_args(
         "--chdir".into(),
         abs.display().to_string(),
     ];
+    for lib in ["/lib", "/lib64"] {
+        if Path::new(lib).is_dir() {
+            args.extend(["--ro-bind".into(), lib.into(), lib.into()]);
+        }
+    }
     args.extend(command.iter().cloned());
     args
 }

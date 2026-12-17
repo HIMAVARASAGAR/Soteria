@@ -111,7 +111,7 @@ pub const COMMANDS: &[CommandSpec] = &[
         slash: "/request-size",
         aliases: &[],
         arguments: "",
-        label: "Show estimated request context load and top contributors",
+        label: "See which parts of the request use the most tokens",
         category: "Telemetry",
     },
     CommandSpec {
@@ -303,7 +303,7 @@ pub const COMMANDS: &[CommandSpec] = &[
         slash: "/rename",
         aliases: &[],
         arguments: "<title>",
-        label: "Rename the current conversation",
+        label: "Set a new title for this session",
         category: "Sessions",
     },
     CommandSpec {

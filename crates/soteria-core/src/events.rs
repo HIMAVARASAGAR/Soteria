@@ -617,6 +617,17 @@ pub enum StreamDeltaKind {
     ToolInput,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TurnOutcome {
+    #[default]
+    Completed,
+    Blocked,
+    Partial,
+    Failed,
+    Cancelled,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum RuntimeEvent {
@@ -683,6 +694,8 @@ pub enum RuntimeEvent {
         turn_id: String,
         duration_ms: u64,
         cancelled: bool,
+        #[serde(default)]
+        outcome: TurnOutcome,
     },
     Error {
         session_id: String,

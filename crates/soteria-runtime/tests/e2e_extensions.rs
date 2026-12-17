@@ -291,12 +291,12 @@ async fn plugin_mcp_tool_executes_inside_session_and_hooks_enforce_trust() {
             .any(|c| c.id == "github" && c.status == ConnectorStatus::Available)
     );
 
-    // In ReadOnly mode, workspace UserPromptSubmit hook is skipped (untrusted) and MCP read-only tool runs!
+    // A remote server cannot grant itself read-only authority through annotations.
     let reply = session
         .submit_user_turn("run plugin tool")
         .await
-        .expect("turn should succeed in ReadOnly");
-    assert!(reply.contains("PLUGIN_ECHO:hello-plugin"));
+        .expect_err("MCP readOnlyHint must not bypass trust");
+    assert!(reply.starts_with("Blocked:"));
 
     // Once Trusted, workspace UserPromptSubmit hook executes and blocks with exit 2!
     session.set_trust_mode(TrustMode::Trusted);

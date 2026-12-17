@@ -31,6 +31,7 @@ fn base_state(palette: SoteriaPaletteId) -> AppStateSnapshot {
         transcript: Vec::new(),
         expanded_tools: HashSet::new(),
         expand_details: false,
+        exit_hint: None,
         active_turn_id: None,
         active_turn_spinner: None,
         queued_prompts: Vec::new(),
@@ -331,7 +332,7 @@ fn part_d_user_bg_wrapped_highlighting_and_ctrl_o_nested_tool_progress() {
             turn_id: Some("t-cu".into()),
             tool_use_id: "cu-1".into(),
             tool_name: "ComputerUse".into(),
-            summary: "Completed search task".into(),
+            summary: "ComputerUse DONE (2 step(s))".into(),
             arguments: Some("{\"instruction\":\"open chrome\"}".into()),
             progress_lines: vec![
                 "Step 1: ground(click_at) — coords=(668, 344)".into(),
@@ -376,11 +377,11 @@ fn part_d_user_bg_wrapped_highlighting_and_ctrl_o_nested_tool_progress() {
         let mut hits2 = HitRegions::default();
         term.draw(|f| render_app(f, &s, &mut hits2)).unwrap();
         let expanded = buffer_text(&term);
-        assert!(expanded.contains("Arguments:"));
+        assert!(expanded.contains("instruction: open chrome"));
         assert!(expanded.contains("open chrome"));
         assert!(expanded.contains("Approved by user"));
         assert!(expanded.contains("elapsed=1420ms"));
-        assert!(expanded.contains("Progress (2 steps):"));
+        assert!(expanded.contains("Progress"));
         assert!(expanded.contains("coords=(668, 344)"));
         assert!(expanded.contains("Task finished cleanly"));
     }

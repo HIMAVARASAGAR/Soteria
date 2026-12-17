@@ -13,7 +13,8 @@ use soteria_providers::{
     ReasoningCapability, ReasoningWireOverride,
 };
 use std::collections::{BTreeMap, HashMap};
-use std::process::Command;
+use std::io::Write;
+use std::process::Stdio;
 use std::sync::LazyLock;
 use tokio_util::sync::CancellationToken;
 
@@ -629,17 +630,33 @@ pub async fn ground_element_coords_with_telemetry(
 pub fn extract_ocr_elements_with_tesseract(
     png_bytes: &[u8],
 ) -> Result<(String, Vec<OcrElement>), String> {
-    let tmp = std::env::temp_dir().join(format!("soteria-ocr-{}.png", uuid::Uuid::new_v4()));
-    std::fs::write(&tmp, png_bytes).map_err(|e| format!("write ocr temp: {e}"))?;
-    let output = Command::new("tesseract")
+    // Stream image data directly into the read-only OCR helper. It needs system
+    // libraries and language data, but no access to the observed workspace.
+    let system_bin = std::path::Path::new("/usr/bin");
+    let mut cmd = soteria_security::sandbox::sandboxed_command_std(
+        system_bin,
+        "tesseract",
+        &["stdin", "stdout", "tsv"],
+        soteria_security::sandbox::WorkspaceAccess::ReadOnly,
+    )
+    .map_err(|e| format!("OCR sandbox unavailable: {e}"))?;
+    let mut child = cmd
         .env_clear()
         .envs(soteria_security::child_env::child_environment())
-        .arg(&tmp)
-        .arg("stdout")
-        .arg("tsv")
-        .output();
-    let _ = std::fs::remove_file(&tmp);
-    let output = output.map_err(|e| format!("tesseract unavailable: {e}"))?;
+        .current_dir(system_bin)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("tesseract unavailable: {e}"))?;
+    let mut stdin = child.stdin.take().expect("piped OCR stdin");
+    let output = std::thread::scope(|scope| {
+        scope.spawn(move || {
+            let _ = stdin.write_all(png_bytes);
+        });
+        child.wait_with_output()
+    })
+    .map_err(|e| format!("OCR helper failed: {e}"))?;
     if !output.status.success() {
         return Err(format!(
             "tesseract failed: {}",

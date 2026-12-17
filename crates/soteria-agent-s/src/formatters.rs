@@ -208,7 +208,6 @@ pub async fn call_llm_formatted_with_outcome(
     cancel: CancellationToken,
 ) -> Result<LlmCallOutcome, ProviderError> {
     let mut messages = base_messages;
-    let mut last_response = String::new();
     let mut total_bytes = 0usize;
     let mut total_latency = 0u64;
     let mut retries = 0usize;
@@ -236,7 +235,6 @@ pub async fn call_llm_formatted_with_outcome(
             total_usage.cache_read_input_tokens += u.cache_read_input_tokens;
             total_usage.cache_creation_input_tokens += u.cache_creation_input_tokens;
         }
-        last_response = outcome.text.clone();
         let mut errors = Vec::new();
         for checker in checkers {
             if let Err(msg) = checker(&outcome.text).await {
@@ -269,14 +267,9 @@ pub async fn call_llm_formatted_with_outcome(
             });
         }
     }
-    Ok(LlmCallOutcome {
-        text: last_response,
-        thinking: String::new(),
-        usage: saw_usage.then_some(total_usage),
-        payload_bytes: total_bytes,
-        latency_ms: total_latency,
-        retries,
-    })
+    Err(ProviderError::Protocol(
+        "Model did not return a valid action after three format attempts".into(),
+    ))
 }
 
 /// Calls LLM with up to 3 attempts, injecting `FORMATTING_FEEDBACK_PROMPT` on format failure.

@@ -104,7 +104,7 @@ fn rule_matches(rule: &PermissionRule, tool_name: &str, target: Option<&str>) ->
     {
         return true;
     }
-    t == pat || t.starts_with(pat)
+    t == pat
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -130,6 +130,10 @@ impl PermissionRuleSet {
             );
         }
 
+        let base = policy.evaluate_tool(tool_name, is_read_only, target_path);
+        if matches!(base, ToolAuthorization::Deny(_)) {
+            return base;
+        }
         let target_str = target_detail.or_else(|| target_path.and_then(|p| p.to_str()));
         if self
             .deny
@@ -146,15 +150,17 @@ impl PermissionRuleSet {
             return ToolAuthorization::NeedsApproval;
         }
 
-        let base = policy.evaluate_tool(tool_name, is_read_only, target_path);
         match base {
             ToolAuthorization::Deny(msg) => ToolAuthorization::Deny(msg),
             ToolAuthorization::Allow => ToolAuthorization::Allow,
             ToolAuthorization::NeedsApproval => {
-                if self
-                    .allow
-                    .iter()
-                    .any(|r| rule_matches(r, tool_name, target_str))
+                // Shell syntax cannot be safely authorized by a prefix/glob: expansions
+                // and chained commands may execute independently of the matched prefix.
+                if !tool_name.eq_ignore_ascii_case("Bash")
+                    && self
+                        .allow
+                        .iter()
+                        .any(|r| rule_matches(r, tool_name, target_str))
                 {
                     ToolAuthorization::Allow
                 } else {

@@ -183,10 +183,15 @@ for line in sys.stdin:
         sys.stdout.write(json.dumps(resp) + "\n")
         sys.stdout.flush()
 "#;
-    let mut client =
-        StdioMcpClient::spawn("python3", &["-c".into(), py_script.into()], &HashMap::new())
-            .await
-            .unwrap();
+    let ws = TempDirGuard::new("stdio-workspace");
+    let mut client = StdioMcpClient::spawn(
+        &ws.0,
+        "python3",
+        &["-c".into(), py_script.into()],
+        &HashMap::new(),
+    )
+    .await
+    .unwrap();
     let tools = client.list_tools().await.unwrap();
     assert_eq!(tools.len(), 1);
     assert_eq!(tools[0].name, "echo_tool");

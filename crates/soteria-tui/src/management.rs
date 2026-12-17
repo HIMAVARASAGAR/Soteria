@@ -629,8 +629,7 @@ pub fn key(state: &mut AppStateSnapshot, session: &RuntimeSession, event: KeyEve
                                 Ok(rep) => (
                                     format!(
                                         "Agent-S3 {} · {} step(s).",
-                                        rep.completion_status,
-                                        rep.steps.len()
+                                        rep.completion_status, rep.telemetry.planning_steps
                                     ),
                                     rep.completion_status != "DONE",
                                 ),

@@ -39,6 +39,10 @@ pub struct AgentSTelemetry {
     pub native_exec_ms: u64,
     pub settle_ms: u64,
     pub verify_ms: u64,
+    #[serde(default)]
+    pub verifier_tokens: TokenUsage,
+    #[serde(default)]
+    pub planning_steps: usize,
     pub retries: usize,
     pub max_payload_bytes: usize,
     pub total_payload_bytes: usize,
@@ -228,8 +232,16 @@ impl AgentS3 {
             worker_model: self.worker.model.clone(),
             grounding_provider: grounding_provider.kind().display_name().into(),
             grounding_model: self.worker.grounding_cfg.model.clone(),
-            reflection_provider: reflection_provider.kind().display_name().into(),
-            reflection_model: self.worker.reflection_model.clone(),
+            reflection_provider: if self.worker.enable_reflection {
+                reflection_provider.kind().display_name().into()
+            } else {
+                "disabled".into()
+            },
+            reflection_model: if self.worker.enable_reflection {
+                self.worker.reflection_model.clone()
+            } else {
+                "disabled".into()
+            },
             ..Default::default()
         };
 
@@ -249,6 +261,7 @@ impl AgentS3 {
                 completion_status = "CANCELLED".into();
                 break;
             }
+            telemetry.planning_steps = step_idx + 1;
             if let Some(ref tx) = progress_tx {
                 let _ = tx.send(AgentSProgress {
                     step: step_idx + 1,
@@ -292,7 +305,13 @@ impl AgentS3 {
                         completion_status = "CANCELLED".into();
                         break;
                     }
-                    let fatal = lower.contains("vision-capable")
+                    if err.starts_with("Blocked:") {
+                        completion_status = "BLOCKED".into();
+                        final_observation_summary = Some(err);
+                        break;
+                    }
+                    let fatal = lower.contains("three format attempts")
+                        || lower.contains("vision-capable")
                         || lower.contains("does not accept screenshot")
                         || lower.contains("rejected screenshot")
                         || lower.contains("blocked:")
@@ -311,7 +330,7 @@ impl AgentS3 {
                     telemetry.retries += 1;
                     self.worker.note_recovery_feedback(format!(
                         "Previous step failed before executing an action: {err}. \
-                         Inspect the fresh screenshot, consider keyboard hotkeys or alternative UI elements, \
+                         Inspect the fresh screenshot within the available capabilities, \
                          and continue cleanly without restarting the whole task."
                     ));
                     if let Some(ref tx) = progress_tx {
@@ -334,6 +353,19 @@ impl AgentS3 {
             telemetry.capture_encode_ms += cap_ms;
             accumulate_step_telemetry(&mut telemetry, &info);
 
+            if let Some(reason) = info.blocked_reason {
+                completion_status = "BLOCKED".into();
+                final_observation_summary = Some(reason.clone());
+                records.push(AgentSStepRecord {
+                    step: step_idx + 1,
+                    summary: "Action denied before grounding".into(),
+                    grounded: info.grounded,
+                    execution_output: reason,
+                    reflection: info.reflection,
+                    duration_ms: step_started.elapsed().as_millis() as u64,
+                });
+                break;
+            }
             let obs_hash: [u8; 32] = Sha256::digest(&obs.screenshot_png).into();
             if let Some(prev) = prev_obs_hash
                 && prev == obs_hash
@@ -430,12 +462,23 @@ impl AgentS3 {
                             final_observation_summary.as_deref(),
                             gen_provider,
                             &self.worker.model,
+                            &mut telemetry,
                             cancel.clone(),
                         )
                         .await
                         {
                             Err(gap) => {
                                 telemetry.verify_ms += v_started.elapsed().as_millis() as u64;
+                                if cancel.is_cancelled() {
+                                    completion_status = "CANCELLED".into();
+                                    break;
+                                }
+                                if env.is_read_only() {
+                                    final_observation_summary =
+                                        Some(format!("Outcome unverified: {gap}"));
+                                    completion_status = "UNVERIFIED".into();
+                                    break;
+                                }
                                 self.worker.note_recovery_feedback(format!(
                                     "Outcome verification failed against the user's original request: {gap}. \
                                      Do NOT substitute a different site or claim partial completion. Fix the remaining steps on screen."
@@ -838,6 +881,7 @@ async fn verify_screen_outcome_with_llm(
     ocr_summary: Option<&str>,
     provider: &dyn ProviderAdapter,
     model: &str,
+    telemetry: &mut AgentSTelemetry,
     cancel: CancellationToken,
 ) -> Result<Option<String>, String> {
     use base64::Engine as _;
@@ -865,11 +909,11 @@ async fn verify_screen_outcome_with_llm(
         }],
         put_text_last: false,
     };
-    let Ok(out) = crate::formatters::call_llm_once(
+    let Ok(out) = crate::formatters::call_llm_once_with_outcome(
         provider,
         model,
         vec![msg],
-        Some(512),
+        Some(1024),
         Reasoning::Default,
         cancel,
     )
@@ -877,7 +921,10 @@ async fn verify_screen_outcome_with_llm(
     else {
         return Err("Outcome verifier unavailable".into());
     };
-    let trimmed = out.trim();
+    telemetry.total_payload_bytes += out.payload_bytes;
+    telemetry.max_payload_bytes = telemetry.max_payload_bytes.max(out.payload_bytes);
+    add_usage(&mut telemetry.verifier_tokens, out.usage.as_ref());
+    let trimmed = out.text.trim();
     if let Some(rest) = trimmed.strip_prefix("INCOMPLETE:") {
         Err(rest.trim().to_string())
     } else if trimmed.to_ascii_lowercase().starts_with("incomplete") {

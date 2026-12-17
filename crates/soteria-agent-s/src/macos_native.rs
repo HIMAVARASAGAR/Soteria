@@ -148,6 +148,35 @@ struct DiscoverWindowsJson {
     windows: Vec<TargetWindowInfo>,
 }
 
+type CapturePermissions = (Option<bool>, Option<bool>, Option<(u32, u32)>);
+
+pub(crate) fn capture_permissions() -> CapturePermissions {
+    #[cfg(target_os = "macos")]
+    {
+        unsafe extern "C" {
+            fn soteria_capture_permissions(
+                screen: *mut bool,
+                ax: *mut bool,
+                width: *mut u32,
+                height: *mut u32,
+            );
+        }
+        let (mut screen, mut ax, mut width, mut height) = (false, false, 0, 0);
+        unsafe {
+            soteria_capture_permissions(&mut screen, &mut ax, &mut width, &mut height);
+        }
+        (
+            Some(screen),
+            Some(ax),
+            (width > 0 && height > 0).then_some((width, height)),
+        )
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        (None, None, None)
+    }
+}
+
 pub fn frontmost_app() -> Option<FrontmostAppInfo> {
     #[cfg(target_os = "macos")]
     {
@@ -188,7 +217,9 @@ pub fn discover_windows(
         let Ok(c_query) = CString::new(app_query) else {
             return WindowDiscoveryResult::Unsupported("Invalid app name".into());
         };
-        let c_title = window_title_filter.and_then(|t| CString::new(t).ok());
+        let Ok(c_title) = window_title_filter.map(CString::new).transpose() else {
+            return WindowDiscoveryResult::Unsupported("Invalid window title filter".into());
+        };
         let mut out = vec![0i8; 32_768];
         let rc = unsafe {
             soteria_macos_discover_windows(
@@ -203,7 +234,7 @@ pub fn discover_windows(
         let raw = unsafe { CStr::from_ptr(out.as_ptr()) }.to_string_lossy();
         let Ok(parsed) = serde_json::from_str::<DiscoverWindowsJson>(&raw) else {
             return WindowDiscoveryResult::Unsupported(format!(
-                "Window discovery bridge error (rc={rc}): {raw}"
+                "Window discovery bridge error (rc={rc})"
             ));
         };
         let app_label = if parsed.app.is_empty() {
@@ -266,7 +297,7 @@ pub fn find_window(
     }
 }
 
-pub fn launch_target(
+pub(crate) fn launch_target(
     app_query: &str,
     isolate_agent_browser: bool,
     url: Option<&str>,
@@ -328,7 +359,7 @@ pub fn read_ax_text(pid: i32, wid: u32, max_chars: usize) -> Option<String> {
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn click(
+pub(crate) fn click(
     pid: i32,
     wid: u32,
     x: f64,
@@ -385,7 +416,7 @@ pub fn click(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn type_text(
+pub(crate) fn type_text(
     pid: i32,
     wid: u32,
     xy: Option<(f64, f64)>,
@@ -532,7 +563,7 @@ pub fn macos_keycode_and_flags(keys: &[String]) -> Option<(i32, u64)> {
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn key_or_scroll(
+pub(crate) fn key_or_scroll(
     pid: i32,
     wid: u32,
     is_scroll: bool,
@@ -676,10 +707,15 @@ impl LiveOverlayHud {
         let _ = stdin.flush();
     }
 
-    pub fn refresh_frame(&self, path: Option<&Path>, norm_cursor: Option<(f64, f64, bool)>) {
+    pub fn refresh_frame(
+        &self,
+        window: &TargetWindowInfo,
+        path: Option<&Path>,
+        norm_cursor: Option<(f64, f64, bool)>,
+    ) {
         let mut child = self.child.lock().expect("hud child");
         if let Some(stdin) = child.as_mut().and_then(|c| c.stdin.as_mut()) {
-            let mut obj = serde_json::json!({"type": "frame", "image_path": path});
+            let mut obj = serde_json::json!({"type": "frame", "image_path": path, "pid": window.pid, "wid": window.window_id, "window_title": window.title});
             if let Some((nx, ny, pulse)) = norm_cursor {
                 obj["norm_x"] = serde_json::json!(nx);
                 obj["norm_y"] = serde_json::json!(ny);

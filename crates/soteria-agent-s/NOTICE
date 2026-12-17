@@ -35,3 +35,8 @@ and algorithmic inspiration from the following MIT-licensed upstream projects:
      Copyright (c) OpenComputer Contributors — Licensed under the MIT License
      Adapted ideas: Isolated non-activating AgentBrowser profile, quintic ghost cursor
      interpolation, non-activating floating HUD panel (--cu-hud NSPanel).
+
+The original MIT texts and copyright lines for these design references are
+preserved in licenses/Cua-MIT.txt, licenses/Hybrid-Computer-Use-MIT.txt and
+licenses/OpenComputer-MIT.txt. See those files for the upstream rights holders.
+The native beta limits host ComputerUse to experimental observation.

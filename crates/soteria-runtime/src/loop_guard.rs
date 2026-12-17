@@ -1,10 +1,9 @@
-//! Tool failure loop guard preventing runaway identical failure retries (`src/query/toolFailureLoopGuard.ts`).
+//! Per-turn retry limits for tools, files and recurring errors.
 
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 
 pub const DEFAULT_TOOL_FAILURE_LOOP_THRESHOLD: usize = 3;
-const MAX_FALLBACK_CATEGORY_LENGTH: usize = 120;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LoopGuardKind {
@@ -25,11 +24,10 @@ pub enum LoopGuardDecision {
 
 #[derive(Debug, Default)]
 pub struct ToolFailureLoopGuard {
-    persistent_signature_counts: HashMap<String, usize>,
-    signature_counts: HashMap<String, usize>,
-    category_counts: HashMap<String, usize>,
-    path_counts: HashMap<String, usize>,
-    threshold: usize,
+    limit: usize,
+    by_tool: HashMap<String, HashMap<String, usize>>,
+    by_file: HashMap<String, usize>,
+    consecutive: HashMap<String, usize>,
 }
 
 pub struct StepToolOutcome<'a> {
@@ -39,175 +37,144 @@ pub struct StepToolOutcome<'a> {
     pub is_error: bool,
 }
 
-impl ToolFailureLoopGuard {
-    pub fn from_env() -> Self {
-        let threshold = std::env::var("CLAUDE_CODE_TOOL_FAILURE_LOOP_THRESHOLD")
-            .ok()
-            .and_then(|s| s.trim().parse::<usize>().ok())
-            .unwrap_or(DEFAULT_TOOL_FAILURE_LOOP_THRESHOLD);
-        Self::with_threshold(threshold)
+impl StepToolOutcome<'_> {
+    fn file(&self) -> Option<&str> {
+        let key = self
+            .arguments
+            .get("file_path")
+            .or_else(|| self.arguments.get("path"))?;
+        let value = key.as_str()?.trim();
+        (!value.is_empty()).then_some(value)
     }
 
-    pub fn with_threshold(threshold: usize) -> Self {
+    fn failure(&self) -> Option<String> {
+        if !self.is_error {
+            return None;
+        }
+        let text = self.output.trim().to_ascii_lowercase();
+        let event = text.trim_matches(['[', ']']).trim();
+        let reason = event.strip_prefix("error:").unwrap_or(event).trim();
+        // These results describe user decisions, not retries of a failed operation.
+        if matches!(reason, "interrupted by user" | "user rejected tool use")
+            || [
+                "permission denied",
+                "request interrupted by user",
+                "tool blocked in read-only",
+            ]
+            .iter()
+            .any(|prefix| reason.starts_with(prefix))
+        {
+            return None;
+        }
+        Some(
+            text.lines()
+                .next()
+                .unwrap_or("unknown_error")
+                .trim_end()
+                .chars()
+                .take(120)
+                .collect(),
+        )
+    }
+}
+
+fn reached(counts: &mut HashMap<String, usize>, key: &str, limit: usize) -> bool {
+    let total = counts.entry(key.to_owned()).or_default();
+    *total += 1;
+    *total >= limit
+}
+
+impl ToolFailureLoopGuard {
+    pub fn from_env() -> Self {
+        let setting = std::env::var("CLAUDE_CODE_TOOL_FAILURE_LOOP_THRESHOLD");
+        Self::with_threshold(
+            setting
+                .ok()
+                .and_then(|v| v.trim().parse().ok())
+                .unwrap_or(DEFAULT_TOOL_FAILURE_LOOP_THRESHOLD),
+        )
+    }
+
+    pub fn with_threshold(limit: usize) -> Self {
         Self {
-            threshold,
+            limit,
             ..Self::default()
         }
     }
 
+    fn stop(&self, kind: LoopGuardKind, detail: String) -> LoopGuardDecision {
+        LoopGuardDecision::Tripped {
+            kind,
+            threshold: self.limit,
+            message: format!(
+                "Soteria stopped a retry loop after {} failures. {detail}",
+                self.limit
+            ),
+        }
+    }
+
     pub fn record_step(&mut self, outcomes: &[StepToolOutcome<'_>]) -> LoopGuardDecision {
-        if self.threshold == 0 || outcomes.is_empty() {
+        if self.limit == 0 {
             return LoopGuardDecision::Allow;
         }
-
-        let mut has_success = false;
-        let mut successful_tools: HashSet<&str> = HashSet::new();
-        let mut successful_mutation_paths: HashSet<String> = HashSet::new();
-        let mut failures: Vec<(&str, String, Option<String>)> = Vec::new();
-
-        for o in outcomes {
-            if !o.is_error {
-                has_success = true;
-                successful_tools.insert(o.tool_name);
-                if is_mutating_file_tool(o.tool_name)
-                    && let Some(p) = extract_normalized_path(o.arguments)
-                {
-                    successful_mutation_paths.insert(p);
-                }
-                continue;
-            }
-            if is_ignored_synthetic_result(o.output) {
-                continue;
-            }
-            let category = normalize_error_category(o.output);
-            let path = extract_normalized_path(o.arguments);
-            failures.push((o.tool_name, category, path));
-        }
-
-        for tool in successful_tools {
-            let prefix = format!("{tool}\0");
-            self.persistent_signature_counts
-                .retain(|k, _| !k.starts_with(&prefix));
-        }
-
-        for (tool, category, _) in &failures {
-            let key = format!("{tool}\0{category}");
-            let count = self.persistent_signature_counts.entry(key).or_insert(0);
-            *count += 1;
-            if *count >= self.threshold {
-                return LoopGuardDecision::Tripped {
-                    kind: LoopGuardKind::Signature,
-                    threshold: self.threshold,
-                    message: format!(
-                        "Stopped repeated failure loop: `{tool}` failed {} times with `{category}`. Fix parameters or choose another approach.",
-                        self.threshold
-                    ),
-                };
-            }
-        }
-
-        for (_, _, path_opt) in &failures {
-            if let Some(path) = path_opt
-                && !successful_mutation_paths.contains(path)
+        // A parallel batch has no completion order. Apply all resets before counting.
+        let mut progress = false;
+        let mut changed = HashSet::new();
+        for item in outcomes.iter().filter(|o| !o.is_error) {
+            progress = true;
+            self.by_tool.remove(item.tool_name);
+            if matches!(
+                item.tool_name,
+                "Write" | "write" | "Edit" | "edit" | "MultiEdit" | "NotebookEdit"
+            ) && let Some(path) = item.file()
             {
-                let count = self.path_counts.entry(path.clone()).or_insert(0);
-                *count += 1;
-                if *count >= self.threshold {
-                    return LoopGuardDecision::Tripped {
-                        kind: LoopGuardKind::Path,
-                        threshold: self.threshold,
-                        message: format!(
-                            "Stopped repeated failure loop on path `{path}` ({} consecutive failures).",
-                            self.threshold
-                        ),
-                    };
-                }
+                changed.insert(path);
+                self.by_file.remove(path);
             }
         }
-
-        if has_success {
-            self.signature_counts.clear();
-            self.category_counts.clear();
-            for p in &successful_mutation_paths {
-                self.path_counts.remove(p);
-            }
-            return LoopGuardDecision::Allow;
+        if progress {
+            self.consecutive.clear();
         }
 
-        for (tool, category, _) in &failures {
-            let sig_key = format!("{tool}\0{category}");
-            let sig_count = self.signature_counts.entry(sig_key).or_insert(0);
-            *sig_count += 1;
-            if *sig_count >= self.threshold {
-                return LoopGuardDecision::Tripped {
-                    kind: LoopGuardKind::Signature,
-                    threshold: self.threshold,
-                    message: format!(
-                        "Stopped repeated `{tool}` failures (`{category}` occurred {} times).",
-                        self.threshold
-                    ),
-                };
+        // Prefer a matching tool and error over a path, then a cross-tool error.
+        let mut file_hit = None;
+        let mut error_hit = None;
+        for item in outcomes {
+            let Some(reason) = item.failure() else {
+                continue;
+            };
+            let tool = item.tool_name;
+            let errors = self.by_tool.entry(tool.to_owned()).or_default();
+            if reached(errors, &reason, self.limit) {
+                return self.stop(
+                    LoopGuardKind::Signature,
+                    format!("Check the arguments for {tool} ({reason})."),
+                );
             }
-            let cat_count = self.category_counts.entry(category.clone()).or_insert(0);
-            *cat_count += 1;
-            if *cat_count >= self.threshold {
-                return LoopGuardDecision::Tripped {
-                    kind: LoopGuardKind::Category,
-                    threshold: self.threshold,
-                    message: format!(
-                        "Stopped repeated error category `{category}` ({} consecutive failures).",
-                        self.threshold
-                    ),
-                };
+            if let Some(path) = item.file()
+                && !changed.contains(path)
+                && reached(&mut self.by_file, path, self.limit)
+            {
+                file_hit.get_or_insert(path);
+            }
+            if !progress && reached(&mut self.consecutive, &reason, self.limit) {
+                error_hit.get_or_insert(reason);
             }
         }
-
+        if let Some(path) = file_hit {
+            return self.stop(
+                LoopGuardKind::Path,
+                format!("Review the target file `{path}`."),
+            );
+        }
+        if let Some(reason) = error_hit {
+            return self.stop(
+                LoopGuardKind::Category,
+                format!("The tools reported the same error ({reason})."),
+            );
+        }
         LoopGuardDecision::Allow
     }
-}
-
-fn is_mutating_file_tool(name: &str) -> bool {
-    matches!(
-        name,
-        "Edit" | "MultiEdit" | "Write" | "NotebookEdit" | "edit" | "write"
-    )
-}
-
-fn extract_normalized_path(args: &Value) -> Option<String> {
-    args.get("file_path")
-        .or_else(|| args.get("path"))
-        .and_then(|v| v.as_str())
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-}
-
-fn is_ignored_synthetic_result(output: &str) -> bool {
-    let lower = output.trim().to_ascii_lowercase();
-    let stripped = lower
-        .trim_start_matches('[')
-        .trim_end_matches(']')
-        .trim()
-        .strip_prefix("error:")
-        .unwrap_or(&lower)
-        .trim();
-    stripped == "interrupted by user"
-        || stripped.starts_with("request interrupted by user")
-        || stripped == "user rejected tool use"
-        || stripped.starts_with("permission denied")
-        || stripped.starts_with("tool blocked in read-only")
-}
-
-fn normalize_error_category(output: &str) -> String {
-    let first_line = output
-        .lines()
-        .find(|l| !l.trim().is_empty())
-        .unwrap_or("unknown_error")
-        .trim()
-        .to_ascii_lowercase();
-    first_line
-        .chars()
-        .take(MAX_FALLBACK_CATEGORY_LENGTH)
-        .collect()
 }
 
 #[cfg(test)]
@@ -275,6 +242,82 @@ mod tests {
                     output: "missing",
                     is_error: true,
                 }]),
+                LoopGuardDecision::Allow
+            );
+        }
+    }
+
+    #[test]
+    fn distinguishes_file_and_cross_tool_limits() {
+        let args = json!({"path": "src/lib.rs"});
+        let first = StepToolOutcome {
+            tool_name: "Read",
+            arguments: &args,
+            output: "missing",
+            is_error: true,
+        };
+        let other = StepToolOutcome {
+            tool_name: "Edit",
+            output: "invalid",
+            ..first
+        };
+        let mut guard = ToolFailureLoopGuard::with_threshold(2);
+        assert!(matches!(
+            guard.record_step(&[first, other]),
+            LoopGuardDecision::Tripped {
+                kind: LoopGuardKind::Path,
+                ..
+            }
+        ));
+        let mut guard = ToolFailureLoopGuard::with_threshold(2);
+        let empty = Value::Null;
+        let a = StepToolOutcome {
+            tool_name: "Read",
+            arguments: &empty,
+            output: "offline",
+            is_error: true,
+        };
+        let b = StepToolOutcome {
+            tool_name: "Fetch",
+            ..a
+        };
+        assert!(matches!(
+            guard.record_step(&[a, b]),
+            LoopGuardDecision::Tripped {
+                kind: LoopGuardKind::Category,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn successful_write_resets_file_and_user_cancellation_is_ignored() {
+        let args = json!({"file_path": "notes"});
+        let mut guard = ToolFailureLoopGuard::with_threshold(2);
+        for _ in 0..3 {
+            let read = StepToolOutcome {
+                tool_name: "Read",
+                arguments: &args,
+                output: "missing",
+                is_error: true,
+            };
+            let write = StepToolOutcome {
+                tool_name: "Write",
+                is_error: false,
+                ..read
+            };
+            let reset = StepToolOutcome {
+                is_error: false,
+                ..read
+            };
+            let cancelled = StepToolOutcome {
+                tool_name: "Edit",
+                output: "[Interrupted by user]",
+                ..read
+            };
+            assert_eq!(guard.record_step(&[read]), LoopGuardDecision::Allow);
+            assert_eq!(
+                guard.record_step(&[write, reset, cancelled]),
                 LoopGuardDecision::Allow
             );
         }

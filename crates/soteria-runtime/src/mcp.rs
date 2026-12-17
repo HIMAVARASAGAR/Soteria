@@ -13,7 +13,7 @@ use std::process::Stdio;
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::process::{Child, Command};
+use tokio::process::Child;
 use tokio_util::sync::CancellationToken;
 
 static ENV_EXPR_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\$\{([^}]+)\}").unwrap());
@@ -419,7 +419,7 @@ pub async fn discover_oauth_metadata(
     let prm_url = format!("{origin}/.well-known/oauth-protected-resource");
     if let Ok(resp) = client
         .get(&prm_url)
-        .header("User-Agent", "Soteria/0.19.0")
+        .header("User-Agent", concat!("Soteria/", env!("CARGO_PKG_VERSION")))
         .send()
         .await
         && resp.status().is_success()
@@ -440,7 +440,7 @@ pub async fn discover_oauth_metadata(
     for url in candidates {
         if let Ok(resp) = client
             .get(&url)
-            .header("User-Agent", "Soteria/0.19.0")
+            .header("User-Agent", concat!("Soteria/", env!("CARGO_PKG_VERSION")))
             .send()
             .await
             && resp.status().is_success()
@@ -464,26 +464,32 @@ pub struct StdioMcpClient {
 
 impl StdioMcpClient {
     pub async fn spawn(
+        workspace: &Path,
         command: &str,
         args: &[String],
         env: &HashMap<String, String>,
     ) -> Result<Self, String> {
-        let proc_vars: HashMap<String, String> = std::env::vars().collect();
-        let mut expanded_env = HashMap::new();
-        for (k, v) in env {
-            let (ev, _) = expand_env_vars(v, &proc_vars);
-            expanded_env.insert(k.clone(), ev);
+        // Apply configured environment to the confined server, never to the sandbox launcher.
+        let mut server_args = vec!["--".to_owned()];
+        for (key, value) in env {
+            if key.is_empty() || key.contains('=') || key.starts_with('-') {
+                return Err("Invalid stdio MCP environment key".into());
+            }
+            server_args.push(format!("{key}={value}"));
         }
-        let expanded_args: Vec<String> = args
-            .iter()
-            .map(|a| expand_env_vars(a, &proc_vars).0)
-            .collect();
-
-        let mut cmd = Command::new(command);
-        cmd.env_clear()
+        server_args.push(command.into());
+        server_args.extend_from_slice(args);
+        let args: Vec<_> = server_args.iter().map(String::as_str).collect();
+        let mut cmd = soteria_security::sandbox::sandboxed_command_async(
+            workspace,
+            "/usr/bin/env",
+            &args,
+            soteria_security::sandbox::WorkspaceAccess::ReadOnly,
+        )
+        .map_err(|e| format!("MCP sandbox unavailable: {e}"))?;
+        cmd.current_dir(workspace)
+            .env_clear()
             .envs(soteria_security::child_env::child_environment())
-            .args(&expanded_args)
-            .envs(expanded_env)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -690,7 +696,6 @@ impl StreamableHttpMcpClient {
         expected_id: Option<u64>,
         cancel: CancellationToken,
     ) -> Result<Value, McpError> {
-        let proc_vars: HashMap<String, String> = std::env::vars().collect();
         let mut req = self
             .client
             .post(&self.url)
@@ -707,8 +712,7 @@ impl StreamableHttpMcpClient {
             req = req.header("Mcp-Session-Id", sid);
         }
         for (k, v) in &self.headers {
-            let (expanded, _) = expand_env_vars(v, &proc_vars);
-            req = req.header(k.as_str(), expanded);
+            req = req.header(k.as_str(), v);
         }
 
         let resp = tokio::select! {
@@ -900,7 +904,6 @@ impl LegacySseMcpClient {
         &mut self,
         cancel: CancellationToken,
     ) -> Result<McpInitializeResult, McpError> {
-        let proc_vars: HashMap<String, String> = std::env::vars().collect();
         let mut req = self
             .client
             .get(&self.sse_url)
@@ -910,7 +913,7 @@ impl LegacySseMcpClient {
                 format!("Soteria/{}", env!("CARGO_PKG_VERSION")),
             );
         for (k, v) in &self.headers {
-            req = req.header(k.as_str(), expand_env_vars(v, &proc_vars).0);
+            req = req.header(k.as_str(), v);
         }
         let mut resp = tokio::select! {
             _ = cancel.cancelled() => return Err(McpError::new(McpErrorKind::Cancelled, "Cancelled")),
@@ -1009,10 +1012,9 @@ impl LegacySseMcpClient {
         let id = self.next_id;
         self.next_id += 1;
         let msg = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
-        let proc_vars: HashMap<String, String> = std::env::vars().collect();
         let mut req = self.client.post(&post_url).json(&msg);
         for (k, v) in &self.headers {
-            req = req.header(k.as_str(), expand_env_vars(v, &proc_vars).0);
+            req = req.header(k.as_str(), v);
         }
         let resp = req
             .send()
@@ -1091,6 +1093,7 @@ pub enum McpClient {
 
 impl McpClient {
     pub async fn connect_from_config(
+        workspace: &Path,
         cfg: &McpServerConfig,
         bearer_token: Option<&str>,
         cancel: CancellationToken,
@@ -1099,7 +1102,7 @@ impl McpClient {
             McpServerConfig::Stdio {
                 command, args, env, ..
             } => {
-                let mut client = StdioMcpClient::spawn(command, args, env)
+                let mut client = StdioMcpClient::spawn(workspace, command, args, env)
                     .await
                     .map_err(|e| McpError::new(McpErrorKind::Transport, e))?;
                 let init = client
@@ -1430,7 +1433,16 @@ impl McpManager {
             .expect("mcp tokens")
             .get(name)
             .map(|t| t.access_token.clone());
-        match McpClient::connect_from_config(&cfg, bearer.as_deref(), cancel.clone()).await {
+        match McpClient::connect_from_config(
+            self.workspace_config_path
+                .parent()
+                .expect("workspace config parent"),
+            &cfg,
+            bearer.as_deref(),
+            cancel.clone(),
+        )
+        .await
+        {
             Ok((mut client, init)) => {
                 let tools = client.list_tools(cancel).await?;
                 self.clients
