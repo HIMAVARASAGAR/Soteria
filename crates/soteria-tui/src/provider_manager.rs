@@ -189,8 +189,10 @@ impl Manager {
                     }
                     KeyCode::Char(c)
                         if !event.modifiers.contains(KeyModifiers::CONTROL)
+                            && !event.modifiers.contains(KeyModifiers::ALT)
+                            && !event.modifiers.contains(KeyModifiers::SUPER)
                             && !c.is_control()
-                            && value.len() < 4096 =>
+                            && value.len() + c.len_utf8() <= 4096 =>
                     {
                         value.push(c)
                     }
@@ -337,4 +339,134 @@ pub fn click(state: &mut AppStateSnapshot, session: &RuntimeSession, index: usiz
         session,
         KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
     );
+}
+
+pub fn paste(state: &mut AppStateSnapshot, text: &str) {
+    let ModalState::Providers(manager) = &mut state.modal else {
+        return;
+    };
+    let Page::Form { draft, field, key } = &mut manager.page else {
+        return;
+    };
+    let trim_edges = *field != 0;
+    let value = match *field {
+        0 => &mut draft.name,
+        1 => &mut draft.endpoint,
+        2 => &mut draft.model,
+        _ => &mut key.0,
+    };
+    let cleaned = if trim_edges { text.trim() } else { text };
+    for ch in cleaned.chars().filter(|c| !c.is_control()) {
+        if value.len() + ch.len_utf8() > 4096 {
+            break;
+        }
+        value.push(ch);
+    }
+}
+
+#[cfg(test)]
+impl Manager {
+    pub(crate) fn test_form(route_id: &str, field: usize) -> Self {
+        Self {
+            profiles: Vec::new(),
+            active: None,
+            page: Page::Form {
+                draft: profiles::draft(route_id).expect("valid route"),
+                field,
+                key: Secret::default(),
+            },
+            selected: 0,
+            status: String::new(),
+            probing: false,
+        }
+    }
+
+    pub(crate) fn test_form_values(&self) -> (&ProviderProfile, &str, usize) {
+        match &self.page {
+            Page::Form { draft, field, key } => (draft, &key.0, *field),
+            _ => panic!("expected form page"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::theme::RatatuiTheme;
+    use soteria_core::theme::SoteriaPaletteId;
+    use soteria_providers::ReasoningSupportStatus;
+    use soteria_security::trust::TrustMode;
+    use std::collections::HashSet;
+
+    fn state_with_manager(manager: Manager) -> AppStateSnapshot {
+        AppStateSnapshot {
+            theme: RatatuiTheme::from_palette(SoteriaPaletteId::Obsidian, false),
+            force_read_only: false,
+            trust_mode: TrustMode::ReadOnly,
+            workspace_name: "test".into(),
+            cwd_display: "/tmp/test".into(),
+            branch: None,
+            provider_label: None,
+            reasoning: Default::default(),
+            reasoning_status: ReasoningSupportStatus::Unsupported,
+            effort_label: "effort:unavailable".into(),
+            model_label: None,
+            transcript: Vec::new(),
+            expanded_tools: HashSet::new(),
+            expand_details: false,
+            exit_hint: None,
+            active_turn_id: None,
+            active_turn_spinner: None,
+            queued_prompts: Vec::new(),
+            pending_steer: None,
+            composer: crate::composer::ComposerState::new(),
+            conversation_change: None,
+            model_discovery: None,
+            completion_index: 0,
+            scroll_from_bottom: 0,
+            focus: crate::app::FocusTarget::Composer,
+            modal: ModalState::Providers(Box::new(manager)),
+            last_tokens: None,
+            modal_tx: None,
+            notice_tx: None,
+        }
+    }
+
+    #[test]
+    fn paste_populates_api_key_and_sanitizes_whitespace_and_newlines() {
+        let mut state = state_with_manager(Manager::test_form("groq", 3));
+        paste(&mut state, "  example-value-123\r\n456\t  \n");
+
+        let ModalState::Providers(manager) = &state.modal else {
+            panic!("expected Providers modal");
+        };
+        let (_, entered, _) = manager.test_form_values();
+        assert_eq!(entered, "example-value-123456");
+        let labels = manager.labels();
+        assert_eq!(labels[3], "API key    ••••••••");
+    }
+
+    #[test]
+    fn paste_populates_model_and_enforces_byte_limit() {
+        let mut state = state_with_manager(Manager::test_form("groq", 2));
+        if let ModalState::Providers(manager) = &mut state.modal
+            && let Page::Form { draft, .. } = &mut manager.page
+        {
+            draft.model.clear();
+        }
+        paste(&mut state, " openai/gpt-oss-120b\n");
+        {
+            let ModalState::Providers(manager) = &state.modal else {
+                panic!("expected Providers modal");
+            };
+            assert_eq!(manager.test_form_values().0.model, "openai/gpt-oss-120b");
+        }
+
+        let long = "x".repeat(5000);
+        paste(&mut state, &long);
+        let ModalState::Providers(manager) = &state.modal else {
+            panic!("expected Providers modal");
+        };
+        assert_eq!(manager.test_form_values().0.model.len(), 4096);
+    }
 }

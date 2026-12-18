@@ -2661,7 +2661,7 @@ dependencies = [
 
 [[package]]
 name = "soteria-agent-s"
-version = "0.19.0-beta.1"
+version = "0.19.0-beta.2"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -2684,7 +2684,7 @@ dependencies = [
 
 [[package]]
 name = "soteria-cli"
-version = "0.19.0-beta.1"
+version = "0.19.0-beta.2"
 dependencies = [
  "anyhow",
  "clap",
@@ -2705,7 +2705,7 @@ dependencies = [
 
 [[package]]
 name = "soteria-core"
-version = "0.19.0-beta.1"
+version = "0.19.0-beta.2"
 dependencies = [
  "chrono",
  "hex",
@@ -2719,7 +2719,7 @@ dependencies = [
 
 [[package]]
 name = "soteria-providers"
-version = "0.19.0-beta.1"
+version = "0.19.0-beta.2"
 dependencies = [
  "async-trait",
  "chrono",
@@ -2739,7 +2739,7 @@ dependencies = [
 
 [[package]]
 name = "soteria-runtime"
-version = "0.19.0-beta.1"
+version = "0.19.0-beta.2"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -2773,7 +2773,7 @@ dependencies = [
 
 [[package]]
 name = "soteria-security"
-version = "0.19.0-beta.1"
+version = "0.19.0-beta.2"
 dependencies = [
  "chrono",
  "dirs",
@@ -2791,7 +2791,7 @@ dependencies = [
 
 [[package]]
 name = "soteria-storage"
-version = "0.19.0-beta.1"
+version = "0.19.0-beta.2"
 dependencies = [
  "chrono",
  "dirs",
@@ -2810,7 +2810,7 @@ dependencies = [
 
 [[package]]
 name = "soteria-tui"
-version = "0.19.0-beta.1"
+version = "0.19.0-beta.2"
 dependencies = [
  "crossterm",
  "futures",
@@ -2836,7 +2836,7 @@ dependencies = [
 
 [[package]]
 name = "soteria-workbench"
-version = "0.19.0-beta.1"
+version = "0.19.0-beta.2"
 dependencies = [
  "chrono",
  "globset",

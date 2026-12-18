@@ -398,6 +398,44 @@ pub fn click(state: &mut AppStateSnapshot, index: usize) {
     }
 }
 
+pub fn paste(state: &mut AppStateSnapshot, text: &str) {
+    let ModalState::Management(modal) = &mut state.modal else {
+        return;
+    };
+    let Some((kind, buf)) = &mut modal.prompt else {
+        return;
+    };
+    match kind {
+        PromptKind::McpToken { .. }
+        | PromptKind::ConnectorToken { .. }
+        | PromptKind::SetupCustomEndpoint { .. }
+        | PromptKind::SetupCustomModel { .. }
+        | PromptKind::SetupReflectionModel => {
+            for ch in text.trim().chars().filter(|c| !c.is_control()) {
+                if buf.len() + ch.len_utf8() > 4096 {
+                    break;
+                }
+                buf.push(ch);
+            }
+        }
+        PromptKind::McpAdd
+        | PromptKind::PluginInstall
+        | PromptKind::ComputerUseRun
+        | PromptKind::TaskCreate => {
+            for ch in text
+                .replace(['\r', '\n'], " ")
+                .chars()
+                .filter(|c| !c.is_control())
+            {
+                if buf.len() + ch.len_utf8() > 4096 {
+                    break;
+                }
+                buf.push(ch);
+            }
+        }
+    }
+}
+
 pub fn key(state: &mut AppStateSnapshot, session: &RuntimeSession, event: KeyEvent) {
     let mut close_modal = false;
     let mut spawn_notice: Option<(String, bool)> = None;

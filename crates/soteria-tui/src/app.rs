@@ -1077,6 +1077,8 @@ fn handle_paste_event(state: &mut AppStateSnapshot, text: &str) {
             filter.push_str(&text.replace('\n', " "));
             *selected_idx = 0;
         }
+        ModalState::Providers(_) => crate::provider_manager::paste(state, text),
+        ModalState::Management(_) => crate::management::paste(state, text),
         ModalState::None => {
             state.focus = FocusTarget::Composer;
             state.completion_index = 0;
@@ -3001,5 +3003,76 @@ fn handle_connectors_command(state: &mut AppStateSnapshot, session: &RuntimeSess
             text: "Usage: /connectors [list|connect <id> [bearer-token]|disconnect <id>]".into(),
             is_error: true,
         }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::management::{ManagementModal, ManagementSnapshot, ManagementTab, PromptKind};
+
+    fn test_state(modal: ModalState) -> AppStateSnapshot {
+        AppStateSnapshot {
+            theme: RatatuiTheme::from_palette(SoteriaPaletteId::Obsidian, false),
+            force_read_only: false,
+            trust_mode: TrustMode::ReadOnly,
+            workspace_name: "test".into(),
+            cwd_display: "/tmp/test".into(),
+            branch: None,
+            provider_label: None,
+            reasoning: Default::default(),
+            reasoning_status: ReasoningSupportStatus::Unsupported,
+            effort_label: "effort:unavailable".into(),
+            model_label: None,
+            transcript: Vec::new(),
+            expanded_tools: HashSet::new(),
+            expand_details: false,
+            exit_hint: None,
+            active_turn_id: None,
+            active_turn_spinner: None,
+            queued_prompts: Vec::new(),
+            pending_steer: None,
+            composer: ComposerState::new(),
+            conversation_change: None,
+            model_discovery: None,
+            completion_index: 0,
+            scroll_from_bottom: 0,
+            focus: FocusTarget::Composer,
+            modal,
+            last_tokens: None,
+            modal_tx: None,
+            notice_tx: None,
+        }
+    }
+
+    #[test]
+    fn handle_paste_event_routes_to_provider_form() {
+        let manager = crate::provider_manager::Manager::test_form("groq", 3);
+        let mut state = test_state(ModalState::Providers(Box::new(manager)));
+        handle_paste_event(&mut state, " example-value-abc\n");
+
+        let ModalState::Providers(manager) = &state.modal else {
+            panic!("expected Providers modal");
+        };
+        assert_eq!(manager.test_form_values().1, "example-value-abc");
+    }
+
+    #[test]
+    fn handle_paste_event_routes_to_management_prompt() {
+        let modal = ManagementModal {
+            tab: ManagementTab::Mcp,
+            selected: 0,
+            status: String::new(),
+            prompt: Some((PromptKind::McpToken { name: "srv".into() }, String::new())),
+            snapshot: ManagementSnapshot::default(),
+            setup: None,
+        };
+        let mut state = test_state(ModalState::Management(Box::new(modal)));
+        handle_paste_event(&mut state, " tok_xyz\n");
+
+        let ModalState::Management(modal) = &state.modal else {
+            panic!("expected Management modal");
+        };
+        assert_eq!(modal.prompt.as_ref().unwrap().1, "tok_xyz");
     }
 }

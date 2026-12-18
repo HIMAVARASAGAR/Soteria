@@ -56,3 +56,35 @@ fn profiles_activate_edit_restore_and_remove_independently() {
     drop((resumed, rt2, db2, second, session, rt, db));
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn profiles_save_trims_endpoint_and_model_and_rejects_control_chars_in_key() {
+    let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+    let ws = root.join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+    let cfg = root.join("config");
+    let db = StorageDb::open_in_dir(&cfg).unwrap();
+    let rt = AgentSessionRuntime::new(db.clone());
+    let session = rt.create_session(&ws, TrustMode::ReadOnly, None).unwrap();
+
+    let mut p = profiles::draft("custom").unwrap();
+    p.name = "  trimmed  ".into();
+    p.endpoint = "  http://127.0.0.1:11434/v1  ".into();
+    p.model = "  openai/gpt-oss-120b  ".into();
+    profiles::save(&session, p.clone(), Some("   ")).unwrap();
+    assert_eq!(
+        session.diagnostics().model.as_deref(),
+        Some("openai/gpt-oss-120b")
+    );
+    let saved = db.profiles().unwrap();
+    assert_eq!(saved.len(), 1);
+    assert_eq!(saved[0].name, "trimmed");
+    assert_eq!(saved[0].endpoint, "http://127.0.0.1:11434/v1");
+    assert_eq!(saved[0].model, "openai/gpt-oss-120b");
+    assert_eq!(saved[0].credential, "none");
+
+    assert!(profiles::save(&session, p, Some("sk\nbad")).is_err());
+
+    drop((session, rt, db));
+    std::fs::remove_dir_all(root).unwrap();
+}
