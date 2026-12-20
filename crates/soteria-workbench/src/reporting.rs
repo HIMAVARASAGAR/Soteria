@@ -6,8 +6,8 @@ use soteria_core::workbench::{FindingSeverity, Investigation};
 use std::collections::{BTreeMap, HashSet};
 
 const DEFAULT_LIMITATIONS: &[&str] = &[
-    "Dynamic runtime/exploit verification against remote production services is not performed automatically.",
-    "Static and secret scanners inspect workspace files only; remote secret validity is not probed.",
+    "The scan does not automatically test suspected exploits against live production services.",
+    "Code and credential checks cover local workspace files. Credentials are never tested against remote services.",
 ];
 
 pub fn render_markdown_report(inv: &Investigation, extra_limitations: &[String]) -> String {

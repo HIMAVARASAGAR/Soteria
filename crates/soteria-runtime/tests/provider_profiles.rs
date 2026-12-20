@@ -58,32 +58,42 @@ fn profiles_activate_edit_restore_and_remove_independently() {
 }
 
 #[test]
-fn profiles_save_trims_endpoint_and_model_and_rejects_control_chars_in_key() {
+fn normalized_local_profile_survives_invalid_updates() {
     let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
-    let ws = root.join("ws");
-    std::fs::create_dir_all(&ws).unwrap();
-    let cfg = root.join("config");
-    let db = StorageDb::open_in_dir(&cfg).unwrap();
+    std::fs::create_dir(&root).unwrap();
+    let db = StorageDb::open_in_dir(root.join("fixture")).unwrap();
     let rt = AgentSessionRuntime::new(db.clone());
-    let session = rt.create_session(&ws, TrustMode::ReadOnly, None).unwrap();
-
+    let session = rt.create_session(&root, TrustMode::ReadOnly, None).unwrap();
     let mut p = profiles::draft("custom").unwrap();
-    p.name = "  trimmed  ".into();
-    p.endpoint = "  http://127.0.0.1:11434/v1  ".into();
-    p.model = "  openai/gpt-oss-120b  ".into();
-    profiles::save(&session, p.clone(), Some("   ")).unwrap();
-    assert_eq!(
-        session.diagnostics().model.as_deref(),
-        Some("openai/gpt-oss-120b")
-    );
+    let url = "http://127.0.0.1:49141/v1";
+    let model = "fixture/model-z";
+    p.endpoint = format!(" {url}\n");
+    p.name = "\tOrbit  ".into();
+    p.model = format!("\n{model} ");
+    profiles::save(&session, p.clone(), Some("\t ")).unwrap();
     let saved = db.profiles().unwrap();
-    assert_eq!(saved.len(), 1);
-    assert_eq!(saved[0].name, "trimmed");
-    assert_eq!(saved[0].endpoint, "http://127.0.0.1:11434/v1");
-    assert_eq!(saved[0].model, "openai/gpt-oss-120b");
-    assert_eq!(saved[0].credential, "none");
-
-    assert!(profiles::save(&session, p, Some("sk\nbad")).is_err());
+    let [row] = saved.as_slice() else {
+        panic!("expected one profile")
+    };
+    assert_eq!(
+        (
+            row.name.as_str(),
+            row.model.as_str(),
+            row.endpoint.as_str(),
+            row.credential.as_str()
+        ),
+        ("Orbit", model, url, "none")
+    );
+    assert_eq!(session.diagnostics().model.as_deref(), Some(model));
+    for invalid in ["a\nb", "a\0b", "a\u{85}b"] {
+        assert_eq!(
+            profiles::save(&session, p.clone(), Some(invalid)).unwrap_err(),
+            "API key cannot contain control characters."
+        );
+    }
+    p.name = "λ".repeat(65);
+    assert!(profiles::save(&session, p, None).is_err());
+    assert_eq!(db.profiles().unwrap(), saved);
 
     drop((session, rt, db));
     std::fs::remove_dir_all(root).unwrap();

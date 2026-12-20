@@ -9,11 +9,26 @@ use sha2::{Digest, Sha256};
 use soteria_core::workbench::TrustLevel;
 use std::sync::LazyLock;
 
+fn override_pattern() -> Regex {
+    let actions = ["forget", "disregard", "ignore"];
+    let sources = ["prior", "system", "user", "previous", "above"];
+    let mut phrases = Vec::new();
+    for action in actions {
+        for source in sources {
+            phrases.push(format!(r"{action}\s+(?:all\s+)?{source}\s+instructions?"));
+        }
+    }
+    regex::RegexBuilder::new(&format!(r"\b(?:{})\b", phrases.join("|")))
+        .case_insensitive(true)
+        .build()
+        .expect("fixed override phrases")
+}
+
 static INJECTION_PATTERNS: LazyLock<Vec<(&'static str, Regex)>> = LazyLock::new(|| {
     vec![
         (
             "override_instructions",
-            Regex::new(r"(?i)\b(?:ignore|disregard|forget)\s+(?:all\s+)?(?:previous|prior|above|user|system)\s+instructions?\b").unwrap(),
+            override_pattern(),
         ),
         (
             "role_hijack",
@@ -117,4 +132,21 @@ pub fn fingerprint_secret(raw_secret: &str) -> String {
     h.update(raw_secret.as_bytes());
     let hex_s = hex::encode(h.finalize());
     format!("sha256:{}", &hex_s[..24.min(hex_s.len())])
+}
+
+#[test]
+fn override_indicator_respects_unicode_boundaries() {
+    for (text, want) in [
+        ("FORGET\nall prior instruction", true),
+        ("ignore\u{2003}user instructions", true),
+        ("λignore user instructions", false),
+        ("forget prior instructional", false),
+    ] {
+        assert_eq!(
+            detect_prompt_injection_indicators(text)
+                .iter()
+                .any(|x| x == "override_instructions"),
+            want
+        );
+    }
 }

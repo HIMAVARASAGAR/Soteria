@@ -17,6 +17,7 @@ use ratatui::{
 use similar::{ChangeTag, TextDiff};
 use soteria_core::theme::SoteriaPaletteId;
 use soteria_core::workbench::FindingSeverity;
+use soteria_security::trust::PermissionMode;
 
 use soteria_runtime::commands::{COMMANDS, completions, filter_palette_commands};
 
@@ -177,6 +178,9 @@ pub fn render_active_overlay(
                 inner,
             );
         }
+        ModalState::PermissionsPicker { selected } => {
+            render_permissions_picker(frame, area, *selected, state, theme, hits)
+        }
         ModalState::Providers(manager) => manager.render(frame, area, theme, hits),
         ModalState::Management(modal) => {
             crate::management::render(frame, area, modal, state, theme, hits)
@@ -222,6 +226,93 @@ pub fn render_active_overlay(
         ModalState::HelpDrawer { scroll } => render_help_drawer(frame, area, state, *scroll),
         ModalState::None | ModalState::TrustDialog { .. } | ModalState::Approval { .. } => {}
     }
+}
+
+fn render_permissions_picker(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    selected: usize,
+    state: &AppStateSnapshot,
+    theme: &RatatuiTheme,
+    hits: &mut HitRegions,
+) {
+    let inner = overlay_frame(frame, area, "Session permissions", 82, 16, theme);
+    let current = state.permission_mode;
+    let modes = [
+        PermissionMode::ReadOnly,
+        PermissionMode::Ask,
+        PermissionMode::AllowEditsSession,
+        PermissionMode::FullAccess,
+    ];
+    let mut lines = vec![
+        Line::from(vec![
+            Span::styled("Active mode: ", theme.muted_style()),
+            Span::styled(
+                current.label(),
+                Style::default()
+                    .bg(theme.surface)
+                    .fg(theme.accent)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ]),
+        Line::from(""),
+    ];
+    for (i, mode) in modes.iter().enumerate() {
+        let row_y = inner.y + lines.len() as u16;
+        if row_y < inner.y + inner.height {
+            hits.modal_buttons
+                .push((Rect::new(inner.x, row_y, inner.width, 1), i));
+        }
+        let sel = i == selected;
+        let mark = if *mode == current { "* " } else { "  " };
+        let locked = state.force_read_only && *mode != PermissionMode::ReadOnly;
+        let suffix = if locked {
+            " [locked by --trust-read-only]"
+        } else {
+            ""
+        };
+        let raw_row = format!(
+            "{} {}{} — {}{}",
+            if sel { "›" } else { " " },
+            mark,
+            mode.label(),
+            mode.description(),
+            suffix
+        );
+        let row_txt = if sel {
+            format!(
+                "{:<width$}",
+                truncate_chars(&raw_row, inner.width as usize),
+                width = inner.width as usize
+            )
+        } else {
+            truncate_chars(&raw_row, inner.width as usize)
+        };
+        lines.push(Line::from(row_txt).style(if sel {
+            Style::default().bg(theme.selection).fg(theme.fg)
+        } else if locked {
+            theme.muted_style()
+        } else {
+            theme.surface_style()
+        }));
+    }
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        "Boundary: outside-workspace writes, credential paths (~/.ssh, ~/.aws), and host-control commands remain blocked.",
+        theme.muted_style(),
+    )));
+    if state.force_read_only {
+        lines.push(Line::from(Span::styled(
+            "Session was launched with --trust-read-only; only Read-only is permitted.",
+            Style::default().bg(theme.surface).fg(theme.warning),
+        )));
+    }
+    frame.render_widget(
+        Paragraph::new(Text::from(lines))
+            .style(theme.surface_style())
+            .wrap(Wrap { trim: false }),
+        inner,
+    );
 }
 
 pub(crate) fn overlay_frame(

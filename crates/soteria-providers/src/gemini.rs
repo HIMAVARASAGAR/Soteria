@@ -1,5 +1,4 @@
-//! Native Gemini `streamGenerateContent` SSE adapter (`src/services/api/geminiVertexClient.ts`).
-//! Converts JSON Schema fields to uppercase OpenAPI types and preserves opaque `thoughtSignature` tokens.
+//! Convert provider messages and Gemini events at the HTTP boundary.
 
 use crate::error_classify::{classify_http_failure, classify_network_error, compute_retry_delay};
 use crate::sse::{SseLineBuffer, next_chunk_with_timeout};
@@ -48,150 +47,221 @@ impl GeminiAdapter {
         })
     }
 
-    fn translate_schema(schema: &Value) -> Value {
-        let Some(obj) = schema.as_object() else {
-            return Value::Object(Map::new());
-        };
-        let mut out = Map::new();
-        for (k, v) in obj {
-            match k.as_str() {
-                "$schema" | "$ref" | "additionalProperties" | "default" => {}
-                "type" => {
-                    if let Some(s) = v.as_str() {
-                        out.insert("type".into(), json!(s.to_ascii_uppercase()));
-                    } else if let Some(arr) = v.as_array()
-                        && let Some(first) = arr.iter().find_map(|x| x.as_str())
-                    {
-                        out.insert("type".into(), json!(first.to_ascii_uppercase()));
-                    }
-                }
-                "properties" => {
-                    if let Some(props) = v.as_object() {
-                        let mut pmap = Map::new();
-                        for (pk, pv) in props {
-                            pmap.insert(pk.clone(), Self::translate_schema(pv));
-                        }
-                        out.insert("properties".into(), Value::Object(pmap));
-                    }
-                }
-                "items" => {
-                    out.insert("items".into(), Self::translate_schema(v));
-                }
-                _ => {
-                    out.insert(k.clone(), v.clone());
-                }
-            }
-        }
-        Value::Object(out)
-    }
-
     fn build_payload(&self, req: &ProviderChatRequest) -> Value {
-        let mut system_texts: Vec<String> = Vec::new();
-        let mut contents: Vec<Value> = Vec::new();
-
-        for m in &req.messages {
-            match m {
-                ProviderMessage::System { content } => system_texts.push(content.clone()),
-                ProviderMessage::User { content } => {
-                    contents.push(json!({
-                        "role": "user",
-                        "parts": [{ "text": content }],
-                    }));
-                }
-                ProviderMessage::UserMultimodal {
-                    content,
-                    images,
-                    put_text_last,
-                } => {
-                    let mut parts: Vec<Value> = Vec::new();
-                    if !*put_text_last {
-                        parts.push(json!({ "text": content }));
-                    }
-                    for img in images {
-                        parts.push(json!({
-                            "inlineData": {
-                                "mimeType": img.media_type,
-                                "data": img.base64_data,
-                            }
-                        }));
-                    }
-                    if *put_text_last {
-                        parts.push(json!({ "text": content }));
-                    }
-                    contents.push(json!({
-                        "role": "user",
-                        "parts": parts,
-                    }));
-                }
-                ProviderMessage::Assistant {
-                    content,
-                    tool_calls,
-                } => {
-                    let mut parts: Vec<Value> = Vec::new();
-                    if let Some(txt) = content
-                        && !txt.is_empty()
-                    {
-                        parts.push(json!({ "text": txt }));
-                    }
-                    for tc in tool_calls {
-                        parts.push(json!({
-                            "functionCall": {
-                                "name": tc.name,
-                                "args": tc.arguments,
-                            }
-                        }));
-                    }
-                    if !parts.is_empty() {
-                        contents.push(json!({ "role": "model", "parts": parts }));
-                    }
-                }
-                ProviderMessage::Tool { name, content, .. } => {
-                    contents.push(json!({
-                        "role": "user",
-                        "parts": [{
-                            "functionResponse": {
-                                "name": name,
-                                "response": { "output": content }
-                            }
-                        }]
-                    }));
-                }
-            }
-        }
-
-        let mut payload = json!({
-            "contents": contents,
-            "generationConfig": {
-                "maxOutputTokens": req.max_tokens.unwrap_or(4096),
-            }
+        let mut body = json!({
+            "contents":req.messages.iter().filter_map(turn).collect::<Vec<_>>(),
+            "generationConfig":{"maxOutputTokens":req.max_tokens.unwrap_or(4096)}
         });
-        crate::ReasoningCapability::for_model_resolved(
+        let policy = crate::ReasoningCapability::for_model_resolved(
             self.kind(),
             self.endpoint(),
             &req.model,
             req.reasoning_override.unwrap_or_default(),
-        )
-        .apply_gemini(req.reasoning, &mut payload);
-        if !system_texts.is_empty() {
-            payload["systemInstruction"] = json!({
-                "parts": [{ "text": system_texts.join("\n\n") }]
-            });
+        );
+        policy.apply_gemini(req.reasoning, &mut body);
+        let instructions: Vec<_> = req
+            .messages
+            .iter()
+            .filter_map(|m| match m {
+                ProviderMessage::System { content } => Some(content.as_str()),
+                _ => None,
+            })
+            .collect();
+        if !instructions.is_empty() {
+            body["systemInstruction"] = json!({"parts":[{"text":instructions.join("\n\n")}]});
         }
         if !req.tools.is_empty() {
-            let decls: Vec<Value> = req
+            let declarations = req
                 .tools
                 .iter()
-                .map(|t| {
+                .map(|spec| {
                     json!({
-                        "name": t.name,
-                        "description": t.description,
-                        "parameters": Self::translate_schema(&t.parameters),
+                        "name":spec.name, "description":spec.description,
+                        "parameters":schema(&spec.parameters)
                     })
                 })
-                .collect();
-            payload["tools"] = json!([{ "functionDeclarations": decls }]);
+                .collect::<Vec<_>>();
+            body["tools"] = json!([{"functionDeclarations":declarations}]);
         }
-        payload
+        body
+    }
+
+    async fn open_stream(
+        &self,
+        url: &str,
+        body: &Value,
+        cancel: &CancellationToken,
+    ) -> Result<reqwest::Response, ProviderError> {
+        let mut retries = 0;
+        loop {
+            if cancel.is_cancelled() {
+                return Err(ProviderError::Cancelled);
+            }
+            let send = self
+                .client
+                .post(url)
+                .header("x-goog-api-key", &self.api_key)
+                .json(body)
+                .send();
+            let result = tokio::select! {
+                result=send=>result,
+                _=cancel.cancelled()=>return Err(ProviderError::Cancelled),
+            };
+            let failure = match result {
+                Ok(response) if response.status().is_success() => return Ok(response),
+                Ok(response) => {
+                    let status = response.status().as_u16();
+                    let headers = response.headers().clone();
+                    let explanation = response.text().await.unwrap_or_default();
+                    classify_http_failure(status, &explanation, url, Some(&headers))
+                }
+                Err(error) => classify_network_error(&error, url),
+            };
+            if !failure.retryable || retries >= self.max_retries {
+                return Err(ProviderError::from_classified(failure));
+            }
+            let pause = compute_retry_delay(retries, failure.retry_after, 30_000);
+            retries += 1;
+            tokio::select! {
+                _=cancel.cancelled()=>return Err(ProviderError::Cancelled),
+                _=tokio::time::sleep(pause)=>{},
+            }
+        }
+    }
+}
+
+// Restrict recursion to schema nodes, leaving arbitrary annotations alone.
+fn schema(node: &Value) -> Value {
+    let fields = node
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter_map(|(key, value)| {
+            let mapped = match key.as_str() {
+                "items" => schema(value),
+                "properties" => Value::Object(
+                    value
+                        .as_object()?
+                        .iter()
+                        .map(|(name, child)| (name.clone(), schema(child)))
+                        .collect(),
+                ),
+                "type" => {
+                    let ty = value
+                        .as_str()
+                        .or_else(|| value.as_array()?.iter().find_map(Value::as_str))?;
+                    Value::String(ty.to_ascii_uppercase())
+                }
+                "$ref" | "$schema" | "default" | "additionalProperties" => return None,
+                _ => value.clone(),
+            };
+            Some((key.clone(), mapped))
+        });
+    Value::Object(fields.collect::<Map<_, _>>())
+}
+
+fn turn(message: &ProviderMessage) -> Option<Value> {
+    use ProviderMessage::*;
+    let (role, parts) = match message {
+        System { .. } => return None,
+        Tool { name, content, .. } => (
+            "user",
+            vec![json!({"functionResponse":{"name":name,"response":{"output":content}}})],
+        ),
+        Assistant {
+            content,
+            tool_calls,
+        } => {
+            let prose = content
+                .iter()
+                .filter(|s| !s.is_empty())
+                .map(|s| json!({"text":s}));
+            let calls = tool_calls
+                .iter()
+                .map(|call| json!({"functionCall":{"name":call.name,"args":call.arguments}}));
+            ("model", prose.chain(calls).collect())
+        }
+        User { content } => ("user", vec![json!({"text":content})]),
+        UserMultimodal {
+            content,
+            images,
+            put_text_last,
+        } => {
+            let mut parts: Vec<_> = images
+                .iter()
+                .map(|image| {
+                    json!({"inlineData":{
+                        "mimeType":image.media_type,"data":image.base64_data
+                    }})
+                })
+                .collect();
+            let position = if *put_text_last { parts.len() } else { 0 };
+            parts.insert(position, json!({"text":content}));
+            ("user", parts)
+        }
+    };
+    (!parts.is_empty()).then(|| json!({"role":role,"parts":parts}))
+}
+
+struct Events {
+    sink: mpsc::Sender<StreamChunk>,
+    reason: String,
+}
+
+impl Events {
+    async fn part(&self, part: &Value) {
+        if let Some(text) = part["text"].as_str().filter(|s| !s.is_empty()) {
+            let delta = match part["thought"].as_bool() {
+                Some(true) => StreamChunk::ThinkingDelta(text.into()),
+                _ => StreamChunk::TextDelta(text.into()),
+            };
+            let _ = self.sink.send(delta).await;
+        }
+        let call = &part["functionCall"];
+        if let Some(name) = call["name"].as_str() {
+            let item = ToolCallItem {
+                arguments: call.get("args").cloned().unwrap_or_else(|| json!({})),
+                name: name.into(),
+                id: format!("gem_{}", Uuid::new_v4().simple()),
+            };
+            let _ = self.sink.send(StreamChunk::ToolCall(item)).await;
+        }
+    }
+
+    async fn accept(&mut self, line: &str) -> Result<(), ProviderError> {
+        let data = match line.strip_prefix("data:").map(str::trim) {
+            None | Some("" | "[DONE]") => return Ok(()),
+            Some(data) => data,
+        };
+        let envelope: Value = serde_json::from_str(data)
+            .map_err(|err| ProviderError::Protocol(format!("{err}: {data}")))?;
+        if let Some(reason) = envelope
+            .pointer("/promptFeedback/blockReason")
+            .and_then(Value::as_str)
+        {
+            return Err(ProviderError::Http {
+                status: 400,
+                message: format!("Gemini blocked prompt: {reason}"),
+            });
+        }
+        if let Some(metrics) = envelope.get("usageMetadata") {
+            let count = |key: &str| metrics[key].as_u64().unwrap_or_default();
+            let usage = TokenUsage {
+                input_tokens: count("promptTokenCount"),
+                output_tokens: count("candidatesTokenCount"),
+                cache_read_input_tokens: count("cachedContentTokenCount"),
+                ..Default::default()
+            };
+            let _ = self.sink.send(StreamChunk::Usage(usage)).await;
+        }
+        let primary = &envelope["candidates"][0];
+        if let Some(end) = primary["finishReason"].as_str() {
+            self.reason = end.into();
+        }
+        for part in primary["content"]["parts"].as_array().into_iter().flatten() {
+            self.part(part).await;
+        }
+        Ok(())
     }
 }
 
@@ -235,170 +305,36 @@ impl ProviderAdapter for GeminiAdapter {
         tx: mpsc::Sender<StreamChunk>,
         cancel: CancellationToken,
     ) -> Result<(), ProviderError> {
-        let model_path = req.model.strip_prefix("models/").unwrap_or(&req.model);
+        let model = req
+            .model
+            .strip_prefix("models/")
+            .unwrap_or(req.model.as_str());
         let url = format!(
-            "{}/v1beta/models/{model_path}:streamGenerateContent?alt=sse",
+            "{}/v1beta/models/{model}:streamGenerateContent?alt=sse",
             self.base_url
         );
-        let payload = self.build_payload(&req);
-
-        let mut response_opt = None;
-        for attempt in 0..=self.max_retries {
-            if cancel.is_cancelled() {
-                return Err(ProviderError::Cancelled);
-            }
-            let builder = self
-                .client
-                .post(&url)
-                .header("x-goog-api-key", &self.api_key)
-                .json(&payload);
-            let sent = tokio::select! {
-                _ = cancel.cancelled() => return Err(ProviderError::Cancelled),
-                res = builder.send() => res,
-            };
-            let resp = match sent {
-                Ok(r) => r,
-                Err(e) => {
-                    let cls = classify_network_error(&e, &url);
-                    if cls.retryable && attempt < self.max_retries {
-                        let delay = compute_retry_delay(attempt, None, 30_000);
-                        tokio::select! {
-                            _ = cancel.cancelled() => return Err(ProviderError::Cancelled),
-                            _ = tokio::time::sleep(delay) => {}
-                        }
-                        continue;
-                    }
-                    return Err(ProviderError::from_classified(cls));
-                }
-            };
-            if resp.status().is_success() {
-                response_opt = Some(resp);
-                break;
-            }
-            let code = resp.status().as_u16();
-            let headers = resp.headers().clone();
-            let text = resp.text().await.unwrap_or_default();
-            let cls = classify_http_failure(code, &text, &url, Some(&headers));
-            if cls.retryable && attempt < self.max_retries {
-                let delay = compute_retry_delay(attempt, cls.retry_after, 30_000);
-                tokio::select! {
-                    _ = cancel.cancelled() => return Err(ProviderError::Cancelled),
-                    _ = tokio::time::sleep(delay) => {}
-                }
-                continue;
-            }
-            return Err(ProviderError::from_classified(cls));
-        }
-
-        let mut response = response_opt.expect("success response");
-        let mut line_buf = SseLineBuffer::new();
-        let mut finish_reason = String::from("STOP");
-
-        let process_line = async |line: &str,
-                                  finish_reason: &mut String|
-               -> Result<(), ProviderError> {
-            let Some(data) = line.strip_prefix("data:") else {
-                return Ok(());
-            };
-            let trimmed = data.trim();
-            if trimmed.is_empty() || trimmed == "[DONE]" {
-                return Ok(());
-            }
-            let val: Value = serde_json::from_str(trimmed)
-                .map_err(|e| ProviderError::Protocol(format!("{e}: {trimmed}")))?;
-
-            if let Some(block_reason) = val
-                .get("promptFeedback")
-                .and_then(|pf| pf.get("blockReason"))
-                .and_then(|v| v.as_str())
-            {
-                return Err(ProviderError::Http {
-                    status: 400,
-                    message: format!("Gemini blocked prompt: {block_reason}"),
-                });
-            }
-
-            if let Some(usage_meta) = val.get("usageMetadata") {
-                let u = TokenUsage {
-                    input_tokens: usage_meta
-                        .get("promptTokenCount")
-                        .and_then(|v| v.as_u64())
-                        .unwrap_or(0),
-                    output_tokens: usage_meta
-                        .get("candidatesTokenCount")
-                        .and_then(|v| v.as_u64())
-                        .unwrap_or(0),
-                    cache_read_input_tokens: usage_meta
-                        .get("cachedContentTokenCount")
-                        .and_then(|v| v.as_u64())
-                        .unwrap_or(0),
-                    cache_creation_input_tokens: 0,
-                };
-                let _ = tx.send(StreamChunk::Usage(u)).await;
-            }
-
-            if let Some(cand) = val
-                .get("candidates")
-                .and_then(|c| c.as_array())
-                .and_then(|a| a.first())
-            {
-                if let Some(fr) = cand.get("finishReason").and_then(|v| v.as_str()) {
-                    *finish_reason = fr.to_string();
-                }
-                if let Some(parts) = cand
-                    .get("content")
-                    .and_then(|c| c.get("parts"))
-                    .and_then(|p| p.as_array())
-                {
-                    for part in parts {
-                        let is_thought = part
-                            .get("thought")
-                            .and_then(|v| v.as_bool())
-                            .unwrap_or(false);
-                        if let Some(txt) = part.get("text").and_then(|v| v.as_str())
-                            && !txt.is_empty()
-                        {
-                            if is_thought {
-                                let _ = tx.send(StreamChunk::ThinkingDelta(txt.to_string())).await;
-                            } else {
-                                let _ = tx.send(StreamChunk::TextDelta(txt.to_string())).await;
-                            }
-                        }
-                        if let Some(fc) = part.get("functionCall")
-                            && let Some(name) = fc.get("name").and_then(|v| v.as_str())
-                        {
-                            let args = fc.get("args").cloned().unwrap_or_else(|| json!({}));
-                            let _ = tx
-                                .send(StreamChunk::ToolCall(ToolCallItem {
-                                    id: format!("gem_{}", Uuid::new_v4().simple()),
-                                    name: name.to_string(),
-                                    arguments: args,
-                                }))
-                                .await;
-                        }
-                    }
-                }
-            }
-            Ok(())
+        let mut response = self
+            .open_stream(&url, &self.build_payload(&req), &cancel)
+            .await?;
+        let mut events = Events {
+            sink: tx,
+            reason: "STOP".into(),
         };
-
-        loop {
-            match next_chunk_with_timeout(&mut response, &cancel).await? {
-                None => {
-                    if let Some(tail) = line_buf.flush_tail() {
-                        process_line(&tail, &mut finish_reason).await?;
-                    }
-                    break;
-                }
-                Some(bytes) => {
-                    for line in line_buf.push_bytes(&bytes) {
-                        process_line(&line, &mut finish_reason).await?;
-                    }
-                }
+        let mut buffer = SseLineBuffer::new();
+        while let Some(chunk) = next_chunk_with_timeout(&mut response, &cancel).await? {
+            for record in buffer.push_bytes(&chunk) {
+                events.accept(&record).await?;
             }
         }
-
-        let _ = tx.send(StreamChunk::Done { finish_reason }).await;
+        if let Some(last) = buffer.flush_tail() {
+            events.accept(&last).await?;
+        }
+        let _ = events
+            .sink
+            .send(StreamChunk::Done {
+                finish_reason: events.reason,
+            })
+            .await;
         Ok(())
     }
 }
@@ -450,5 +386,94 @@ mod reasoning_contract {
                 .pointer("/generationConfig/thinkingConfig")
                 .is_none()
         );
+    }
+}
+
+#[cfg(test)]
+mod regression {
+    use super::*;
+
+    #[test]
+    fn recursive_schema_ignores_unknown_shape_only_at_schema_boundaries() {
+        let input = json!({"type":[false,"array","null"],"$ref":"unused","default":[],
+        "items":{"properties":{"id":{"type":"integer","default":4},"bad":null},"additionalProperties":false},
+        "examples":[{"type":"unchanged"}]});
+        assert_eq!(
+            schema(&input),
+            json!({"type":"ARRAY","items":{"properties":{"id":{"type":"INTEGER"},"bad":{}}},"examples":[{"type":"unchanged"}]})
+        );
+    }
+
+    #[test]
+    fn image_placement_and_empty_turns() {
+        for last in [true, false] {
+            let message = ProviderMessage::UserMultimodal {
+                content: "caption".into(),
+                images: vec![crate::ProviderImageInput {
+                    media_type: "image/png".into(),
+                    base64_data: "YQ==".into(),
+                    detail: None,
+                }],
+                put_text_last: last,
+            };
+            let row = turn(&message).unwrap();
+            assert_eq!(row["parts"][usize::from(last)]["text"], "caption");
+            assert_eq!(
+                row["parts"][usize::from(!last)]["inlineData"]["data"],
+                "YQ=="
+            );
+        }
+        assert!(
+            turn(&ProviderMessage::Assistant {
+                content: Some(String::new()),
+                tool_calls: vec![]
+            })
+            .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn usage_precedes_first_candidate_and_text_precedes_call() {
+        let (sink, mut rx) = mpsc::channel(8);
+        let mut e = Events {
+            sink,
+            reason: "STOP".into(),
+        };
+        let packet = json!({"usageMetadata":{"promptTokenCount":7},"candidates":[
+            {"finishReason":"LIMIT","content":{"parts":[{"text":"t","thought":true},{"text":"λ","functionCall":{"name":"probe"}}]}},
+            {"content":{"parts":[{"text":"ignored"}]}}]});
+        e.accept(&format!("data: {packet}")).await.unwrap();
+        assert!(
+            matches!(rx.try_recv(),Ok(StreamChunk::Usage(u)) if u.input_tokens==7 && u.output_tokens==0)
+        );
+        assert!(matches!(rx.try_recv(),Ok(StreamChunk::ThinkingDelta(s)) if s=="t"));
+        assert!(matches!(rx.try_recv(),Ok(StreamChunk::TextDelta(s)) if s=="λ"));
+        assert!(
+            matches!(rx.try_recv(),Ok(StreamChunk::ToolCall(c)) if c.name=="probe" && c.arguments==json!({}) && c.id.starts_with("gem_"))
+        );
+        assert_eq!(e.reason, "LIMIT");
+        assert!(rx.is_empty());
+    }
+
+    #[tokio::test]
+    async fn ignored_frames_and_failures_emit_nothing() {
+        let (sink, rx) = mpsc::channel(4);
+        let mut e = Events {
+            sink,
+            reason: "STOP".into(),
+        };
+        for line in [": heartbeat", "data: ", "data: [DONE]", "data: null"] {
+            e.accept(line).await.unwrap();
+        }
+        assert!(matches!(
+            e.accept("data: {").await,
+            Err(ProviderError::Protocol(_))
+        ));
+        assert!(matches!(
+            e.accept(r#"data: {"promptFeedback":{"blockReason":"policy"},"usageMetadata":{}}"#)
+                .await,
+            Err(ProviderError::Http { status: 400, .. })
+        ));
+        assert!(rx.is_empty());
     }
 }

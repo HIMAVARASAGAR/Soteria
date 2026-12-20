@@ -58,7 +58,8 @@ pub fn evaluate_network_egress_policy(
     if revoked || !scope.active {
         return PolicyDecision::Denied {
             code: PolicyDenyCode::ScopeRevoked,
-            reason: "Authorization scope has been revoked or deactivated.".into(),
+            reason: "Network access denied because the authorization is inactive or revoked."
+                .into(),
         };
     }
 
@@ -130,25 +131,16 @@ pub fn assess_external_url_submission(
     let mut has_query = false;
     let mut redacted = parsed.clone();
 
-    let sensitive_keys = [
-        "token",
-        "access_token",
-        "refresh_token",
-        "api_key",
-        "apikey",
-        "key",
-        "secret",
-        "password",
-        "passwd",
-        "auth",
-        "sig",
-        "signature",
-        "session",
-        "sessionid",
-        "email",
-        "user",
-        "code",
-    ];
+    fn private_field(name: &str) -> bool {
+        let key = name.to_ascii_lowercase();
+        match key.as_str() {
+            "email" | "user" | "session" | "sessionid" | "sig" | "signature" | "auth" | "code"
+            | "passwd" | "password" => true,
+            _ => ["key", "secret", "token"]
+                .iter()
+                .any(|part| key.contains(part)),
+        }
+    }
 
     let pairs: Vec<(String, String)> = parsed
         .query_pairs()
@@ -160,12 +152,7 @@ pub fn assess_external_url_submission(
         let mut qp = redacted.query_pairs_mut();
         qp.clear();
         for (k, v) in &pairs {
-            let lower = k.to_ascii_lowercase();
-            if sensitive_keys.contains(&lower.as_str())
-                || lower.contains("token")
-                || lower.contains("secret")
-                || lower.contains("key")
-            {
+            if private_field(k) {
                 if !sensitive.contains(k) {
                     sensitive.push(k.clone());
                 }
@@ -221,4 +208,14 @@ mod tests {
                 || assessed.redacted_url.contains("[REDACTED]")
         );
     }
+}
+
+#[test]
+fn query_mask_preserves_multiplicity_and_key_case() {
+    let a =
+        assess_external_url_submission("https://example.invalid/?XKey=a&XKey=b&User=c&user=d&id=e")
+            .unwrap();
+    assert_eq!(a.sensitive_param_names, ["XKey", "User", "user"]);
+    assert_eq!(a.redacted_url.matches("%5BREDACTED%5D").count(), 4);
+    assert!(a.redacted_url.ends_with("id=e"));
 }

@@ -22,7 +22,7 @@ use soteria_providers::{
     StreamChunk, TokenUsage,
 };
 use soteria_security::approval::build_structured_approval_request;
-use soteria_security::trust::{ToolAuthorization, TrustMode, WorkspaceTrustPolicy};
+use soteria_security::trust::{PermissionMode, ToolAuthorization, TrustMode, WorkspaceTrustPolicy};
 use soteria_storage::{SessionRecord, StorageDb, VirtualConversationMemory};
 use soteria_workbench::{
     AUTOCOMPACT_FAILURE_COOLDOWN_MS, AutoCompactCircuitBreaker, ContextAccountingReport,
@@ -137,25 +137,63 @@ pub(crate) fn validate_model(model: &str) -> Result<(), String> {
     Ok(())
 }
 
+// One row of scalar edit costs is sufficient for spelling suggestions.
 fn edit_distance(a: &str, b: &str) -> usize {
-    let a: Vec<char> = a.chars().collect();
-    let b: Vec<char> = b.chars().collect();
-    let mut dp = vec![vec![0usize; b.len() + 1]; a.len() + 1];
-    for (i, row) in dp.iter_mut().enumerate() {
-        row[0] = i;
-    }
-    for (j, cell) in dp[0].iter_mut().enumerate() {
-        *cell = j;
-    }
-    for i in 1..=a.len() {
-        for j in 1..=b.len() {
-            let cost = usize::from(a[i - 1] != b[j - 1]);
-            dp[i][j] = (dp[i - 1][j] + 1)
-                .min(dp[i][j - 1] + 1)
-                .min(dp[i - 1][j - 1] + cost);
+    let columns = b.chars().count();
+    let mut costs: Vec<_> = (0..=columns).collect();
+    for (i, source) in a.chars().enumerate() {
+        let mut diagonal = std::mem::replace(&mut costs[0], i + 1);
+        for (j, dest) in b.chars().enumerate() {
+            let above = costs[j + 1];
+            let change = diagonal + usize::from(source != dest);
+            costs[j + 1] = change.min(1 + above.min(costs[j]));
+            diagonal = above;
         }
     }
-    dp[a.len()][b.len()]
+    costs[columns]
+}
+
+fn check_keys(
+    spec: &ProviderToolSpec,
+    object: &serde_json::Map<String, serde_json::Value>,
+    alias: bool,
+) -> Result<(), String> {
+    const STRICT: [&str; 10] = [
+        "Bash",
+        "ComputerUse",
+        "Edit",
+        "Glob",
+        "Grep",
+        "Read",
+        "RuntimeStatus",
+        "WebFetch",
+        "WebSearch",
+        "Write",
+    ];
+    let Some(fields) = spec.parameters["properties"]
+        .as_object()
+        .filter(|_| STRICT.contains(&spec.name.as_str()))
+    else {
+        return Ok(());
+    };
+    let Some(bad) = object
+        .keys()
+        .find(|k| !(fields.contains_key(*k) || alias && *k == "path"))
+    else {
+        return Ok(());
+    };
+    let keys: Vec<_> = fields.keys().collect();
+    let lower = bad.to_ascii_lowercase();
+    let hint = keys
+        .iter()
+        .map(|key| (edit_distance(&lower, key), key))
+        .min_by_key(|pair| pair.0)
+        .filter(|pair| pair.0 <= 4)
+        .map_or_else(String::new, |(_, key)| format!(" (did you mean `{key}`?)"));
+    Err(format!(
+        "Invalid argument key `{bad}` for `{}`{hint}. Valid keys: {keys:?}.",
+        spec.name
+    ))
 }
 
 pub fn validate_tool_call_arguments(
@@ -165,150 +203,213 @@ pub fn validate_tool_call_arguments(
 ) -> Result<(), String> {
     let Some(spec) = specs
         .iter()
-        .find(|s| s.name.eq_ignore_ascii_case(tool_name))
+        .find(|candidate| tool_name.eq_ignore_ascii_case(&candidate.name))
     else {
         return Ok(());
     };
-    let Some(obj) = args.as_object() else {
-        return Err(format!(
-            "Tool `{}` requires a JSON object of named arguments matching schema {}.",
-            spec.name, spec.parameters
-        ));
-    };
-    let props = spec
-        .parameters
-        .get("properties")
-        .and_then(|p| p.as_object());
-    let required: Vec<&str> = spec
-        .parameters
-        .get("required")
-        .and_then(|r| r.as_array())
-        .map(|arr| arr.iter().filter_map(|v| v.as_str()).collect())
-        .unwrap_or_default();
+    let name = spec.name.as_str();
+    let schema = &spec.parameters;
+    let object = args.as_object().ok_or_else(|| {
+        format!("Tool `{name}` requires a JSON object of named arguments matching schema {schema}.")
+    })?;
+    let alias = ["Edit", "Read", "Write"].contains(&name);
+    check_keys(spec, object, alias)?;
 
-    // Reject misspelled/unknown keys on built-in tools before hooks or user approval dialogs.
-    let strict_builtin = matches!(
-        spec.name.as_str(),
-        "ComputerUse"
-            | "RuntimeStatus"
-            | "Read"
-            | "Glob"
-            | "Grep"
-            | "Edit"
-            | "Write"
-            | "Bash"
-            | "WebSearch"
-            | "WebFetch"
-    );
-    let supports_path_alias = matches!(spec.name.as_str(), "Read" | "Edit" | "Write");
-    if strict_builtin && let Some(prop_map) = props {
-        let valid_keys: Vec<&str> = prop_map.keys().map(String::as_str).collect();
-        for key in obj.keys() {
-            if !(prop_map.contains_key(key) || (supports_path_alias && key == "path")) {
-                let suggestion = valid_keys
-                    .iter()
-                    .map(|k| (edit_distance(&key.to_ascii_lowercase(), k), *k))
-                    .filter(|(d, _)| *d <= 4)
-                    .min_by_key(|(d, _)| *d)
-                    .map(|(_, k)| format!(" (did you mean `{k}`?)"))
-                    .unwrap_or_default();
-                return Err(format!(
-                    "Invalid argument key `{key}` for `{}`{suggestion}. Valid keys: {:?}.",
-                    spec.name, valid_keys
-                ));
-            }
-        }
-    }
-
-    for req_key in &required {
-        let val = obj.get(*req_key).or_else(|| {
-            if supports_path_alias && *req_key == "file_path" {
-                obj.get("path")
-            } else {
-                None
-            }
-        });
-        let Some(val) = val else {
+    // Keep diagnostics ordered: unknown fields, missing/empty fields, then types and enums.
+    let required: Vec<_> = schema["required"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(serde_json::Value::as_str)
+        .collect();
+    let properties = &schema["properties"];
+    let type_error =
+        |key: &str, expected: &str| format!("Argument `{key}` for `{name}` must be {expected}.");
+    for &key in &required {
+        let fallback = if alias && key == "file_path" {
+            object.get("path")
+        } else {
+            None
+        };
+        let Some(item) = object.get(key).or(fallback) else {
             return Err(format!(
-                "Missing required argument `{req_key}` for `{}`. Required: {:?}.",
-                spec.name, required
+                "Missing required argument `{key}` for `{name}`. Required: {required:?}."
             ));
         };
-        if val.is_null() {
+        if item.is_null() {
             return Err(format!(
-                "Required argument `{req_key}` for `{}` cannot be null.",
-                spec.name
+                "Required argument `{key}` for `{name}` cannot be null."
             ));
         }
-        let expected_type = props
-            .and_then(|m| m.get(*req_key))
-            .and_then(|p| p.get("type"))
-            .and_then(|t| t.as_str());
-        if expected_type == Some("string") {
-            let Some(s) = val.as_str() else {
-                return Err(format!(
-                    "Argument `{req_key}` for `{}` must be a string.",
-                    spec.name
-                ));
-            };
-            let must_be_non_empty = matches!(
-                *req_key,
-                "instruction"
-                    | "command"
-                    | "file_path"
-                    | "path"
-                    | "pattern"
-                    | "action"
-                    | "query"
-                    | "url"
-            );
-            if must_be_non_empty && s.trim().is_empty() {
-                return Err(format!(
-                    "Required argument `{req_key}` for `{}` cannot be empty.",
-                    spec.name
-                ));
-            }
-        }
-    }
-
-    if let Some(prop_map) = props {
-        for (key, val) in obj {
-            let Some(schema) = prop_map.get(key) else {
-                continue;
-            };
-            match schema.get("type").and_then(|t| t.as_str()) {
-                Some("string") if !val.is_null() && !val.is_string() => {
-                    return Err(format!(
-                        "Argument `{key}` for `{}` must be a string.",
-                        spec.name
-                    ));
-                }
-                Some("integer") if !val.is_null() && val.as_i64().is_none() => {
-                    return Err(format!(
-                        "Argument `{key}` for `{}` must be an integer.",
-                        spec.name
-                    ));
-                }
-                Some("boolean") if !val.is_null() && !val.is_boolean() => {
-                    return Err(format!(
-                        "Argument `{key}` for `{}` must be a boolean.",
-                        spec.name
-                    ));
-                }
-                _ => {}
-            }
-            if let Some(allowed) = schema.get("enum").and_then(|e| e.as_array())
-                && !allowed.contains(val)
+        if properties[key]["type"] == "string" {
+            let text = item.as_str().ok_or_else(|| type_error(key, "a string"))?;
+            if text.trim().is_empty()
+                && [
+                    "action",
+                    "command",
+                    "file_path",
+                    "instruction",
+                    "path",
+                    "pattern",
+                    "query",
+                    "url",
+                ]
+                .contains(&key)
             {
                 return Err(format!(
-                    "Argument `{key}` for `{}` has invalid value `{val}`; allowed: {allowed:?}.",
-                    spec.name
+                    "Required argument `{key}` for `{name}` cannot be empty."
                 ));
             }
         }
     }
-
+    for (key, item) in object {
+        let field = &properties[key];
+        if !item.is_null() {
+            let mismatch = match field["type"].as_str() {
+                Some("boolean") if !item.is_boolean() => Some("a boolean"),
+                Some("integer") if !item.is_i64() => Some("an integer"),
+                Some("string") if !item.is_string() => Some("a string"),
+                _ => None,
+            };
+            if let Some(expected) = mismatch {
+                return Err(type_error(key, expected));
+            }
+        }
+        if let Some(choices) = field["enum"].as_array().filter(|list| !list.contains(item)) {
+            return Err(format!(
+                "Argument `{key}` for `{name}` has invalid value `{item}`; allowed: {choices:?}."
+            ));
+        }
+    }
     Ok(())
+}
+
+struct TurnAttempts {
+    ids: std::collections::HashSet<String>,
+    guard: ToolFailureLoopGuard,
+}
+
+impl TurnAttempts {
+    fn new() -> Self {
+        Self {
+            ids: Default::default(),
+            guard: ToolFailureLoopGuard::from_env(),
+        }
+    }
+
+    fn check_retries(
+        &mut self,
+        batch: &[(String, serde_json::Value, String, bool)],
+    ) -> Result<(), TurnError> {
+        let observations: Vec<_> = batch
+            .iter()
+            .map(|record| StepToolOutcome {
+                tool_name: &record.0,
+                arguments: &record.1,
+                output: &record.2,
+                is_error: record.3,
+            })
+            .collect();
+        match self.guard.record_step(&observations) {
+            LoopGuardDecision::Allow => Ok(()),
+            LoopGuardDecision::Tripped { message, .. } => Err(TurnError::Partial(message)),
+        }
+    }
+}
+
+struct ActiveRequest {
+    provider: Arc<dyn ProviderAdapter>,
+    model: String,
+    reasoning: soteria_providers::Reasoning,
+}
+
+#[derive(Default)]
+struct ProviderStep {
+    phase: Option<ExecutionPhase>,
+    answer: String,
+    reasoning: String,
+    calls: Vec<soteria_providers::ToolCallItem>,
+    usage: Option<TokenUsage>,
+}
+
+impl ProviderStep {
+    fn accept(&mut self, session: &RuntimeSession, turn_id: &str, event: StreamChunk) {
+        let (kind, delta, phase) = match event {
+            StreamChunk::Done { .. } => return,
+            StreamChunk::ToolCall(call) => {
+                self.calls.push(call);
+                return;
+            }
+            StreamChunk::Usage(usage) => {
+                if usage.input_tokens != 0 || usage.output_tokens != 0 {
+                    session.inner.lock().expect("session mutex").last_usage = Some(usage.clone());
+                    self.usage = Some(usage);
+                }
+                return;
+            }
+            StreamChunk::TextDelta(s) => {
+                self.answer.push_str(&s);
+                (StreamDeltaKind::Text, s, Some(ExecutionPhase::Generation))
+            }
+            StreamChunk::ThinkingDelta(s) => {
+                self.reasoning.push_str(&s);
+                (
+                    StreamDeltaKind::Thinking,
+                    s,
+                    self.phase.is_none().then_some(ExecutionPhase::Reasoning),
+                )
+            }
+            StreamChunk::ToolInputDelta { delta, .. } => (StreamDeltaKind::ToolInput, delta, None),
+        };
+        if let Some(next) = phase
+            && self.phase != Some(next)
+        {
+            self.phase = Some(next);
+            session.set_phase(next, None);
+        }
+        let _ = session.events_tx.send(RuntimeEvent::StreamDelta {
+            session_id: session.session_id.clone(),
+            turn_id: turn_id.into(),
+            delta_type: kind,
+            delta,
+        });
+    }
+
+    fn check_ids(&self, seen: &mut std::collections::HashSet<String>) -> Result<(), TurnError> {
+        for call in &self.calls {
+            if call.id.is_empty() || !seen.insert(call.id.clone()) {
+                return Err(TurnError::Partial(
+                    "Provider repeated or omitted a tool call ID. The batch was skipped.".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+fn terminal_state(
+    result: &Result<String, TurnError>,
+    cancelled: bool,
+) -> (TurnOutcome, RuntimeSessionStatus, ExecutionPhase) {
+    if cancelled {
+        return (
+            TurnOutcome::Cancelled,
+            RuntimeSessionStatus::Idle,
+            ExecutionPhase::Cancelled,
+        );
+    }
+    let outcome = match result {
+        Ok(_) => TurnOutcome::Completed,
+        Err(TurnError::Blocked(_)) => TurnOutcome::Blocked,
+        Err(TurnError::Partial(_)) => TurnOutcome::Partial,
+        Err(TurnError::Provider(_)) => TurnOutcome::Failed,
+    };
+    let status = if result.is_ok() {
+        RuntimeSessionStatus::Idle
+    } else {
+        RuntimeSessionStatus::Error
+    };
+    (outcome, status, ExecutionPhase::Completed)
 }
 
 impl RuntimeSession {
@@ -712,14 +813,68 @@ impl RuntimeSession {
             .trust_mode
     }
 
+    pub fn permission_mode(&self) -> PermissionMode {
+        self.inner
+            .lock()
+            .expect("session mutex")
+            .trust_policy
+            .effective_permission_mode()
+    }
+
+    pub fn set_permission_mode(
+        &self,
+        mode: PermissionMode,
+        force_read_only: bool,
+    ) -> Result<(), &'static str> {
+        let trust_changed = {
+            let mut g = self.inner.lock().expect("session mutex");
+            let prev_trust = g.trust_policy.trust_mode;
+            g.trust_policy.set_permission_mode(mode, force_read_only)?;
+            let next_trust = g.trust_policy.trust_mode;
+            if next_trust != TrustMode::Trusted
+                && let Some(cancel) = &g.active_turn_cancel
+            {
+                cancel.cancel();
+            }
+            if prev_trust != next_trust {
+                let now = Utc::now().to_rfc3339();
+                let _ = self.storage.upsert_session(&SessionRecord {
+                    id: self.session_id.clone(),
+                    cwd: self.cwd.display().to_string(),
+                    model: g.model.clone(),
+                    provider: g.provider_label.clone(),
+                    trust_mode: format!("{next_trust:?}"),
+                    status: "idle".into(),
+                    created_at: now.clone(),
+                    updated_at: now,
+                    title: None,
+                    tag: None,
+                });
+            }
+            prev_trust != next_trust
+        };
+        if trust_changed {
+            self.reload_extensions();
+        }
+        self.emit_semantic(SemanticEvent::TrustDecisionChanged {
+            trust_mode: format!("{:?}", self.trust_mode()),
+            scope: format!("{mode:?}"),
+            persistence: "session".into(),
+        });
+        Ok(())
+    }
+
     pub fn set_trust_mode(&self, mode: TrustMode) {
         {
             let mut g = self.inner.lock().expect("session mutex");
             if mode != TrustMode::Trusted {
                 g.trust_policy.clear_session_grants();
+                g.trust_policy.permission_mode = PermissionMode::ReadOnly;
                 if let Some(cancel) = &g.active_turn_cancel {
                     cancel.cancel();
                 }
+            } else if g.trust_policy.permission_mode == PermissionMode::ReadOnly {
+                g.trust_policy.permission_mode = PermissionMode::Ask;
             }
             g.trust_policy.trust_mode = mode;
             let now = Utc::now().to_rfc3339();
@@ -1470,14 +1625,13 @@ Operational HID: {hid_state} | Overall host readiness: {}",
     pub fn system_prompt(&self) -> String {
         let diag = self.diagnostics();
         let trust = self.trust_mode();
-        let write_readiness = match trust {
-            TrustMode::Trusted => "enabled inside cwd with user approval",
-            _ => "disabled (ReadOnly workspace)",
-        };
-        let cu_readiness = if trust == TrustMode::Trusted {
-            "gated (requires Trusted + approval + vision model + OS Screen Recording/Accessibility permissions)"
+        let (write_readiness, cu_readiness) = if matches!(trust, TrustMode::Trusted) {
+            (
+                "enabled inside cwd with user approval",
+                "gated (requires Trusted + approval + vision model + OS Screen Recording/Accessibility permissions)",
+            )
         } else {
-            "disabled in ReadOnly mode"
+            ("disabled (ReadOnly workspace)", "disabled in ReadOnly mode")
         };
         let mcp_entries = self.mcp.list();
         let connected_mcp = mcp_entries
@@ -1509,7 +1663,7 @@ Operational HID: {hid_state} | Overall host readiness: {}",
             (Some(w), None) => format!("independent Worker=`{}`", w.model),
             _ => "inherits conversational model (run `/computer-use setup` to configure independent vision Worker/Grounder)".into(),
         };
-        let mut base = format!(
+        let base = format!(
             "You are operating through Soteria v{} ({}/{}), a native Rust engineering, cybersecurity, and agentic workbench.\n\
 Active workspace (cwd): {}\n\
 \n\
@@ -1544,11 +1698,11 @@ Active workspace (cwd): {}\n\
             .lock()
             .expect("skills mutex")
             .format_prompt();
-        if !skills_prompt.is_empty() {
-            base.push_str("\n\n");
-            base.push_str(&skills_prompt);
+        if skills_prompt.is_empty() {
+            base
+        } else {
+            [base, skills_prompt].join("\n\n")
         }
-        base
     }
 
     pub fn request_size(&self) -> soteria_workbench::RequestSizeReport {
@@ -1930,6 +2084,10 @@ Active workspace (cwd): {}\n\
                 && let Some(key) = e.as_ref().and_then(|entry| entry.grant_key.clone())
             {
                 g.trust_policy.grant_exact_request(key);
+            } else if choice == ApprovalChoice::AllowPersistent {
+                let _ = g
+                    .trust_policy
+                    .set_permission_mode(PermissionMode::FullAccess, false);
             }
             if g.pending_approvals.is_empty()
                 && g.status == RuntimeSessionStatus::AwaitingPermission
@@ -1969,6 +2127,62 @@ Active workspace (cwd): {}\n\
         }
     }
 
+    // Acquire the provider before the session lock. Commit the new turn only
+    // after loading settings succeeds so a rejected start leaves no history.
+    fn begin_turn(
+        &self,
+        text: &str,
+        id: &str,
+        cancel: &CancellationToken,
+    ) -> Result<ActiveRequest, String> {
+        use soteria_providers::{Reasoning, ReasoningCapability};
+        let override_setting = self.reasoning_wire_override();
+        let binding = self.provider.lock().expect("provider mutex");
+        let Some(adapter) = binding.as_ref() else {
+            return Err(ProviderError::Unconfigured.to_string());
+        };
+        let mut state = self.inner.lock().expect("session mutex");
+        if state.active_turn_id.is_some() {
+            return Err("A turn is already running in this session".into());
+        }
+        let selected = state
+            .model
+            .as_deref()
+            .unwrap_or_else(|| adapter.model())
+            .to_owned();
+        let capability = ReasoningCapability::for_model_resolved(
+            adapter.kind(),
+            adapter.endpoint(),
+            &selected,
+            override_setting,
+        );
+        let setting = self.read_reasoning(adapter.as_ref(), &selected)?;
+        let effort = match capability {
+            ReasoningCapability::Unavailable => {
+                soteria_providers::reasoning::canonical_static_effort(&setting)
+                    .filter(|level| *level != "default")
+                    .map(Reasoning::Effort)
+                    .or_else(|| setting.parse().ok().map(Reasoning::Budget))
+                    .unwrap_or(Reasoning::Default)
+            }
+            known => known.parse(&setting)?,
+        };
+        state.turn_count += 1;
+        state.active_turn_id = Some(id.into());
+        state.active_turn_cancel = Some(cancel.clone());
+        state.status = RuntimeSessionStatus::Running;
+        state.phase = ExecutionPhase::Preparation;
+        state.last_error = None;
+        state.messages.push(ProviderMessage::User {
+            content: text.into(),
+        });
+        Ok(ActiveRequest {
+            provider: Arc::clone(adapter),
+            model: selected,
+            reasoning: effort,
+        })
+    }
+
     /// Executes one full interactive turn (provider stream -> tool calls with policy/approval -> follow-up stream).
     pub async fn submit_user_turn(&self, user_text: &str) -> Result<String, String> {
         let trust_mode = self.trust_mode();
@@ -1992,52 +2206,11 @@ Active workspace (cwd): {}\n\
         let cancel = CancellationToken::new();
         let started = std::time::Instant::now();
 
-        let reasoning_override = self.reasoning_wire_override();
-        let (provider, model, reasoning) = {
-            let binding = self.provider.lock().expect("provider mutex");
-            let provider = binding
-                .as_ref()
-                .cloned()
-                .ok_or_else(|| ProviderError::Unconfigured.to_string())?;
-            let mut g = self.inner.lock().expect("session mutex");
-            if g.active_turn_id.is_some() {
-                return Err("A turn is already running in this session".into());
-            }
-            let model = g.model.clone().unwrap_or_else(|| provider.model().into());
-            let cap = soteria_providers::ReasoningCapability::for_model_resolved(
-                provider.kind(),
-                provider.endpoint(),
-                &model,
-                reasoning_override,
-            );
-            let configured_val = self.read_reasoning(provider.as_ref(), &model)?;
-            let reasoning = if cap == soteria_providers::ReasoningCapability::Unavailable {
-                // Unknown custom endpoint with explicit user reasoning setting: translate cleanly if
-                // canonical level or numeric budget was explicitly chosen.
-                if let Some(canon) =
-                    soteria_providers::reasoning::canonical_static_effort(&configured_val)
-                    && canon != "default"
-                {
-                    soteria_providers::Reasoning::Effort(canon)
-                } else if let Ok(n) = configured_val.parse::<i32>() {
-                    soteria_providers::Reasoning::Budget(n)
-                } else {
-                    soteria_providers::Reasoning::Default
-                }
-            } else {
-                cap.parse(&configured_val)?
-            };
-            g.turn_count += 1;
-            g.active_turn_id = Some(turn_id.clone());
-            g.active_turn_cancel = Some(cancel.clone());
-            g.status = RuntimeSessionStatus::Running;
-            g.phase = ExecutionPhase::Preparation;
-            g.last_error = None;
-            g.messages.push(ProviderMessage::User {
-                content: user_text.to_string(),
-            });
-            (provider, model, reasoning)
-        };
+        let ActiveRequest {
+            provider,
+            model,
+            reasoning,
+        } = self.begin_turn(user_text, &turn_id, &cancel)?;
         let provider_name_for_meta = self.provider_label();
         let _ = self.storage.append_message_with_meta(
             &self.session_id,
@@ -2061,15 +2234,7 @@ Active workspace (cwd): {}\n\
         let duration_ms = started.elapsed().as_millis() as u64;
         let cancelled = cancel.is_cancelled();
 
-        let final_status;
-        let final_phase;
-        let outcome = match &turn_result {
-            _ if cancelled => TurnOutcome::Cancelled,
-            Ok(_) => TurnOutcome::Completed,
-            Err(TurnError::Blocked(_)) => TurnOutcome::Blocked,
-            Err(TurnError::Partial(_)) => TurnOutcome::Partial,
-            Err(_) => TurnOutcome::Failed,
-        };
+        let (outcome, final_status, final_phase) = terminal_state(&turn_result, cancelled);
         let mapped_result = match turn_result {
             Ok(text) => Ok(text),
             Err(TurnError::Provider(pe)) => {
@@ -2111,37 +2276,17 @@ Active workspace (cwd): {}\n\
             g.active_turn_id = None;
             g.active_turn_cancel = None;
             g.last_turn_duration_ms = Some(duration_ms);
-            match &mapped_result {
-                Ok(_) => {
-                    g.status = RuntimeSessionStatus::Idle;
-                    g.phase = if cancelled {
-                        ExecutionPhase::Cancelled
-                    } else {
-                        ExecutionPhase::Completed
-                    };
-                }
-                Err(err) => {
-                    g.last_error = Some(err.clone());
-                    g.status = if cancelled {
-                        RuntimeSessionStatus::Idle
-                    } else {
-                        RuntimeSessionStatus::Error
-                    };
-                    g.phase = if cancelled {
-                        ExecutionPhase::Cancelled
-                    } else {
-                        ExecutionPhase::Completed
-                    };
-                    if !cancelled {
-                        let _ = self.events_tx.send(RuntimeEvent::Error {
-                            session_id: self.session_id.clone(),
-                            message: err.clone(),
-                        });
-                    }
+            g.status = final_status;
+            g.phase = final_phase;
+            if let Err(message) = &mapped_result {
+                g.last_error = Some(message.clone());
+                if !cancelled {
+                    let _ = self.events_tx.send(RuntimeEvent::Error {
+                        session_id: self.session_id.clone(),
+                        message: message.clone(),
+                    });
                 }
             }
-            final_status = g.status;
-            final_phase = g.phase;
         }
         let _ = self.events_tx.send(RuntimeEvent::SessionStatus {
             session_id: self.session_id.clone(),
@@ -2368,6 +2513,89 @@ Active workspace (cwd): {}\n\
         }
     }
 
+    fn step_request(
+        &self,
+        model: &str,
+        reasoning: soteria_providers::Reasoning,
+    ) -> ProviderChatRequest {
+        let system = ProviderMessage::System {
+            content: self.system_prompt(),
+        };
+        let messages = {
+            let state = self.inner.lock().expect("session mutex");
+            std::iter::once(system)
+                .chain(state.messages.iter().cloned())
+                .collect()
+        };
+        let reasoning_override = Some(self.reasoning_wire_override());
+        ProviderChatRequest {
+            model: model.into(),
+            messages,
+            tools: self.all_tool_specs(),
+            max_tokens: Some(4096),
+            reasoning,
+            reasoning_override,
+        }
+    }
+
+    async fn provider_step(
+        &self,
+        provider: Arc<dyn ProviderAdapter>,
+        request: ProviderChatRequest,
+        turn: &str,
+        cancel: &CancellationToken,
+    ) -> Result<ProviderStep, TurnError> {
+        let (tx, mut rx) = mpsc::channel(256);
+        let route = provider.kind().display_name().to_string();
+        let job =
+            self.scheduler
+                .execute(&route, turn, cancel.clone(), move |_, token| async move {
+                    provider.stream_chat(request, tx, token).await
+                });
+        tokio::pin!(job);
+        let mut reply = ProviderStep::default();
+        // A successful job can still have buffered deltas. An error terminates immediately.
+        let (mut settled, mut drained) = (false, false);
+        while !(settled && drained) {
+            tokio::select! {
+                _=cancel.cancelled()=>return Err(ProviderError::Cancelled.into()),
+                result=&mut job, if !settled=>{
+                    result.map_err(|e|ProviderError::Transport(e.to_string()))??;
+                    settled=true;
+                }
+                event=rx.recv(),if !drained=>match event {
+                    None=>drained=true,
+                    Some(chunk)=>reply.accept(self,turn,chunk),
+                }
+            }
+        }
+        Ok(reply)
+    }
+
+    fn save_step(&self, step: &ProviderStep, route: &str, model: &str) {
+        let append = |role: &str, body: &str, usage: Option<&str>| {
+            let _ = self.storage.append_message_with_meta(
+                &self.session_id,
+                &Uuid::new_v4().to_string(),
+                role,
+                body,
+                usage,
+                Some(route),
+                Some(model),
+            );
+        };
+        if !step.reasoning.is_empty() {
+            append("thinking", &step.reasoning, None);
+        }
+        let usage = step
+            .usage
+            .as_ref()
+            .and_then(|u| serde_json::to_string(u).ok());
+        if !step.answer.is_empty() || (usage.is_some() && !step.calls.is_empty()) {
+            append("assistant", &step.answer, usage.as_deref());
+        }
+    }
+
     async fn run_turn_loop(
         &self,
         provider: Arc<dyn ProviderAdapter>,
@@ -2376,10 +2604,9 @@ Active workspace (cwd): {}\n\
         turn_id: &str,
         cancel: CancellationToken,
     ) -> Result<String, TurnError> {
-        let mut loop_guard = ToolFailureLoopGuard::from_env();
-        let mut fetched_urls: HashMap<String, u64> = HashMap::new();
+        let mut attempts = TurnAttempts::new();
+        let mut fetched_urls = HashMap::<String, u64>::new();
         let mut search_cache = HashMap::<String, (String, bool, String)>::new();
-        let mut call_ids = std::collections::HashSet::new();
 
         for _step in 0..24 {
             if cancel.is_cancelled() {
@@ -2390,184 +2617,26 @@ Active workspace (cwd): {}\n\
                 let _ = self.compact_now(6);
             }
 
-            let sys_content = self.system_prompt();
-            let messages_snapshot = {
-                let g = self.inner.lock().expect("session mutex");
-                let mut sys = vec![ProviderMessage::System {
-                    content: sys_content,
-                }];
-                sys.extend(g.messages.clone());
-                sys
-            };
-
-            let reasoning_override = self.reasoning_wire_override();
-            let req = ProviderChatRequest {
-                model: model.to_owned(),
-                messages: messages_snapshot,
-                tools: self.all_tool_specs(),
-                max_tokens: Some(4096),
-                reasoning,
-                reasoning_override: Some(reasoning_override),
-            };
-
-            let (chunk_tx, mut chunk_rx) = mpsc::channel::<StreamChunk>(256);
-            let provider_name = provider.kind().display_name().to_string();
-            let step_provider = provider.clone();
-            let sched_fut = self.scheduler.execute(
-                &provider_name,
-                turn_id,
-                cancel.clone(),
-                move |exec_id, slot_cancel| {
-                    let provider = step_provider;
-                    async move {
-                        let _ = exec_id;
-                        provider.stream_chat(req, chunk_tx, slot_cancel).await
-                    }
-                },
-            );
-            tokio::pin!(sched_fut);
-
-            let mut step_thinking = String::new();
-            let mut step_text = String::new();
-            let mut tool_calls = Vec::new();
-            let mut saw_thinking = false;
-            let mut saw_text = false;
-            let mut step_usage = None;
-            let mut sched_res: Option<
-                Result<Result<(), ProviderError>, crate::scheduler::SchedulerError>,
-            > = None;
-            let mut stream_closed = false;
-
-            while !stream_closed || sched_res.is_none() {
-                tokio::select! {
-                    _ = cancel.cancelled() => {
-                        return Err(ProviderError::Cancelled.into());
-                    }
-                    res = &mut sched_fut, if sched_res.is_none() => {
-                        let failed = !matches!(res, Ok(Ok(())));
-                        sched_res = Some(res);
-                        if failed {
-                            break;
-                        }
-                    }
-                    maybe_chunk = chunk_rx.recv(), if !stream_closed => {
-                        match maybe_chunk {
-                            Some(chunk) => match chunk {
-                                StreamChunk::ThinkingDelta(d) => {
-                                    if !saw_thinking && !saw_text {
-                                        saw_thinking = true;
-                                        self.set_phase(ExecutionPhase::Reasoning, None);
-                                    }
-                                    step_thinking.push_str(&d);
-                                    let _ = self.events_tx.send(RuntimeEvent::StreamDelta {
-                                        session_id: self.session_id.clone(),
-                                        turn_id: turn_id.to_string(),
-                                        delta_type: StreamDeltaKind::Thinking,
-                                        delta: d,
-                                    });
-                                }
-                                StreamChunk::TextDelta(d) => {
-                                    if !saw_text {
-                                        saw_text = true;
-                                        self.set_phase(ExecutionPhase::Generation, None);
-                                    }
-                                    step_text.push_str(&d);
-                                    let _ = self.events_tx.send(RuntimeEvent::StreamDelta {
-                                        session_id: self.session_id.clone(),
-                                        turn_id: turn_id.to_string(),
-                                        delta_type: StreamDeltaKind::Text,
-                                        delta: d,
-                                    });
-                                }
-                                StreamChunk::ToolInputDelta { delta, .. } => {
-                                    let _ = self.events_tx.send(RuntimeEvent::StreamDelta {
-                                        session_id: self.session_id.clone(),
-                                        turn_id: turn_id.to_string(),
-                                        delta_type: StreamDeltaKind::ToolInput,
-                                        delta,
-                                    });
-                                }
-                                StreamChunk::ToolCall(tc) => {
-                                    tool_calls.push(tc);
-                                }
-                                StreamChunk::Usage(u) => {
-                                    if u.input_tokens > 0 || u.output_tokens > 0 {
-                                        let mut g = self.inner.lock().expect("session mutex");
-                                        step_usage = Some(u.clone());
-                                        g.last_usage = Some(u);
-                                    }
-                                }
-                                StreamChunk::Done { .. } => {}
-                            },
-                            None => {
-                                stream_closed = true;
-                            }
-                        }
-                    }
-                }
-            }
-
-            match sched_res.expect("scheduler result settled") {
-                Ok(Ok(())) => {}
-                Ok(Err(pe)) => return Err(pe.into()),
-                Err(se) => return Err(ProviderError::Transport(se.to_string()).into()),
-            }
-            let collected_text = step_text;
-            let collected_tools = tool_calls;
-            if collected_tools
-                .iter()
-                .any(|tc| tc.id.is_empty() || !call_ids.insert(tc.id.clone()))
-            {
-                return Err(TurnError::Partial(
-                    "Provider repeated or omitted a tool call ID. The batch was skipped.".into(),
-                ));
-            }
-
-            {
-                let mut g = self.inner.lock().expect("session mutex");
-                g.messages.push(ProviderMessage::Assistant {
-                    content: if collected_text.is_empty() {
-                        None
-                    } else {
-                        Some(collected_text.clone())
-                    },
-                    tool_calls: collected_tools.clone(),
+            let request = self.step_request(model, reasoning);
+            let step = self
+                .provider_step(provider.clone(), request, turn_id, &cancel)
+                .await?;
+            step.check_ids(&mut attempts.ids)?;
+            self.inner
+                .lock()
+                .expect("session mutex")
+                .messages
+                .push(ProviderMessage::Assistant {
+                    content: (!step.answer.is_empty()).then(|| step.answer.clone()),
+                    tool_calls: step.calls.clone(),
                 });
-            }
             let step_provider_name = provider.kind().display_name().to_string();
-            let usage_json = step_usage.and_then(|u| serde_json::to_string(&u).ok());
-            if !step_thinking.is_empty() {
-                let _ = self.storage.append_message_with_meta(
-                    &self.session_id,
-                    &Uuid::new_v4().to_string(),
-                    "thinking",
-                    &step_thinking,
-                    None,
-                    Some(&step_provider_name),
-                    Some(model),
-                );
-            }
-            if !collected_text.is_empty() {
-                let _ = self.storage.append_message_with_meta(
-                    &self.session_id,
-                    &Uuid::new_v4().to_string(),
-                    "assistant",
-                    &collected_text,
-                    usage_json.as_deref(),
-                    Some(&step_provider_name),
-                    Some(model),
-                );
-            } else if usage_json.is_some() && !collected_tools.is_empty() {
-                let _ = self.storage.append_message_with_meta(
-                    &self.session_id,
-                    &Uuid::new_v4().to_string(),
-                    "assistant",
-                    "",
-                    usage_json.as_deref(),
-                    Some(&step_provider_name),
-                    Some(model),
-                );
-            }
+            self.save_step(&step, &step_provider_name, model);
+            let ProviderStep {
+                answer: collected_text,
+                calls: collected_tools,
+                ..
+            } = step;
 
             if collected_tools.is_empty() {
                 return Ok(collected_text);
@@ -2965,18 +3034,7 @@ Active workspace (cwd): {}\n\
                 step_outcomes.push((tc_name, tc_args, tc_out, is_error));
             }
 
-            let borrowed: Vec<StepToolOutcome<'_>> = step_outcomes
-                .iter()
-                .map(|(n, a, o, err)| StepToolOutcome {
-                    tool_name: n,
-                    arguments: a,
-                    output: o,
-                    is_error: *err,
-                })
-                .collect();
-            if let LoopGuardDecision::Tripped { message, .. } = loop_guard.record_step(&borrowed) {
-                return Err(TurnError::Partial(message));
-            }
+            attempts.check_retries(&step_outcomes)?;
         }
 
         Err(TurnError::Partial(
@@ -3515,5 +3573,121 @@ impl AgentSessionRuntime {
             .expect("sessions mutex")
             .insert(session_id.to_string(), session.clone());
         Ok(session)
+    }
+}
+
+#[cfg(test)]
+mod batch_regression {
+    use super::*;
+    use serde_json::json;
+    #[test]
+    fn schema_errors_preserve_precedence_and_aliases() {
+        let schema = [ProviderToolSpec {
+            name: "Read".into(),
+            description: String::new(),
+            parameters: json!({
+                "properties":{"file_path":{"type":"string"},"limit":{"type":"integer"},"mode":{"enum":["raw"]}},
+                "required":["file_path"]
+            }),
+        }];
+        let check = |args| validate_tool_call_arguments(&schema, "read", &args);
+        assert!(check(json!({"path":"a","limit":null})).is_ok());
+        assert!(
+            check(json!({"file_path":null,"path":"a"}))
+                .unwrap_err()
+                .contains("cannot be null")
+        );
+        assert!(
+            check(json!({"fil_path":"a","limit":false}))
+                .unwrap_err()
+                .contains("did you mean")
+        );
+        assert!(
+            check(json!({"limit":false}))
+                .unwrap_err()
+                .contains("Missing required")
+        );
+        assert!(check(json!({"path":"a","mode":null})).is_err());
+        assert_eq!(edit_distance("aλb", "aβb"), 1);
+    }
+
+    #[test]
+    fn repeated_calls_across_steps_stop_before_dispatch() {
+        let mut seen = std::collections::HashSet::new();
+        let mut reply = ProviderStep::default();
+        reply.calls.push(soteria_providers::ToolCallItem {
+            id: "first".into(),
+            name: "Read".into(),
+            arguments: json!({}),
+        });
+        reply.check_ids(&mut seen).unwrap();
+        assert!(matches!(
+            reply.check_ids(&mut seen),
+            Err(TurnError::Partial(_))
+        ));
+        reply.calls[0].id.clear();
+        assert!(reply.check_ids(&mut seen).is_err());
+    }
+
+    #[test]
+    fn cancellation_takes_precedence_over_result() {
+        for result in [
+            Ok(String::new()),
+            Err(TurnError::Partial("test".into())),
+            Err(TurnError::Blocked("test".into())),
+            Err(TurnError::Provider(ProviderError::Cancelled)),
+        ] {
+            assert_eq!(
+                terminal_state(&result, true),
+                (
+                    TurnOutcome::Cancelled,
+                    RuntimeSessionStatus::Idle,
+                    ExecutionPhase::Cancelled
+                )
+            );
+            let (_, status, phase) = terminal_state(&result, false);
+            assert_eq!(phase, ExecutionPhase::Completed);
+            assert_eq!(status == RuntimeSessionStatus::Idle, result.is_ok());
+        }
+    }
+
+    #[test]
+    fn late_thinking_never_rewinds_generation_or_discards_usage() {
+        let root = std::env::temp_dir().join(Uuid::new_v4().to_string());
+        std::fs::create_dir(&root).unwrap();
+        {
+            let db = StorageDb::open_in_dir(root.join("config")).unwrap();
+            let session = AgentSessionRuntime::new(db)
+                .create_session(&root, TrustMode::ReadOnly, None)
+                .unwrap();
+            let mut events = session.subscribe();
+            let mut step = ProviderStep::default();
+            for item in [
+                StreamChunk::ThinkingDelta(String::new()),
+                StreamChunk::TextDelta("a".into()),
+                StreamChunk::ThinkingDelta("b".into()),
+                StreamChunk::Usage(TokenUsage {
+                    input_tokens: 7,
+                    ..Default::default()
+                }),
+                StreamChunk::Usage(Default::default()),
+            ] {
+                step.accept(&session, "turn", item);
+            }
+            let mut phases = Vec::new();
+            while let Ok(event) = events.try_recv() {
+                if let RuntimeEvent::PhaseChanged { phase, .. } = event {
+                    phases.push(phase);
+                }
+            }
+            assert_eq!(
+                phases,
+                [ExecutionPhase::Reasoning, ExecutionPhase::Generation]
+            );
+            assert_eq!(step.answer, "a");
+            assert_eq!(step.reasoning, "b");
+            assert_eq!(session.last_usage().unwrap().input_tokens, 7);
+        }
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

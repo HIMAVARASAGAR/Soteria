@@ -271,39 +271,28 @@ impl VirtualConversationMemory {
             .map_err(|e| e.to_string())?;
         conn.busy_timeout(std::time::Duration::from_millis(5000))
             .map_err(|e| e.to_string())?;
-        conn.execute_batch(
-            "
-            PRAGMA integrity_check(1);
-            CREATE TABLE IF NOT EXISTS memory_entries (
-                id TEXT PRIMARY KEY,
-                session_id TEXT NOT NULL,
-                seq INTEGER NOT NULL,
-                timestamp TEXT NOT NULL,
-                role TEXT NOT NULL,
-                category TEXT NOT NULL,
-                durable INTEGER NOT NULL,
-                file_refs TEXT NOT NULL,
-                artifact_digest TEXT,
-                content TEXT NOT NULL,
-                raw_hash TEXT NOT NULL
-            );
-            CREATE INDEX IF NOT EXISTS idx_memory_session_seq ON memory_entries(session_id, seq);
-            CREATE INDEX IF NOT EXISTS idx_memory_durable ON memory_entries(session_id, durable, seq);
-            CREATE VIRTUAL TABLE IF NOT EXISTS memory_fts USING fts5(
-                entry_id UNINDEXED,
-                session_id UNINDEXED,
-                category,
-                file_refs,
-                content,
-                tokenize = 'porter unicode61'
-            );
-            CREATE TABLE IF NOT EXISTS index_meta (
-                key TEXT PRIMARY KEY,
-                value TEXT NOT NULL
-            );
-            ",
-        )
-        .map_err(|e| e.to_string())?;
+        // Keep object creation idempotent and ordered for pre-existing stores.
+        const INIT: &[&str] = &[
+            "pragma integrity_check(1)",
+            "create table if not exists memory_entries (
+                id text, session_id text not null, seq integer not null,
+                timestamp text not null, role text not null, category text not null,
+                durable integer not null, file_refs text not null, artifact_digest text,
+                content text not null, raw_hash text not null,
+                primary key (id)
+            )",
+            "create index if not exists idx_memory_session_seq on memory_entries (session_id, seq)",
+            "create index if not exists idx_memory_durable on memory_entries (session_id, durable, seq)",
+            "create virtual table if not exists memory_fts using fts5(
+                entry_id unindexed, session_id unindexed, category, file_refs, content,
+                tokenize='porter unicode61'
+            )",
+            "create table if not exists index_meta (key text, value text not null, primary key (key))",
+        ];
+        for statement in INIT {
+            conn.execute_batch(statement)
+                .map_err(|error| error.to_string())?;
+        }
         Ok(conn)
     }
 
@@ -637,6 +626,29 @@ fn sha256_hex(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn session_filter_and_stemming_survive_reopen() {
+        let root = std::env::temp_dir().join(Uuid::new_v4().to_string());
+        for id in ["east", "west"] {
+            let store = VirtualConversationMemory::open_in_dir(&root);
+            let row = MemoryIngestItem {
+                id: id.into(),
+                timestamp: "2026-01-01T00:00:00Z".into(),
+                role: "user".into(),
+                content: "running laps".into(),
+                is_tool_output: false,
+            };
+            assert_eq!(store.ingest_items(id, &[row]).unwrap(), 1);
+        }
+        let store = VirtualConversationMemory::open_in_dir(&root);
+        let results = store.search("run", Some("east"), 5, false).unwrap();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].id, "east");
+        assert!(store.search("west", None, 5, false).unwrap().is_empty());
+        drop(store);
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn fts5_indexes_offloads_large_artifacts_and_recovers_from_corruption() {

@@ -17,7 +17,7 @@ use soteria_core::workbench::{ApprovalChoice, StructuredApprovalRequest};
 use soteria_providers::{DiscoveredModel, ReasoningSupportStatus};
 use soteria_runtime::RuntimeSession;
 use soteria_runtime::commands::{COMMANDS, CommandId, completions, parse_command};
-use soteria_security::trust::TrustMode;
+use soteria_security::trust::{PermissionMode, TrustMode};
 use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
@@ -88,6 +88,9 @@ pub enum ModalState {
         choices: Vec<&'static str>,
         selected: usize,
         is_custom_unknown: bool,
+    },
+    PermissionsPicker {
+        selected: usize,
     },
     Providers(Box<crate::provider_manager::Manager>),
     Management(Box<crate::management::ManagementModal>),
@@ -208,6 +211,7 @@ pub struct AppStateSnapshot {
     pub theme: RatatuiTheme,
     pub force_read_only: bool,
     pub trust_mode: TrustMode,
+    pub permission_mode: PermissionMode,
     pub workspace_name: String,
     pub cwd_display: String,
     pub branch: Option<String>,
@@ -515,6 +519,7 @@ pub async fn run_interactive_tui(
         theme: RatatuiTheme::from_palette(opts.initial_palette, no_color),
         force_read_only: opts.force_read_only,
         trust_mode: session.trust_mode(),
+        permission_mode: session.permission_mode(),
         workspace_name,
         cwd_display: cwd_str,
         branch,
@@ -1056,6 +1061,34 @@ fn apply_runtime_event(state: &mut AppStateSnapshot, ev: RuntimeEvent, session: 
     }
 }
 
+pub(crate) enum FormInput {
+    Label,
+    Trimmed,
+    Sentence,
+}
+
+impl FormInput {
+    pub(crate) fn append(&self, dest: &mut String, input: &str) {
+        let source = match self {
+            Self::Trimmed => input.trim(),
+            _ => input,
+        };
+        let mut remaining = 4096usize.saturating_sub(dest.len());
+        for scalar in source.chars() {
+            let next = match scalar {
+                '\n' | '\r' if matches!(self, Self::Sentence) => ' ',
+                c if c.is_control() => continue,
+                c => c,
+            };
+            let Some(left) = remaining.checked_sub(next.len_utf8()) else {
+                break;
+            };
+            dest.push(next);
+            remaining = left;
+        }
+    }
+}
+
 fn handle_paste_event(state: &mut AppStateSnapshot, text: &str) {
     match &mut state.modal {
         ModalState::CommandPalette {
@@ -1077,8 +1110,8 @@ fn handle_paste_event(state: &mut AppStateSnapshot, text: &str) {
             filter.push_str(&text.replace('\n', " "));
             *selected_idx = 0;
         }
-        ModalState::Providers(_) => crate::provider_manager::paste(state, text),
-        ModalState::Management(_) => crate::management::paste(state, text),
+        ModalState::Providers(active) => active.append_paste(text),
+        ModalState::Management(active) => active.append_paste(text),
         ModalState::None => {
             state.focus = FocusTarget::Composer;
             state.completion_index = 0;
@@ -1142,27 +1175,60 @@ fn handle_key_event(
             selected_idx,
         } => {
             let req_id = request.id.clone();
-            let count = request.choices.len().clamp(2, 3);
+            let count = request.choices.len().max(1);
+            let mut resolved_choice = None;
             match key.code {
                 KeyCode::Left | KeyCode::Up => *selected_idx = (*selected_idx + count - 1) % count,
                 KeyCode::Right | KeyCode::Down | KeyCode::Tab => {
                     *selected_idx = (*selected_idx + 1) % count
                 }
-                KeyCode::Esc | KeyCode::Char('n') => {
-                    session.resolve_permission(&req_id, ApprovalChoice::Deny);
-                    state.modal = ModalState::None;
+                KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('d') => {
+                    resolved_choice = Some(ApprovalChoice::Deny);
                 }
-                KeyCode::Char('y') => {
-                    session.resolve_permission(&req_id, ApprovalChoice::AllowOnce);
-                    state.modal = ModalState::None;
+                KeyCode::Char('y') | KeyCode::Char('o') => {
+                    resolved_choice = Some(ApprovalChoice::AllowOnce);
+                }
+                KeyCode::Char('s') if request.choices.contains(&ApprovalChoice::AllowSession) => {
+                    resolved_choice = Some(ApprovalChoice::AllowSession);
+                }
+                KeyCode::Char('f')
+                    if request.choices.contains(&ApprovalChoice::AllowPersistent) =>
+                {
+                    resolved_choice = Some(ApprovalChoice::AllowPersistent);
                 }
                 KeyCode::Enter => {
-                    let choice = match *selected_idx {
-                        1 => ApprovalChoice::AllowOnce,
-                        2 => ApprovalChoice::AllowSession,
-                        _ => ApprovalChoice::Deny,
-                    };
-                    session.resolve_permission(&req_id, choice);
+                    resolved_choice = Some(
+                        request
+                            .choices
+                            .get(*selected_idx)
+                            .copied()
+                            .unwrap_or(ApprovalChoice::Deny),
+                    );
+                }
+                _ => {}
+            }
+            if let Some(choice) = resolved_choice {
+                session.resolve_permission(&req_id, choice);
+                state.trust_mode = session.trust_mode();
+                state.permission_mode = session.permission_mode();
+                state.modal = ModalState::None;
+            }
+            return false;
+        }
+        ModalState::PermissionsPicker { selected } => {
+            const MODES: [PermissionMode; 4] = [
+                PermissionMode::ReadOnly,
+                PermissionMode::Ask,
+                PermissionMode::AllowEditsSession,
+                PermissionMode::FullAccess,
+            ];
+            match key.code {
+                KeyCode::Esc => state.modal = ModalState::None,
+                KeyCode::Up => *selected = (*selected + MODES.len() - 1) % MODES.len(),
+                KeyCode::Down | KeyCode::Tab => *selected = (*selected + 1) % MODES.len(),
+                KeyCode::Enter => {
+                    let mode = MODES.get(*selected).copied().unwrap_or(PermissionMode::Ask);
+                    apply_permission_mode(state, session, mode);
                     state.modal = ModalState::None;
                 }
                 _ => {}
@@ -1643,12 +1709,25 @@ fn handle_mouse_event(
                                 *should_quit = activate_trust_choice(state, session, *idx);
                             }
                             ModalState::Approval { request, .. } => {
-                                let choice = match *idx {
-                                    1 => ApprovalChoice::AllowOnce,
-                                    2 => ApprovalChoice::AllowSession,
-                                    _ => ApprovalChoice::Deny,
-                                };
+                                let choice = request
+                                    .choices
+                                    .get(*idx)
+                                    .copied()
+                                    .unwrap_or(ApprovalChoice::Deny);
                                 session.resolve_permission(&request.id, choice);
+                                state.trust_mode = session.trust_mode();
+                                state.permission_mode = session.permission_mode();
+                                state.modal = ModalState::None;
+                            }
+                            ModalState::PermissionsPicker { .. } => {
+                                const MODES: [PermissionMode; 4] = [
+                                    PermissionMode::ReadOnly,
+                                    PermissionMode::Ask,
+                                    PermissionMode::AllowEditsSession,
+                                    PermissionMode::FullAccess,
+                                ];
+                                let mode = MODES.get(*idx).copied().unwrap_or(PermissionMode::Ask);
+                                apply_permission_mode(state, session, mode);
                                 state.modal = ModalState::None;
                             }
                             _ => state.modal = ModalState::None,
@@ -1743,6 +1822,33 @@ fn handle_mouse_event(
     }
 }
 
+fn apply_permission_mode(
+    state: &mut AppStateSnapshot,
+    session: &RuntimeSession,
+    mode: PermissionMode,
+) {
+    match session.set_permission_mode(mode, state.force_read_only) {
+        Ok(()) => {
+            state.trust_mode = session.trust_mode();
+            state.permission_mode = session.permission_mode();
+            state.transcript.push(TranscriptItem::SystemNotice {
+                text: format!(
+                    "Session permissions set to {}: {}",
+                    mode.label(),
+                    mode.description()
+                ),
+                is_error: false,
+            });
+        }
+        Err(msg) => {
+            state.transcript.push(TranscriptItem::SystemNotice {
+                text: msg.into(),
+                is_error: true,
+            });
+        }
+    }
+}
+
 fn activate_trust_choice(
     state: &mut AppStateSnapshot,
     session: &RuntimeSession,
@@ -1759,6 +1865,7 @@ fn activate_trust_choice(
     };
     session.set_trust_mode(mode);
     state.trust_mode = mode;
+    state.permission_mode = session.permission_mode();
     state.modal = ModalState::None;
     match session.storage().remember_workspace(&session.cwd, trusted) {
         Ok(true) => {}
@@ -1908,6 +2015,7 @@ fn handle_composer_submit(
                 "revoke" => {
                     session.set_trust_mode(TrustMode::ReadOnly);
                     state.trust_mode = TrustMode::ReadOnly;
+                    state.permission_mode = session.permission_mode();
                     match session.storage().forget_workspace(&session.cwd) {
                         Ok(()) => state.transcript.push(TranscriptItem::SystemNotice {
                             text: "Workspace trust revoked.".into(),
@@ -1930,6 +2038,7 @@ fn handle_composer_submit(
                 let next = TrustMode::ReadOnly;
                 session.set_trust_mode(next);
                 state.trust_mode = next;
+                state.permission_mode = session.permission_mode();
                 state.transcript.push(TranscriptItem::SystemNotice {
                     text: format!("Workspace authority switched to {next:?}"),
                     is_error: false,
@@ -2178,40 +2287,41 @@ fn handle_composer_submit(
                 is_error: false,
             }),
             CommandId::Permissions => match args.trim().to_ascii_lowercase().as_str() {
-                "" | "status" => {
+                "" => {
+                    let selected = match session.permission_mode() {
+                        PermissionMode::ReadOnly => 0,
+                        PermissionMode::Ask => 1,
+                        PermissionMode::AllowEditsSession => 2,
+                        PermissionMode::FullAccess => 3,
+                    };
+                    state.modal = ModalState::PermissionsPicker { selected };
+                }
+                "status" => {
+                    let mode = session.permission_mode();
                     state.transcript.push(TranscriptItem::SystemNotice {
                         text: format!(
-                            "Permission trust mode: {:?}\nUse `/permissions read-only` or `/permissions trusted` (workspace changes also persist via `/security trust`).",
-                            session.trust_mode()
+                            "Permission mode: {} ({:?} · trust {:?})\nUse `/permissions` to pick interactively, or `/permissions [read-only|ask|allow-edits|full-access]`.",
+                            mode.label(),
+                            mode,
+                            session.trust_mode(),
                         ),
                         is_error: false,
                     });
                 }
                 "read-only" | "readonly" => {
-                    session.set_trust_mode(TrustMode::ReadOnly);
-                    state.trust_mode = session.trust_mode();
-                    state.transcript.push(TranscriptItem::SystemNotice {
-                        text: "Session permissions set to ReadOnly.".into(),
-                        is_error: false,
-                    });
+                    apply_permission_mode(state, session, PermissionMode::ReadOnly);
                 }
-                "trusted" => {
-                    if state.force_read_only {
-                        state.transcript.push(TranscriptItem::SystemNotice {
-                            text: "Cannot enable Trusted mode when --trust-read-only was specified at launch.".into(),
-                            is_error: true,
-                        });
-                    } else {
-                        session.set_trust_mode(TrustMode::Trusted);
-                        state.trust_mode = session.trust_mode();
-                        state.transcript.push(TranscriptItem::SystemNotice {
-                            text: "Session permissions set to Trusted.".into(),
-                            is_error: false,
-                        });
-                    }
+                "ask" | "trusted" => {
+                    apply_permission_mode(state, session, PermissionMode::Ask);
+                }
+                "allow-edits" | "edits" | "session-edits" => {
+                    apply_permission_mode(state, session, PermissionMode::AllowEditsSession);
+                }
+                "full-access" | "full" | "bypass" => {
+                    apply_permission_mode(state, session, PermissionMode::FullAccess);
                 }
                 _ => state.transcript.push(TranscriptItem::SystemNotice {
-                    text: "Usage: /permissions [read-only|trusted]".into(),
+                    text: "Usage: /permissions [read-only|ask|allow-edits|full-access|status]".into(),
                     is_error: true,
                 }),
             },
@@ -3007,15 +3117,16 @@ fn handle_connectors_command(state: &mut AppStateSnapshot, session: &RuntimeSess
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::management::{ManagementModal, ManagementSnapshot, ManagementTab, PromptKind};
 
-    fn test_state(modal: ModalState) -> AppStateSnapshot {
+    pub(crate) fn test_state(modal: ModalState) -> AppStateSnapshot {
         AppStateSnapshot {
             theme: RatatuiTheme::from_palette(SoteriaPaletteId::Obsidian, false),
             force_read_only: false,
             trust_mode: TrustMode::ReadOnly,
+            permission_mode: PermissionMode::ReadOnly,
             workspace_name: "test".into(),
             cwd_display: "/tmp/test".into(),
             branch: None,
@@ -3049,12 +3160,14 @@ mod tests {
     fn handle_paste_event_routes_to_provider_form() {
         let manager = crate::provider_manager::Manager::test_form("groq", 3);
         let mut state = test_state(ModalState::Providers(Box::new(manager)));
-        handle_paste_event(&mut state, " example-value-abc\n");
+        state.composer.set_text("untouched");
+        handle_paste_event(&mut state, " fixture\t17\n");
+        assert_eq!(state.composer.text(), "untouched");
 
         let ModalState::Providers(manager) = &state.modal else {
             panic!("expected Providers modal");
         };
-        assert_eq!(manager.test_form_values().1, "example-value-abc");
+        assert_eq!(manager.test_form_values().1, "fixture17");
     }
 
     #[test]
@@ -3074,5 +3187,19 @@ mod tests {
             panic!("expected Management modal");
         };
         assert_eq!(modal.prompt.as_ref().unwrap().1, "tok_xyz");
+    }
+
+    #[test]
+    fn form_input_limits_apply_after_filtering() {
+        let mut text = "a".repeat(4091);
+        FormInput::Trimmed.append(&mut text, " \t🌙\0λx ");
+        assert_eq!(text.len(), 4095);
+        assert!(text.ends_with('🌙'));
+        FormInput::Label.append(&mut text, " a");
+        assert_eq!(text.len(), 4096);
+        assert!(text.ends_with(' '));
+        text.clear();
+        FormInput::Sentence.append(&mut text, " a\r\nb\tc ");
+        assert_eq!(text, " a  bc ");
     }
 }

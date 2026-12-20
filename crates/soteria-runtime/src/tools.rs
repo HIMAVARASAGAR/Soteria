@@ -101,11 +101,7 @@ pub trait RuntimeTool: Send + Sync {
     fn input_schema(&self) -> Value;
 
     fn target_path(&self, input: &Value) -> Option<PathBuf> {
-        input
-            .get("file_path")
-            .or_else(|| input.get("path"))
-            .and_then(|v| v.as_str())
-            .map(PathBuf::from)
+        file_argument(input).map(PathBuf::from)
     }
 
     async fn execute(
@@ -155,6 +151,150 @@ impl ToolRegistry {
     }
 }
 
+// A present but malformed canonical path must not silently select another target.
+fn file_argument(input: &Value) -> Option<&str> {
+    match input.get("file_path") {
+        Some(path) => path.as_str(),
+        None => input.get("path")?.as_str(),
+    }
+}
+
+fn numbered_page(text: &str, options: &Value) -> (usize, String) {
+    use std::fmt::Write;
+    let start = options["offset"].as_u64().unwrap_or(1).saturating_sub(1) as usize;
+    let size = options["limit"].as_u64().unwrap_or(200).clamp(1, 1000) as usize;
+    let mut page = String::new();
+    let mut count = 0;
+    for line in text.lines().skip(start).take(size) {
+        if count > 0 {
+            page.push('\n');
+        }
+        count += 1;
+        write!(&mut page, "{:>4} | {line}", start + count).expect("string write");
+    }
+    (
+        count,
+        bound_tool_output(&sanitize_terminal_text(&page), 32768),
+    )
+}
+
+fn workspace_files<'a>(
+    workspace: &'a Path,
+    root: &'a Path,
+) -> impl Iterator<Item = ignore::DirEntry> + 'a {
+    WalkBuilder::new(root)
+        .hidden(false)
+        .build()
+        .filter_map(Result::ok)
+        .filter(move |entry| {
+            let Some(kind) = entry.file_type() else {
+                return false;
+            };
+            if !kind.is_file() {
+                return false;
+            }
+            let Ok(actual) = entry.path().canonicalize() else {
+                return false;
+            };
+            actual.starts_with(root) && !is_sensitive_credential_path(workspace, &actual)
+        })
+}
+
+enum FileUpdate<'a> {
+    Replace(&'a str, &'a str),
+    Write(&'a str),
+}
+
+impl<'a> FileUpdate<'a> {
+    fn parse(input: &'a Value, edit: bool) -> Result<(&'a str, Self), ToolExecutionResult> {
+        let missing = |name: &str| err_res(format!("Missing `{name}`"), format!("Missing {name}"));
+        let path = file_argument(input).ok_or_else(|| missing("file_path"))?;
+        let field = |name: &str| {
+            input
+                .get(name)
+                .and_then(Value::as_str)
+                .ok_or_else(|| missing(name))
+        };
+        let change = if edit {
+            Self::Replace(field("old_string")?, field("new_string")?)
+        } else {
+            Self::Write(field("content")?)
+        };
+        Ok((path, change))
+    }
+
+    async fn apply(self, root: &Path, path: &str) -> ToolExecutionResult {
+        let requested = Path::new(path);
+        if is_sensitive_credential_path(root, requested) {
+            return err_res(
+                "Access to this credential path is blocked".into(),
+                "Path blocked".into(),
+            );
+        }
+        let destination = match ensure_contained_path(root, requested) {
+            Err(reason) => return err_res(reason.to_string(), "Path blocked".into()),
+            Ok(destination) => destination,
+        };
+        let previous = tokio::fs::read_to_string(&destination).await;
+        let (before, after, operation, verb, detail) = match self {
+            Self::Write(body) => {
+                let (kind, label) = if previous.is_ok() {
+                    (FileOperation::Edit, "Wrote")
+                } else {
+                    (FileOperation::Create, "Created")
+                };
+                (
+                    previous.unwrap_or_default(),
+                    std::borrow::Cow::Borrowed(body),
+                    kind,
+                    label,
+                    format!("Wrote {} bytes to", body.len()),
+                )
+            }
+            Self::Replace(needle, replacement) => {
+                let before = match previous {
+                    Ok(text) => text,
+                    Err(reason) => {
+                        return err_res(
+                            format!("Failed to read {path}: {reason}"),
+                            "Read error".into(),
+                        );
+                    }
+                };
+                let Some((left, right)) = before.split_once(needle) else {
+                    return err_res(
+                        format!("`old_string` not found in {path}"),
+                        "Target snippet not found".into(),
+                    );
+                };
+                let body = std::borrow::Cow::Owned([left, replacement, right].concat());
+                (
+                    before,
+                    body,
+                    FileOperation::Edit,
+                    "Edited",
+                    "Updated".to_owned(),
+                )
+            }
+        };
+        let (insertions, deletions, unified_diff) = compute_unified_diff(path, &before, &after);
+        if let Err(reason) = write_workspace_file(root, &destination, after.as_bytes()) {
+            return err_res(format!("Write failed: {reason}"), "Write failed".into());
+        }
+        ToolExecutionResult {
+            summary: format!("{verb} {path} (+{insertions}/-{deletions})"),
+            output: format!("{detail} {path} (+{insertions} -{deletions})\n{unified_diff}"),
+            file_diff: Some(ToolFileDiff {
+                operation,
+                insertions,
+                deletions,
+                unified_diff,
+            }),
+            is_error: false,
+        }
+    }
+}
+
 pub struct ReadFileTool;
 
 #[async_trait]
@@ -186,50 +326,26 @@ impl RuntimeTool for ReadFileTool {
         input: &Value,
         _cancel: CancellationToken,
     ) -> ToolExecutionResult {
-        let Some(raw_path) = input
-            .get("file_path")
-            .or_else(|| input.get("path"))
-            .and_then(|v| v.as_str())
-        else {
+        let Some(path) = file_argument(input) else {
             return err_res(
                 "Missing required parameter `file_path`".into(),
                 "Missing file_path".into(),
             );
         };
-        let (resolved, _inside_ws) =
-            match resolve_read_only_path(workspace_root, Path::new(raw_path)) {
-                Ok(p) => p,
-                Err(e) => {
-                    return err_res(e.to_string(), "Path blocked".into());
-                }
-            };
-        match tokio::fs::read_to_string(&resolved).await {
-            Ok(content) => {
-                let offset = input
-                    .get("offset")
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(1)
-                    .max(1) as usize;
-                let limit = input
-                    .get("limit")
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(200)
-                    .clamp(1, 1000) as usize;
-                let lines: Vec<String> = content
-                    .lines()
-                    .enumerate()
-                    .skip(offset - 1)
-                    .take(limit)
-                    .map(|(idx, line)| format!("{:>4} | {line}", idx + 1))
-                    .collect();
-                let count = lines.len();
-                let body = bound_tool_output(&sanitize_terminal_text(&lines.join("\n")), 32 * 1024);
-                ok_res(body, format!("Read {count} lines from {raw_path}"))
-            }
-            Err(e) => err_res(
-                format!("Failed to read {raw_path}: {e}"),
-                format!("Read failed: {e}"),
+        let resolved = resolve_read_only_path(workspace_root, Path::new(path));
+        let source = match resolved {
+            Ok((source, _)) => source,
+            Err(reason) => return err_res(reason.to_string(), "Path blocked".into()),
+        };
+        match tokio::fs::read_to_string(source).await {
+            Err(reason) => err_res(
+                format!("Failed to read {path}: {reason}"),
+                format!("Read failed: {reason}"),
             ),
+            Ok(data) => {
+                let (lines, page) = numbered_page(&data, input);
+                ok_res(page, format!("Read {lines} lines from {path}"))
+            }
         }
     }
 }
@@ -279,25 +395,13 @@ impl RuntimeTool for GlobTool {
                 return err_res(format!("Invalid workspace: {e}"), "Workspace error".into());
             }
         };
-        let mut matches = Vec::new();
-        for entry in WalkBuilder::new(&canon_root)
-            .hidden(false)
-            .build()
-            .flatten()
-        {
-            if entry.file_type().is_some_and(|ft| ft.is_file())
-                && let Ok(canon_entry) = std::fs::canonicalize(entry.path())
-                && canon_entry.starts_with(&canon_root)
-                && !is_sensitive_credential_path(workspace_root, &canon_entry)
-                && let Ok(rel) = entry.path().strip_prefix(&canon_root)
-                && glob.is_match(rel)
-            {
-                matches.push(rel.display().to_string());
-                if matches.len() >= 200 {
-                    break;
-                }
-            }
-        }
+        let matches: Vec<_> = workspace_files(workspace_root, &canon_root)
+            .filter_map(|entry| {
+                let local = entry.path().strip_prefix(&canon_root).ok()?;
+                glob.is_match(local).then(|| local.display().to_string())
+            })
+            .take(200)
+            .collect();
         let count = matches.len();
         ok_res(matches.join("\n"), format!("{count} matching files"))
     }
@@ -334,62 +438,9 @@ impl RuntimeTool for EditFileTool {
         input: &Value,
         _cancel: CancellationToken,
     ) -> ToolExecutionResult {
-        let Some(raw_path) = input
-            .get("file_path")
-            .or_else(|| input.get("path"))
-            .and_then(|v| v.as_str())
-        else {
-            return err_res("Missing `file_path`".into(), "Missing file_path".into());
-        };
-        let Some(old_s) = input.get("old_string").and_then(|v| v.as_str()) else {
-            return err_res("Missing `old_string`".into(), "Missing old_string".into());
-        };
-        let Some(new_s) = input.get("new_string").and_then(|v| v.as_str()) else {
-            return err_res("Missing `new_string`".into(), "Missing new_string".into());
-        };
-        if is_sensitive_credential_path(workspace_root, Path::new(raw_path)) {
-            return err_res(
-                "Access to this credential path is blocked".into(),
-                "Path blocked".into(),
-            );
-        }
-        let resolved = match ensure_contained_path(workspace_root, Path::new(raw_path)) {
-            Ok(p) => p,
-            Err(e) => {
-                return err_res(e.to_string(), "Path blocked".into());
-            }
-        };
-        let existing = match tokio::fs::read_to_string(&resolved).await {
-            Ok(c) => c,
-            Err(e) => {
-                return err_res(
-                    format!("Failed to read {raw_path}: {e}"),
-                    "Read error".into(),
-                );
-            }
-        };
-        if !existing.contains(old_s) {
-            return err_res(
-                format!("`old_string` not found in {raw_path}"),
-                "Target snippet not found".into(),
-            );
-        }
-        let updated = existing.replacen(old_s, new_s, 1);
-        let (insertions, deletions, unified_diff) =
-            compute_unified_diff(raw_path, &existing, &updated);
-        match write_workspace_file(workspace_root, &resolved, updated.as_bytes()) {
-            Ok(()) => ToolExecutionResult {
-                output: format!("Updated {raw_path} (+{insertions} -{deletions})\n{unified_diff}"),
-                is_error: false,
-                summary: format!("Edited {raw_path} (+{insertions}/-{deletions})"),
-                file_diff: Some(ToolFileDiff {
-                    operation: FileOperation::Edit,
-                    insertions,
-                    deletions,
-                    unified_diff,
-                }),
-            },
-            Err(e) => err_res(format!("Write failed: {e}"), "Write failed".into()),
+        match FileUpdate::parse(input, true) {
+            Err(invalid) => invalid,
+            Ok((path, update)) => update.apply(workspace_root, path).await,
         }
     }
 }
@@ -630,59 +681,9 @@ impl RuntimeTool for WriteFileTool {
         input: &Value,
         _cancel: CancellationToken,
     ) -> ToolExecutionResult {
-        let Some(raw_path) = input
-            .get("file_path")
-            .or_else(|| input.get("path"))
-            .and_then(|v| v.as_str())
-        else {
-            return err_res("Missing `file_path`".into(), "Missing file_path".into());
-        };
-        let Some(content) = input.get("content").and_then(|v| v.as_str()) else {
-            return err_res("Missing `content`".into(), "Missing content".into());
-        };
-        if is_sensitive_credential_path(workspace_root, Path::new(raw_path)) {
-            return err_res(
-                "Access to this credential path is blocked".into(),
-                "Path blocked".into(),
-            );
-        }
-        let resolved = match ensure_contained_path(workspace_root, Path::new(raw_path)) {
-            Ok(p) => p,
-            Err(e) => {
-                return err_res(e.to_string(), "Path blocked".into());
-            }
-        };
-        let prior = tokio::fs::read_to_string(&resolved).await.ok();
-        let operation = if prior.is_some() {
-            FileOperation::Edit
-        } else {
-            FileOperation::Create
-        };
-        let (insertions, deletions, unified_diff) =
-            compute_unified_diff(raw_path, prior.as_deref().unwrap_or(""), content);
-        match write_workspace_file(workspace_root, &resolved, content.as_bytes()) {
-            Ok(()) => ToolExecutionResult {
-                output: format!(
-                    "Wrote {} bytes to {raw_path} (+{insertions} -{deletions})\n{unified_diff}",
-                    content.len()
-                ),
-                is_error: false,
-                summary: format!(
-                    "{} {raw_path} (+{insertions}/-{deletions})",
-                    if operation == FileOperation::Create {
-                        "Created"
-                    } else {
-                        "Wrote"
-                    }
-                ),
-                file_diff: Some(ToolFileDiff {
-                    operation,
-                    insertions,
-                    deletions,
-                    unified_diff,
-                }),
-            },
-            Err(e) => err_res(format!("Write failed: {e}"), "Write failed".into()),
+        match FileUpdate::parse(input, false) {
+            Err(invalid) => invalid,
+            Ok((path, update)) => update.apply(workspace_root, path).await,
         }
     }
 }
@@ -728,19 +729,7 @@ impl RuntimeTool for GrepTool {
         let canon_root =
             std::fs::canonicalize(workspace_root).unwrap_or_else(|_| workspace_root.to_path_buf());
         let mut hits = Vec::new();
-        for entry in ignore::WalkBuilder::new(&canon_root)
-            .hidden(false)
-            .build()
-            .flatten()
-        {
-            if !entry.file_type().is_some_and(|ft| ft.is_file()) {
-                continue;
-            }
-            if !entry.path().canonicalize().is_ok_and(|c| {
-                c.starts_with(&canon_root) && !is_sensitive_credential_path(workspace_root, &c)
-            }) {
-                continue;
-            }
+        for entry in workspace_files(workspace_root, &canon_root) {
             if entry.metadata().is_ok_and(|m| m.len() > 512 * 1024) {
                 continue;
             }
@@ -848,5 +837,56 @@ mod tests {
         assert!(cr.is_error);
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+}
+
+#[cfg(test)]
+mod batch_regression {
+    use super::*;
+    #[test]
+    fn canonical_path_wins_even_if_invalid() {
+        let v = json!({"path":"spare","file_path":null});
+        assert_eq!(ReadFileTool.target_path(&v), None);
+        assert!(FileUpdate::parse(&v, true).is_err());
+        assert_eq!(
+            file_argument(&json!({"path":"a","file_path":"b"})),
+            Some("b")
+        );
+    }
+    #[test]
+    fn read_pages_keep_numbers_and_unicode() {
+        let (count, page) = numbered_page("a\r\nβ\nc", &json!({"offset":2,"limit":0}));
+        assert_eq!((count, page), (1, "   2 | β".into()));
+        assert_eq!(
+            numbered_page(&"x\n".repeat(1100), &json!({"limit":3000})).0,
+            1000
+        );
+        assert_eq!(numbered_page("x", &json!({"offset":u64::MAX})).0, 0);
+    }
+    #[tokio::test]
+    async fn invalid_edits_are_atomic_and_only_first_match_changes() {
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        std::fs::create_dir(&dir).unwrap();
+        let file = dir.join("a.txt");
+        std::fs::write(&file, "abc abc").unwrap();
+        for args in [
+            json!({"path":"a.txt","old_string":"abc"}),
+            json!({"path":"a.txt","old_string":"xyz","new_string":"β"}),
+        ] {
+            assert!(
+                EditFileTool
+                    .execute(&dir, &args, CancellationToken::new())
+                    .await
+                    .is_error
+            );
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), "abc abc");
+        }
+        let args = json!({"path":"a.txt","old_string":"abc","new_string":"β"});
+        let result = EditFileTool
+            .execute(&dir, &args, CancellationToken::new())
+            .await;
+        assert!(result.file_diff.is_some());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "β abc");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

@@ -16,6 +16,42 @@ pub enum TrustMode {
     Trusted,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PermissionMode {
+    /// Strict inspection only (maps to TrustMode::ReadOnly).
+    ReadOnly,
+    /// Prompt before workspace writes, edits, and shell commands (default when Trusted).
+    #[default]
+    Ask,
+    /// Auto-approve Write and Edit inside the workspace for this session.
+    AllowEditsSession,
+    /// Auto-approve workspace Write, Edit, and Bash inside the workspace for this session.
+    FullAccess,
+}
+
+impl PermissionMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::ReadOnly => "Read-only",
+            Self::Ask => "Ask every time",
+            Self::AllowEditsSession => "Allow edits for session",
+            Self::FullAccess => "Full access (workspace)",
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::ReadOnly => "Inspection only; blocks edits, writes, and shell commands",
+            Self::Ask => "Prompt before workspace edits, writes, and shell commands",
+            Self::AllowEditsSession => {
+                "Auto-approve Write and Edit in workspace; still ask for Bash"
+            }
+            Self::FullAccess => "Auto-approve Write, Edit, and Bash in this workspace",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ToolAuthorization {
@@ -27,17 +63,57 @@ pub enum ToolAuthorization {
 #[derive(Debug, Clone)]
 pub struct WorkspaceTrustPolicy {
     pub trust_mode: TrustMode,
+    pub permission_mode: PermissionMode,
     pub workspace_root: PathBuf,
     session_grants: HashSet<String>,
 }
 
 impl WorkspaceTrustPolicy {
     pub fn new(workspace_root: impl Into<PathBuf>, trust_mode: TrustMode) -> Self {
+        let permission_mode = match trust_mode {
+            TrustMode::UntrustedReadOnly | TrustMode::ReadOnly => PermissionMode::ReadOnly,
+            TrustMode::Trusted => PermissionMode::Ask,
+        };
         Self {
             trust_mode,
+            permission_mode,
             workspace_root: workspace_root.into(),
             session_grants: HashSet::new(),
         }
+    }
+
+    pub fn effective_permission_mode(&self) -> PermissionMode {
+        if self.is_read_only() {
+            PermissionMode::ReadOnly
+        } else {
+            self.permission_mode
+        }
+    }
+
+    pub fn set_permission_mode(
+        &mut self,
+        mode: PermissionMode,
+        force_read_only: bool,
+    ) -> Result<(), &'static str> {
+        if force_read_only && mode != PermissionMode::ReadOnly {
+            return Err(
+                "Cannot leave ReadOnly mode when --trust-read-only was specified at launch.",
+            );
+        }
+        match mode {
+            PermissionMode::ReadOnly => {
+                self.trust_mode = TrustMode::ReadOnly;
+                self.permission_mode = PermissionMode::ReadOnly;
+                self.session_grants.clear();
+            }
+            PermissionMode::Ask
+            | PermissionMode::AllowEditsSession
+            | PermissionMode::FullAccess => {
+                self.trust_mode = TrustMode::Trusted;
+                self.permission_mode = mode;
+            }
+        }
+        Ok(())
     }
 
     pub fn is_read_only(&self) -> bool {
@@ -51,13 +127,13 @@ impl WorkspaceTrustPolicy {
     /// BEFORE permissive allowlists or bypasses.
     pub fn evaluate_tool(
         &self,
-        _tool_name: &str,
+        tool_name: &str,
         is_tool_read_only: bool,
         target_path: Option<&Path>,
     ) -> ToolAuthorization {
         if self.is_read_only() && !is_tool_read_only {
             return ToolAuthorization::Deny(
-                "Tool blocked in read-only workspace mode. Accept workspace trust to perform mutating or shell operations.",
+                "Tool blocked in read-only mode. Trust this workspace and select a mode that permits commands or edits.",
             );
         }
 
@@ -84,7 +160,21 @@ impl WorkspaceTrustPolicy {
             return ToolAuthorization::Allow;
         }
 
-        ToolAuthorization::NeedsApproval
+        match self.effective_permission_mode() {
+            PermissionMode::ReadOnly => ToolAuthorization::Deny(
+                "Tool blocked in read-only mode. Trust this workspace and select a mode that permits commands or edits.",
+            ),
+            PermissionMode::FullAccess
+                if !tool_name.eq_ignore_ascii_case("ComputerUse")
+                    && !tool_name.eq_ignore_ascii_case("AgentS") =>
+            {
+                ToolAuthorization::Allow
+            }
+            PermissionMode::AllowEditsSession if matches!(tool_name, "Write" | "Edit") => {
+                ToolAuthorization::Allow
+            }
+            _ => ToolAuthorization::NeedsApproval,
+        }
     }
 
     pub fn has_session_grant(&self, key: &str) -> bool {

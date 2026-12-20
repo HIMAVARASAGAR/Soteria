@@ -5,7 +5,7 @@
 use ratatui::{Terminal, backend::TestBackend, style::Color};
 use soteria_core::theme::SoteriaPaletteId;
 use soteria_providers::ReasoningSupportStatus;
-use soteria_security::trust::TrustMode;
+use soteria_security::trust::{PermissionMode, TrustMode};
 use soteria_tui::{
     AppStateSnapshot, ComposerState, FocusTarget, HitRegions, ModalState, RatatuiTheme,
     TranscriptHit, TranscriptItem, render_app,
@@ -20,6 +20,7 @@ fn base_state(palette: SoteriaPaletteId) -> AppStateSnapshot {
         theme: RatatuiTheme::from_palette(palette, false),
         force_read_only: false,
         trust_mode: TrustMode::Trusted,
+        permission_mode: PermissionMode::Ask,
         workspace_name: "demo-ws".into(),
         cwd_display: "/tmp/demo-ws".into(),
         branch: Some("main".into()),

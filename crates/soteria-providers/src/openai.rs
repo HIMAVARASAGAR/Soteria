@@ -1,11 +1,9 @@
-//! OpenAI / OpenAI-compatible SSE streaming adapter (`reqwest` + normalized chunks).
-
-use crate::error_classify::{classify_http_failure, classify_network_error, compute_retry_delay};
-use crate::sanitize::{ThinkTagFilter, normalize_tool_arguments};
-use crate::sse::{SseLineBuffer, next_chunk_with_timeout};
+//! Chat Completions request conversion and per-stream state.
+use crate::sanitize::{ThinkFilterOutput, ThinkTagFilter};
+use crate::sse::{self, Decoder, PendingCall};
 use crate::types::{
     ProviderAdapter, ProviderChatRequest, ProviderError, ProviderKind, ProviderMessage,
-    ResolvedProviderConfig, StreamChunk, TokenUsage, ToolCallItem,
+    ResolvedProviderConfig, StreamChunk, TokenUsage,
 };
 use async_trait::async_trait;
 use serde_json::{Value, json};
@@ -58,129 +56,189 @@ impl OpenAiCompatibleAdapter {
     }
 
     fn build_payload(&self, req: &ProviderChatRequest) -> Value {
-        let messages: Vec<Value> = req
-            .messages
-            .iter()
-            .map(|m| match m {
-                ProviderMessage::System { content } => {
-                    json!({ "role": "system", "content": content })
-                }
-                ProviderMessage::User { content } => {
-                    json!({ "role": "user", "content": content })
-                }
-                ProviderMessage::UserMultimodal {
-                    content,
-                    images,
-                    put_text_last,
-                } => {
-                    let mut parts: Vec<Value> = Vec::new();
-                    if !*put_text_last {
-                        parts.push(json!({ "type": "text", "text": content }));
-                    }
-                    for img in images {
-                        let detail = img.detail.as_deref().unwrap_or("high");
-                        parts.push(json!({
-                            "type": "image_url",
-                            "image_url": {
-                                "url": format!("data:{};base64,{}", img.media_type, img.base64_data),
-                                "detail": detail,
-                            }
-                        }));
-                    }
-                    if *put_text_last {
-                        parts.push(json!({ "type": "text", "text": content }));
-                    }
-                    json!({ "role": "user", "content": parts })
-                }
-                ProviderMessage::Assistant {
-                    content,
-                    tool_calls,
-                } => {
-                    let mut obj = serde_json::Map::new();
-                    obj.insert("role".into(), json!("assistant"));
-                    if let Some(c) = content {
-                        obj.insert("content".into(), json!(c));
-                    } else {
-                        obj.insert("content".into(), Value::Null);
-                    }
-                    if !tool_calls.is_empty() {
-                        let tcs: Vec<Value> = tool_calls
-                            .iter()
-                            .map(|tc| {
-                                json!({
-                                    "id": tc.id,
-                                    "type": "function",
-                                    "function": {
-                                        "name": tc.name,
-                                        "arguments": tc.arguments.to_string(),
-                                    }
-                                })
-                            })
-                            .collect();
-                        obj.insert("tool_calls".into(), Value::Array(tcs));
-                    }
-                    Value::Object(obj)
-                }
-                ProviderMessage::Tool {
-                    tool_call_id,
-                    content,
-                    ..
-                } => json!({
-                    "role": "tool",
-                    "tool_call_id": tool_call_id,
-                    "content": content,
-                }),
-            })
-            .collect();
-
-        let mut payload = json!({
-            "model": req.model,
-            "messages": messages,
-            "stream": true,
-            "stream_options": { "include_usage": true },
-        });
-
+        let mut body = json!({"model":req.model,"messages":req.messages.iter().map(chat_turn).collect::<Vec<_>>(),
+            "stream":true,"stream_options":{"include_usage":true}});
         if !req.tools.is_empty() {
-            let tools: Vec<Value> = req
-                .tools
-                .iter()
-                .map(|t| {
-                    json!({
-                        "type": "function",
-                        "function": {
-                            "name": t.name,
-                            "description": t.description,
-                            "parameters": t.parameters,
-                        }
-                    })
-                })
-                .collect();
-            payload["tools"] = Value::Array(tools);
+            body["tools"] = Value::Array(
+                req.tools
+                    .iter()
+                    .map(|spec| json!({"type":"function","function":spec}))
+                    .collect(),
+            );
         }
-        let controls = crate::ReasoningCapability::for_model_resolved(
+        let settings = crate::ReasoningCapability::for_model_resolved(
             self.kind(),
             self.endpoint(),
             &req.model,
             req.reasoning_override.unwrap_or_default(),
         );
-        controls.apply(req.reasoning, &mut payload);
-        if let Some(max_toks) = req.max_tokens {
-            let field = if controls.uses_max_completion_tokens() {
-                "max_completion_tokens"
-            } else {
-                "max_tokens"
+        settings.apply(req.reasoning, &mut body);
+        if let Some(max) = req.max_tokens {
+            let key = match settings.uses_max_completion_tokens() {
+                true => "max_completion_tokens",
+                false => "max_tokens",
             };
-            payload[field] = json!(max_toks);
+            body[key] = max.into();
         }
-        payload
+        body
+    }
+}
+
+fn chat_turn(message: &ProviderMessage) -> Value {
+    use ProviderMessage::*;
+    match message {
+        Tool {
+            tool_call_id,
+            content,
+            ..
+        } => json!({"role":"tool","tool_call_id":tool_call_id,"content":content}),
+        System { content } => json!({"role":"system","content":content}),
+        User { content } => json!({"role":"user","content":content}),
+        Assistant {
+            content,
+            tool_calls,
+        } => {
+            let mut row = json!({"role":"assistant","content":content});
+            if !tool_calls.is_empty() {
+                row["tool_calls"]=Value::Array(tool_calls.iter().map(|call|json!({
+                    "id":call.id,"type":"function","function":{"name":call.name,"arguments":call.arguments.to_string()}
+                })).collect());
+            }
+            row
+        }
+        UserMultimodal {
+            content,
+            images,
+            put_text_last,
+        } => {
+            let mut items:Vec<_>=images.iter().map(|image|{
+                let data=format!("data:{};base64,{}",image.media_type,image.base64_data);
+                json!({"type":"image_url","image_url":{"url":data,"detail":image.detail.as_deref().unwrap_or("high")}})
+            }).collect();
+            let pos = if *put_text_last { items.len() } else { 0 };
+            items.insert(pos, json!({"type":"text","text":content}));
+            json!({"role":"user","content":items})
+        }
+    }
+}
+
+fn metering(packet: &Value) -> Option<StreamChunk> {
+    let usage = packet
+        .get("usage")
+        .or_else(|| packet.pointer("/x_groq/usage"))?;
+    let read = |primary: &str, alias: &str| usage.get(primary).unwrap_or(&usage[alias]);
+    let count = |v: &Value| v.as_u64().unwrap_or_default();
+    let input_tokens = count(read("prompt_tokens", "input_tokens"));
+    let output_tokens = count(read("completion_tokens", "output_tokens"));
+    let details = read("prompt_tokens_details", "input_tokens_details");
+    (input_tokens != 0 || output_tokens != 0).then(|| {
+        StreamChunk::Usage(TokenUsage {
+            input_tokens,
+            output_tokens,
+            cache_read_input_tokens: count(&details["cached_tokens"]),
+            ..Default::default()
+        })
+    })
+}
+
+fn separated(parts: ThinkFilterOutput, out: &mut Vec<StreamChunk>) {
+    if !parts.thinking.is_empty() {
+        out.push(StreamChunk::ThinkingDelta(parts.thinking))
+    }
+    if !parts.visible.is_empty() {
+        out.push(StreamChunk::TextDelta(parts.visible))
     }
 }
 
 #[derive(Default)]
-struct PartialToolCall {
-    id: String,
-    name: String,
-    arguments_buf: String,
+struct Responses {
+    url: String,
+    calls: BTreeMap<usize, PendingCall>,
+    tags: ThinkTagFilter,
+    finish: Option<String>,
+}
+
+impl Responses {
+    fn fragment(&mut self, part: &Value) -> Option<StreamChunk> {
+        let index = part["index"].as_u64().unwrap_or_default() as usize;
+        let pending = self.calls.entry(index).or_default();
+        let new_id = part["id"].as_str();
+        if let Some(id) = new_id {
+            pending.id = id.into();
+        }
+        let function = &part["function"];
+        let suffix = function["name"].as_str().unwrap_or_default();
+        pending.name.push_str(suffix);
+        let fragment = function["arguments"].as_str().filter(|s| !s.is_empty())?;
+        pending.arguments.push_str(fragment);
+        let current = if suffix.is_empty() {
+            pending.name.as_str()
+        } else {
+            suffix
+        };
+        Some(StreamChunk::ToolInputDelta {
+            index,
+            id: new_id
+                .or_else(|| (!pending.id.is_empty()).then_some(pending.id.as_str()))
+                .map(str::to_owned),
+            name: (!current.is_empty()).then(|| current.to_owned()),
+            delta: fragment.into(),
+        })
+    }
+}
+
+impl Decoder for Responses {
+    const STOP_AT_DONE: bool = true;
+    fn event(&mut self, v: Value, out: &mut Vec<StreamChunk>) -> Result<(), ProviderError> {
+        if !v["error"].is_null() {
+            let status = v["error"]["code"]
+                .as_u64()
+                .and_then(|n| n.try_into().ok())
+                .unwrap_or(502);
+            let failure = crate::classify_http_failure(status, &v.to_string(), &self.url, None);
+            return Err(ProviderError::from_classified(failure));
+        }
+        out.extend(metering(&v));
+        let choice = &v["choices"][0];
+        if let Some(stop) = choice["finish_reason"].as_str() {
+            self.finish = Some(stop.into());
+        }
+        let delta = &choice["delta"];
+        let direct = ["reasoning_content", "reasoning", "reasoning_text"]
+            .into_iter()
+            .map(|key| &delta[key]);
+        let details = delta["reasoning_details"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|d| d.get("text").unwrap_or(&d["summary"]));
+        out.extend(
+            direct
+                .chain(details)
+                .filter_map(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(|s| StreamChunk::ThinkingDelta(s.into())),
+        );
+        if let Some(text) = delta["content"].as_str().filter(|s| !s.is_empty()) {
+            separated(self.tags.feed(text), out);
+        }
+        for item in delta["tool_calls"].as_array().into_iter().flatten() {
+            out.extend(self.fragment(item));
+        }
+        Ok(())
+    }
+    fn finish(mut self) -> Vec<StreamChunk> {
+        let mut out = Vec::new();
+        separated(self.tags.flush(), &mut out);
+        for pending in self.calls.into_values() {
+            let fallback = format!("call_{}", pending.name);
+            out.push(pending.complete(fallback));
+        }
+        out.push(StreamChunk::Done {
+            finish_reason: self.finish.unwrap_or_else(|| "stop".into()),
+        });
+        out
+    }
 }
 
 #[async_trait]
@@ -226,293 +284,51 @@ impl ProviderAdapter for OpenAiCompatibleAdapter {
         let url = format!("{}/chat/completions", self.base_url);
         let payload = self.build_payload(&req);
 
-        let mut response_opt = None;
-        for attempt in 0..=self.max_retries {
-            if cancel.is_cancelled() {
-                return Err(ProviderError::Cancelled);
+        let response = sse::connect(&url, self.max_retries, &cancel, || {
+            let request = self.client.post(&url).json(&payload);
+            match &self.api_key {
+                Some(key) => request.bearer_auth(key),
+                None => request,
             }
-
-            let mut builder = self.client.post(&url).json(&payload);
-            if let Some(key) = &self.api_key {
-                builder = builder.bearer_auth(key);
-            }
-
-            let sent = tokio::select! {
-                _ = cancel.cancelled() => return Err(ProviderError::Cancelled),
-                res = builder.send() => res,
-            };
-
-            let resp = match sent {
-                Ok(r) => r,
-                Err(e) => {
-                    let cls = classify_network_error(&e, &url);
-                    if cls.retryable && attempt < self.max_retries {
-                        let delay = compute_retry_delay(attempt, None, 30_000);
-                        tokio::select! {
-                            _ = cancel.cancelled() => return Err(ProviderError::Cancelled),
-                            _ = tokio::time::sleep(delay) => {}
-                        }
-                        continue;
-                    }
-                    return Err(ProviderError::from_classified(cls));
-                }
-            };
-
-            let status = resp.status();
-            if status.is_success() {
-                response_opt = Some(resp);
-                break;
-            }
-
-            let code = status.as_u16();
-            let headers = resp.headers().clone();
-            let text = resp.text().await.unwrap_or_default();
-            let cls = classify_http_failure(code, &text, &url, Some(&headers));
-            if cls.retryable && attempt < self.max_retries {
-                let delay = compute_retry_delay(attempt, cls.retry_after, 30_000);
-                tokio::select! {
-                    _ = cancel.cancelled() => return Err(ProviderError::Cancelled),
-                    _ = tokio::time::sleep(delay) => {}
-                }
-                continue;
-            }
-            return Err(ProviderError::from_classified(cls));
-        }
-
-        let mut response = response_opt.expect("success response");
-        let mut line_buf = SseLineBuffer::new();
-        let mut tool_acc: BTreeMap<usize, PartialToolCall> = BTreeMap::new();
-        let mut think_filter = ThinkTagFilter::new();
-        let mut saw_done = false;
-        let mut finish_reason = String::from("stop");
-
-        let process_line = async |line: &str,
-                                  tool_acc: &mut BTreeMap<usize, PartialToolCall>,
-                                  think_filter: &mut ThinkTagFilter,
-                                  saw_done: &mut bool,
-                                  finish_reason: &mut String|
-               -> Result<(), ProviderError> {
-            let Some(data) = line.strip_prefix("data:") else {
-                return Ok(());
-            };
-            let trimmed = data.trim();
-            if trimmed == "[DONE]" {
-                *saw_done = true;
-                return Ok(());
-            }
-            if trimmed.is_empty() {
-                return Ok(());
-            }
-            let val: Value = serde_json::from_str(trimmed)
-                .map_err(|e| ProviderError::Protocol(format!("{e}: {trimmed}")))?;
-
-            if let Some(err_obj) = val.get("error").filter(|v| !v.is_null()) {
-                let code = err_obj
-                    .get("code")
-                    .and_then(|v| v.as_u64())
-                    .and_then(|c| u16::try_from(c).ok())
-                    .unwrap_or(502);
-                let body = val.to_string();
-                return Err(ProviderError::from_classified(classify_http_failure(
-                    code, &body, &url, None,
-                )));
-            }
-
-            if let Some(usage) = val
-                .get("usage")
-                .or_else(|| val.get("x_groq").and_then(|g| g.get("usage")))
-                .filter(|u| !u.is_null())
-            {
-                let in_tok = usage
-                    .get("prompt_tokens")
-                    .or_else(|| usage.get("input_tokens"))
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(0);
-                let out_tok = usage
-                    .get("completion_tokens")
-                    .or_else(|| usage.get("output_tokens"))
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(0);
-                let cached = usage
-                    .get("prompt_tokens_details")
-                    .or_else(|| usage.get("input_tokens_details"))
-                    .and_then(|d| d.get("cached_tokens"))
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(0);
-                if in_tok > 0 || out_tok > 0 {
-                    let u = TokenUsage {
-                        input_tokens: in_tok,
-                        output_tokens: out_tok,
-                        cache_read_input_tokens: cached,
-                        cache_creation_input_tokens: 0,
-                    };
-                    let _ = tx.send(StreamChunk::Usage(u)).await;
-                }
-            }
-
-            if let Some(choices) = val.get("choices").and_then(|c| c.as_array())
-                && let Some(choice) = choices.first()
-            {
-                if let Some(fr) = choice.get("finish_reason").and_then(|f| f.as_str()) {
-                    *finish_reason = fr.to_string();
-                }
-                if let Some(delta) = choice.get("delta") {
-                    for key in ["reasoning_content", "reasoning", "reasoning_text"] {
-                        if let Some(r) = delta
-                            .get(key)
-                            .and_then(|v| v.as_str())
-                            .filter(|s| !s.is_empty())
-                        {
-                            let _ = tx.send(StreamChunk::ThinkingDelta(r.to_string())).await;
-                        }
-                    }
-                    if let Some(details) = delta.get("reasoning_details").and_then(|v| v.as_array())
-                    {
-                        for d in details {
-                            if let Some(txt) = d
-                                .get("text")
-                                .or_else(|| d.get("summary"))
-                                .and_then(|v| v.as_str())
-                                .filter(|s| !s.is_empty())
-                            {
-                                let _ = tx.send(StreamChunk::ThinkingDelta(txt.to_string())).await;
-                            }
-                        }
-                    }
-                    if let Some(c) = delta
-                        .get("content")
-                        .and_then(|v| v.as_str())
-                        .filter(|s| !s.is_empty())
-                    {
-                        let separated = think_filter.feed(c);
-                        if !separated.thinking.is_empty() {
-                            let _ = tx
-                                .send(StreamChunk::ThinkingDelta(separated.thinking))
-                                .await;
-                        }
-                        if !separated.visible.is_empty() {
-                            let _ = tx.send(StreamChunk::TextDelta(separated.visible)).await;
-                        }
-                    }
-                    if let Some(tcs) = delta.get("tool_calls").and_then(|v| v.as_array()) {
-                        for tc in tcs {
-                            let idx =
-                                tc.get("index").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
-                            let entry = tool_acc.entry(idx).or_default();
-                            let id_delta = tc.get("id").and_then(|v| v.as_str()).map(str::to_owned);
-                            if let Some(ref id) = id_delta {
-                                entry.id = id.clone();
-                            }
-                            let mut name_delta = None;
-                            let mut arg_delta = None;
-                            if let Some(func) = tc.get("function") {
-                                if let Some(n) = func.get("name").and_then(|v| v.as_str()) {
-                                    entry.name.push_str(n);
-                                    if !n.is_empty() {
-                                        name_delta = Some(n.to_string());
-                                    }
-                                }
-                                if let Some(args) = func.get("arguments").and_then(|v| v.as_str()) {
-                                    entry.arguments_buf.push_str(args);
-                                    if !args.is_empty() {
-                                        arg_delta = Some(args.to_string());
-                                    }
-                                }
-                            }
-                            if let Some(delta_str) = arg_delta {
-                                let _ = tx
-                                    .send(StreamChunk::ToolInputDelta {
-                                        index: idx,
-                                        id: id_delta.or_else(|| {
-                                            if entry.id.is_empty() {
-                                                None
-                                            } else {
-                                                Some(entry.id.clone())
-                                            }
-                                        }),
-                                        name: name_delta.or_else(|| {
-                                            if entry.name.is_empty() {
-                                                None
-                                            } else {
-                                                Some(entry.name.clone())
-                                            }
-                                        }),
-                                        delta: delta_str,
-                                    })
-                                    .await;
-                            }
-                        }
-                    }
-                }
-            }
-            Ok(())
-        };
-
-        loop {
-            let next_bytes = next_chunk_with_timeout(&mut response, &cancel).await?;
-            match next_bytes {
-                None => {
-                    if let Some(tail_line) = line_buf.flush_tail() {
-                        process_line(
-                            &tail_line,
-                            &mut tool_acc,
-                            &mut think_filter,
-                            &mut saw_done,
-                            &mut finish_reason,
-                        )
-                        .await?;
-                    }
-                    break;
-                }
-                Some(bytes) => {
-                    for line in line_buf.push_bytes(&bytes) {
-                        process_line(
-                            &line,
-                            &mut tool_acc,
-                            &mut think_filter,
-                            &mut saw_done,
-                            &mut finish_reason,
-                        )
-                        .await?;
-                        if saw_done {
-                            break;
-                        }
-                    }
-                    if saw_done {
-                        break;
-                    }
-                }
-            }
-        }
-
-        let tail = think_filter.flush();
-        if !tail.thinking.is_empty() {
-            let _ = tx.send(StreamChunk::ThinkingDelta(tail.thinking)).await;
-        }
-        if !tail.visible.is_empty() {
-            let _ = tx.send(StreamChunk::TextDelta(tail.visible)).await;
-        }
-
-        for (_, tc) in tool_acc {
-            let parsed_args = normalize_tool_arguments(&tc.name, &tc.arguments_buf);
-            let _ = tx
-                .send(StreamChunk::ToolCall(ToolCallItem {
-                    id: if tc.id.is_empty() {
-                        format!("call_{}", tc.name)
-                    } else {
-                        tc.id
-                    },
-                    name: tc.name,
-                    arguments: parsed_args,
-                }))
-                .await;
-        }
-
-        let _ = tx.send(StreamChunk::Done { finish_reason }).await;
-        Ok(())
+        })
+        .await?;
+        sse::receive(
+            response,
+            &cancel,
+            tx,
+            Responses {
+                url,
+                ..Default::default()
+            },
+        )
+        .await
     }
 }
 
+#[cfg(test)]
+mod stream_tests {
+    use super::*;
+    #[test]
+    fn ordered_calls_and_usage_aliases() {
+        let mut stream = Responses::default();
+        let mut events = vec![];
+        for part in [
+            json!({"index":3,"function":{"name":"Re","arguments":"{"}}),
+            json!({"index":1,"id":"x","function":{"name":"Ping"}}),
+            json!({"index":3,"function":{"name":"ad","arguments":"}"}}),
+        ] {
+            events.extend(stream.fragment(&part));
+        }
+        assert!(matches!(&events[1],StreamChunk::ToolInputDelta{name:Some(n),..} if n=="ad"));
+        assert!(
+            matches!(&stream.finish()[..],[StreamChunk::ToolCall(a),StreamChunk::ToolCall(b),StreamChunk::Done{..}] if a.id=="x" && b.id=="call_Read" && b.arguments==json!({}))
+        );
+        let mut v = json!({"x_groq":{"usage":{"input_tokens":4}}});
+        assert!(matches!(metering(&v),Some(StreamChunk::Usage(u)) if u.input_tokens==4));
+        v["usage"] = Value::Null;
+        assert!(metering(&v).is_none());
+    }
+}
 #[cfg(test)]
 mod reasoning_contract {
     use super::*;

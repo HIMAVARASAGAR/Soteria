@@ -1,8 +1,7 @@
 Soteria native distribution
 
-PolyForm-Noncommercial-1.0.0 applies only to Soteria-owned Rust code.
-The root LICENSE contains the terms. No change to earlier licenses is
-intended. Third-party works retain their own terms and attribution.
+See LICENSE for MIT scope and THIRD_PARTY_NOTICES.md for component terms.
+Earlier grants remain unaffected.
 
 The Agent-S subsystem is a modified Rust implementation of Simular AI's
 Agent-S. See licenses/Agent-S-NOTICE.txt and licenses/Agent-S-Apache-2.0.txt

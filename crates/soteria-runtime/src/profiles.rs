@@ -394,23 +394,32 @@ pub fn select(session: &RuntimeSession, p: &ProviderProfile) -> Result<(), Strin
     })
 }
 
+fn normalize_form(form: &mut ProviderProfile) -> Result<(), String> {
+    let label = form.name.trim();
+    if !(1..=128).contains(&label.len()) || label.contains(char::is_control) {
+        return Err("Enter a profile name of 1–128 bytes.".into());
+    }
+    form.name = label.to_owned();
+    form.endpoint = endpoint(form.endpoint.trim())?;
+    form.model = form.model.trim().to_owned();
+    Ok(())
+}
+
 pub fn save(
     session: &RuntimeSession,
     mut p: ProviderProfile,
     key: Option<&str>,
 ) -> Result<(), String> {
-    p.name = p.name.trim().into();
-    if p.name.is_empty() || p.name.len() > 128 || p.name.chars().any(char::is_control) {
-        return Err("Enter a profile name of 1–128 bytes.".into());
-    }
-    p.endpoint = endpoint(p.endpoint.trim())?;
-    p.model = p.model.trim().into();
+    normalize_form(&mut p)?;
     let db = session.storage();
     cleanup_credentials(db)?;
-    let key = key.map(str::trim).filter(|v| !v.is_empty());
-    if key.is_some_and(|v| v.chars().any(char::is_control)) {
-        return Err("API key cannot contain control characters.".into());
-    }
+    let key = match key.unwrap_or_default().trim() {
+        "" => None,
+        secret if secret.contains(char::is_control) => {
+            return Err("API key cannot contain control characters.".into());
+        }
+        secret => Some(secret),
+    };
     if key.is_some() {
         p.credential = Uuid::new_v4().to_string();
     }

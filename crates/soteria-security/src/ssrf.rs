@@ -74,93 +74,139 @@ pub fn validate_public_http_url(
     if parsed.scheme() != "http" && parsed.scheme() != "https" {
         return Err(format!("Unsupported URL scheme: {}", parsed.scheme()));
     }
-    if !parsed.username().is_empty() || parsed.password().is_some() {
-        return Err("Embedded credentials in URL are prohibited".to_string());
+    match (parsed.username(), parsed.password()) {
+        ("", None) => {}
+        _ => return Err("Remove the username and password from the destination URL.".into()),
     }
+    let host = normalized_host(&parsed)?;
+    if options.allow_private_or_loopback || is_host_explicitly_allowed(&host, options) {
+        return Ok(parsed);
+    }
+    let local = host == "localhost"
+        || [".internal", ".local", ".localhost"]
+            .iter()
+            .any(|suffix| host.ends_with(suffix));
+    if local {
+        return Err(format!(
+            "Local/internal hostname \"{host}\" blocked by SSRF policy"
+        ));
+    }
+    match host.parse::<IpAddr>() {
+        Ok(ip) if is_strict_blocked_ip(ip) => Err(format!(
+            "Private, loopback, or metadata IP \"{host}\" blocked by SSRF policy"
+        )),
+        Err(_) if !host.contains('.') => Err(format!(
+            "Single-label hostname \"{host}\" blocked by SSRF policy"
+        )),
+        _ => Ok(parsed),
+    }
+}
 
-    let hostname = parsed
-        .host_str()
-        .map(|h| {
-            h.trim_start_matches('[')
+fn normalized_host(url: &Url) -> Result<String, String> {
+    url.host_str()
+        .map(|s| {
+            s.trim_start_matches('[')
                 .trim_end_matches(']')
                 .to_ascii_lowercase()
         })
-        .unwrap_or_default();
-    if hostname.is_empty() {
-        return Err("Missing hostname".to_string());
-    }
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "Missing hostname".into())
+}
 
-    let explicitly_allowed = is_host_explicitly_allowed(&hostname, options);
-    if !options.allow_private_or_loopback && !explicitly_allowed {
-        if hostname == "localhost"
-            || hostname.ends_with(".localhost")
-            || hostname.ends_with(".local")
-            || hostname.ends_with(".internal")
+pub use resolution::checked_endpoint as validate_public_http_url_with_dns;
+
+mod resolution {
+    use super::{
+        IpAddr, SsrfValidationOptions, Url, is_strict_blocked_ip, validate_public_http_url,
+    };
+    use std::net::SocketAddr;
+
+    fn check_answers(
+        host: &str,
+        answers: &[SocketAddr],
+        allow_private: bool,
+    ) -> Result<(), String> {
+        if answers.is_empty() {
+            return Err(format!("DNS returned no addresses for {host}"));
+        }
+        if !allow_private
+            && let Some(ip) = answers
+                .iter()
+                .map(SocketAddr::ip)
+                .find(|ip| is_strict_blocked_ip(*ip))
         {
             return Err(format!(
-                "Local/internal hostname \"{hostname}\" blocked by SSRF policy"
+                "DNS resolved host \"{host}\" to blocked private/loopback/metadata IP {ip}"
             ));
         }
-        if let Ok(ip) = hostname.parse::<IpAddr>() {
-            if is_strict_blocked_ip(ip) {
-                return Err(format!(
-                    "Private, loopback, or metadata IP \"{hostname}\" blocked by SSRF policy"
-                ));
+        Ok(())
+    }
+
+    /// Check numeric destinations and the entire resolved set, even for listed hosts.
+    pub async fn checked_endpoint(
+        raw_url: &str,
+        opts: &SsrfValidationOptions,
+    ) -> Result<(Url, Vec<SocketAddr>), String> {
+        let url = validate_public_http_url(raw_url, opts)?;
+        let host = url
+            .host_str()
+            .ok_or("URL missing host")?
+            .trim_matches(['[', ']']);
+        let port = url.port_or_known_default().ok_or("URL missing port")?;
+        let addresses = match host.parse::<IpAddr>() {
+            Ok(ip) if !opts.allow_private_or_loopback && is_strict_blocked_ip(ip) => {
+                return Err(format!("Blocked IP address: {ip}"));
             }
-        } else if !hostname.contains('.') {
-            return Err(format!(
-                "Single-label hostname \"{hostname}\" blocked by SSRF policy"
-            ));
-        }
+            Ok(ip) => vec![SocketAddr::new(ip, port)],
+            Err(_) => {
+                let resolved: Vec<_> = tokio::net::lookup_host((host, port))
+                    .await
+                    .map_err(|error| format!("DNS resolution failed for {host}: {error}"))?
+                    .collect();
+                check_answers(host, &resolved, opts.allow_private_or_loopback)?;
+                resolved
+            }
+        };
+        Ok((url, addresses))
     }
 
-    Ok(parsed)
-}
-
-/// Validates a URL statically AND resolves DNS to ensure no returned address falls into blocked private/loopback/metadata space.
-pub async fn validate_public_http_url_with_dns(
-    raw_url: &str,
-    opts: &SsrfValidationOptions,
-) -> Result<(Url, Vec<std::net::SocketAddr>), String> {
-    let parsed = validate_public_http_url(raw_url, opts)?;
-    let host = parsed
-        .host_str()
-        .ok_or_else(|| "URL missing host".to_string())?
-        .trim_matches(['[', ']']);
-    let port = parsed
-        .port_or_known_default()
-        .ok_or_else(|| "URL missing port".to_string())?;
-
-    if let Ok(ip) = host.parse::<IpAddr>() {
-        if !opts.allow_private_or_loopback && is_strict_blocked_ip(ip) {
-            return Err(format!("Blocked IP address: {ip}"));
-        }
-        return Ok((parsed.clone(), vec![std::net::SocketAddr::new(ip, port)]));
-    }
-
-    let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host, port))
-        .await
-        .map_err(|e| format!("DNS resolution failed for {host}: {e}"))?
-        .collect();
-
-    if addrs.is_empty() {
-        return Err(format!("DNS returned no addresses for {host}"));
-    }
-
-    if !opts.allow_private_or_loopback {
-        for addr in &addrs {
-            if is_strict_blocked_ip(addr.ip()) {
-                return Err(format!(
-                    "DNS resolved host \"{host}\" to blocked private/loopback/metadata IP {}",
-                    addr.ip()
-                ));
+    #[cfg(test)]
+    mod address_contract {
+        use super::super::validate_public_http_url_with_dns;
+        use super::*;
+        #[test]
+        fn rejects_empty_and_mixed_answers() {
+            let public = "8.8.8.8:443".parse().unwrap();
+            let local = "[::1]:443".parse().unwrap();
+            assert!(check_answers("test", &[], true).is_err());
+            assert!(check_answers("test", &[public], false).is_ok());
+            for pair in [[public, local], [local, public]] {
+                assert!(check_answers("test", &pair, false).is_err());
+                assert!(check_answers("test", &pair, true).is_ok());
             }
         }
+        #[tokio::test]
+        async fn listed_literal_still_requires_private_opt_in() {
+            let mut opts = SsrfValidationOptions {
+                allowed_hosts: vec!["127.0.0.1".into()],
+                ..Default::default()
+            };
+            let url = "https://127.0.0.1";
+            assert!(validate_public_http_url(url, &opts).is_ok());
+            assert!(validate_public_http_url_with_dns(url, &opts).await.is_err());
+            opts.allow_private_or_loopback = true;
+            assert_eq!(
+                validate_public_http_url_with_dns(url, &opts)
+                    .await
+                    .unwrap()
+                    .1[0]
+                    .port(),
+                443
+            );
+            assert!(validate_public_http_url("https://a:b@127.0.0.1", &opts).is_err());
+        }
     }
-
-    Ok((parsed, addrs))
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
