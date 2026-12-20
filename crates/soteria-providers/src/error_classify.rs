@@ -1,5 +1,4 @@
-//! Provider HTTP & network error classification and retry/backoff policy
-//! (`src/services/api/openaiErrorClassification.ts` & `src/services/api/withRetry.ts`).
+//! HTTP diagnostics, transport errors and retry timing.
 
 use reqwest::header::HeaderMap;
 use serde::{Deserialize, Serialize};
@@ -140,106 +139,134 @@ fn host_from_url(url: &str) -> Option<String> {
 }
 
 pub fn extract_error_message(body: &str, status: u16) -> String {
-    if let Ok(v) = serde_json::from_str::<serde_json::Value>(body)
-        && let Some(msg) = v
-            .get("error")
-            .and_then(|e| e.get("message").or(Some(e)))
-            .and_then(|m| m.as_str())
-            .or_else(|| v.get("message").and_then(|m| m.as_str()))
-        && !msg.trim().is_empty()
-    {
-        return msg.to_string();
+    if let Ok(value) = serde_json::from_str::<serde_json::Value>(body) {
+        let field = &value["error"];
+        let candidate = field
+            .get("message")
+            .unwrap_or(field)
+            .as_str()
+            .or_else(|| value["message"].as_str());
+        if let Some(text) = candidate.filter(|s| !s.trim().is_empty()) {
+            return text.into();
+        }
     }
-    let trimmed = body.trim();
-    if trimmed.is_empty() {
-        format!("HTTP {status}")
-    } else {
-        trimmed.chars().take(400).collect()
+    match body.trim() {
+        "" => format!("HTTP {status}"),
+        other => other.chars().take(400).collect(),
     }
 }
 
 pub fn parse_retry_after(headers: Option<&HeaderMap>) -> Option<Duration> {
-    let hdrs = headers?;
-    if let Some(raw) = hdrs.get("retry-after").and_then(|v| v.to_str().ok()) {
-        let trimmed = raw.trim();
-        if let Ok(secs) = trimmed.parse::<f64>()
-            && secs.is_finite()
-            && secs >= 0.0
-        {
-            return Some(Duration::from_secs_f64(secs.min(300.0)));
+    let headers = headers?;
+    let number = |key: &str| headers.get(key)?.to_str().ok().map(str::trim);
+    let seconds = number("retry-after")
+        .and_then(|v| v.parse::<f64>().ok())
+        .filter(|v| v.is_finite() && *v >= 0.);
+    let interval = match seconds {
+        Some(delay) => Duration::from_secs_f64(delay.min(300.)),
+        None => Duration::from_millis(number("retry-after-ms")?.parse::<u64>().ok()?.min(300000)),
+    };
+    Some(interval)
+}
+
+// Choose a category before constructing display and retry metadata. Within
+// each status the first matching policy wins, including ambiguous responses.
+fn category_for(status: u16, text: &str) -> FailureCategory {
+    use FailureCategory::*;
+    let any = |words: &[&str]| words.iter().any(|word| text.contains(word));
+    let overflow = || {
+        any(&[
+            "context length",
+            "context_length_exceeded",
+            "input length",
+            "maximum context",
+            "prompt is too long",
+            "too many tokens",
+        ])
+    };
+    let retired = || {
+        any(&["version", "snapshot", "model"])
+            && any(&[
+                "decommissioned",
+                "deprecated",
+                "end of life",
+                "no longer available",
+                "no longer supported",
+                "retired",
+                "shut down",
+            ])
+    };
+    let unavailable = || {
+        text.contains("model")
+            && any(&[
+                "unknown model",
+                "unavailable model",
+                "does not exist",
+                "not found",
+                "invalid model",
+            ])
+    };
+    let parameter = || {
+        any(&[
+            "unknown field",
+            "unsupported value",
+            "unsupported parameter",
+            "extra inputs are not permitted",
+            "unrecognized request argument",
+        ]) || text.contains("not supported")
+            && any(&[
+                "parameter",
+                "reasoning_effort",
+                "max_completion_tokens",
+                "stream_options",
+                "thinking",
+            ])
+    };
+    match status {
+        401 | 403 => AuthInvalid,
+        413 | 429 if any(&[" tpm ", "tokens per minute"]) && any(&["limit", "too large"]) => {
+            TokenRateLimit
         }
+        429 => RateLimited,
+        413 => {
+            if overflow() {
+                ContextOverflow
+            } else {
+                RequestTooLarge
+            }
+        }
+        400 | 404 | 410 if retired() => ModelRetired,
+        404 | 400 if unavailable() => ModelNotFound,
+        404 => EndpointNotFound,
+        400 | 500.. if overflow() => ContextOverflow,
+        400 if any(&[
+            "function call",
+            "function calling",
+            "tool_call",
+            "tool_calls",
+            "tool_result",
+            "tool_use",
+        ]) =>
+        {
+            ToolCallIncompatible
+        }
+        400 | 422 if parameter() => UnsupportedParameter,
+        400..
+            if any(&[
+                "<!doctype html",
+                "<html",
+                "invalid json",
+                "malformed",
+                "not valid json",
+                "unexpected token",
+            ]) =>
+        {
+            MalformedProviderResponse
+        }
+        500.. => ProviderUnavailable,
+        _ => Unknown,
     }
-    if let Some(raw_ms) = hdrs.get("retry-after-ms").and_then(|v| v.to_str().ok())
-        && let Ok(ms) = raw_ms.trim().parse::<u64>()
-    {
-        return Some(Duration::from_millis(ms.min(300_000)));
-    }
-    None
 }
-
-fn is_context_overflow(body_lower: &str) -> bool {
-    body_lower.contains("too many tokens")
-        || body_lower.contains("context length")
-        || body_lower.contains("maximum context")
-        || body_lower.contains("input length")
-        || body_lower.contains("prompt is too long")
-        || body_lower.contains("context_length_exceeded")
-}
-
-fn is_tool_incompat(body_lower: &str) -> bool {
-    body_lower.contains("tool_calls")
-        || body_lower.contains("tool_call")
-        || body_lower.contains("tool_use")
-        || body_lower.contains("tool_result")
-        || body_lower.contains("function calling")
-        || body_lower.contains("function call")
-}
-
-fn is_malformed(body_lower: &str) -> bool {
-    body_lower.contains("<!doctype html")
-        || body_lower.contains("<html")
-        || body_lower.contains("invalid json")
-        || body_lower.contains("malformed")
-        || body_lower.contains("unexpected token")
-        || body_lower.contains("not valid json")
-}
-
-fn is_model_retired(body_lower: &str) -> bool {
-    (body_lower.contains("retired")
-        || body_lower.contains("deprecated")
-        || body_lower.contains("decommissioned")
-        || body_lower.contains("shut down")
-        || body_lower.contains("end of life")
-        || body_lower.contains("no longer supported")
-        || body_lower.contains("no longer available"))
-        && (body_lower.contains("model")
-            || body_lower.contains("version")
-            || body_lower.contains("snapshot"))
-}
-
-fn is_model_not_found(body_lower: &str) -> bool {
-    body_lower.contains("model")
-        && (body_lower.contains("not found")
-            || body_lower.contains("does not exist")
-            || body_lower.contains("unknown model")
-            || body_lower.contains("unavailable model")
-            || body_lower.contains("invalid model"))
-}
-
-fn is_unsupported_param(body_lower: &str) -> bool {
-    body_lower.contains("unsupported parameter")
-        || body_lower.contains("unsupported value")
-        || body_lower.contains("unknown field")
-        || body_lower.contains("extra inputs are not permitted")
-        || body_lower.contains("unrecognized request argument")
-        || (body_lower.contains("not supported")
-            && (body_lower.contains("reasoning_effort")
-                || body_lower.contains("thinking")
-                || body_lower.contains("max_completion_tokens")
-                || body_lower.contains("stream_options")
-                || body_lower.contains("parameter")))
-}
-
 pub fn classify_network_error(err: &reqwest::Error, url: &str) -> ClassifiedFailure {
     let msg = err.to_string();
     let lower = msg.to_ascii_lowercase();
@@ -330,206 +357,92 @@ pub fn classify_http_failure(
         Some(format!("HTTP {status} from {url}: {raw_snippet}"))
     };
 
-    if status == 401 || status == 403 {
-        let expired = lower.contains("token expired")
-            || lower.contains("token has expired")
-            || lower.contains("token revoked");
-        return failure(
-            FailureCategory::AuthInvalid,
-            Some(status),
-            message,
-            Some(if expired {
-                "Sign in again to renew your OAuth access.".into()
-            } else {
-                "The provider rejected the credentials. Review the key in /provider.".into()
-            }),
-            false,
-            None,
-            raw_detail,
-        );
-    }
-
-    if (status == 413 || status == 429)
-        && (lower.contains("tokens per minute") || lower.contains(" tpm "))
-        && (lower.contains("too large") || lower.contains("limit"))
-    {
-        return failure(
-            FailureCategory::TokenRateLimit,
-            Some(status),
-            message,
-            Some(
-                "Request exceeds provider tokens-per-minute allowance. Reduce context or active skills."
-                    .into(),
-            ),
-            false,
-            retry_after,
-            raw_detail,
-        );
-    }
-
-    if status == 413 && !is_context_overflow(&lower) {
-        return failure(
-            FailureCategory::RequestTooLarge,
-            Some(status),
-            message,
-            Some("Provider request payload limit exceeded.".into()),
-            false,
-            None,
-            raw_detail,
-        );
-    }
-
-    if status == 429 {
-        let quota_zero =
-            lower.contains("limit: 0") || lower.contains("exceeded your current quota");
-        return failure(
-            FailureCategory::RateLimited,
-            Some(status),
-            message,
-            Some(if quota_zero {
-                "Quota exhausted on provider account.".into()
-            } else {
-                "Provider rate-limited the request. Retrying with backoff.".into()
-            }),
-            !quota_zero,
-            retry_after,
-            raw_detail,
-        );
-    }
-
-    if (status == 404 || status == 410 || status == 400) && is_model_retired(&lower) {
-        return failure(
-            FailureCategory::ModelRetired,
-            Some(status),
-            message,
-            Some("This model has been retired or deprecated by the provider. Select an active replacement model with /model.".into()),
-            false,
-            None,
-            raw_detail,
-        );
-    }
-
-    if (status == 404 || status == 400) && is_model_not_found(&lower) {
-        return failure(
-            FailureCategory::ModelNotFound,
-            Some(status),
-            message,
-            Some("Selected model is unavailable or not installed on this endpoint.".into()),
-            false,
-            None,
-            raw_detail,
-        );
-    }
-
-    if status == 404 {
-        let hint = match hostname {
-            Some(h) if !is_local => {
-                format!("HTTP 404 from {h}. Check the model and route in /provider.")
-            }
-            _ => "HTTP 404. Check the endpoint path in /provider. Some servers need a /v1 suffix."
-                .into(),
-        };
-        return failure(
-            FailureCategory::EndpointNotFound,
-            Some(status),
-            message,
-            Some(hint),
-            false,
-            None,
-            raw_detail,
-        );
-    }
-
-    if (status == 413 || status == 400 || status >= 500) && is_context_overflow(&lower) {
-        return failure(
-            FailureCategory::ContextOverflow,
-            Some(status),
-            message,
-            Some("Prompt context exceeded model limit. Compact history or reduce context.".into()),
-            false,
-            None,
-            raw_detail,
-        );
-    }
-
-    if status == 400 && is_tool_incompat(&lower) {
-        return failure(
-            FailureCategory::ToolCallIncompatible,
-            Some(status),
-            message,
-            Some(
-                "Provider rejected tool-calling schema; verify model supports function/tool calls."
-                    .into(),
-            ),
-            false,
-            None,
-            raw_detail,
-        );
-    }
-
-    if (status == 400 || status == 422) && is_unsupported_param(&lower) {
-        return failure(
-            FailureCategory::UnsupportedParameter,
-            Some(status),
-            message,
-            Some(
-                "Provider rejected a request parameter (e.g. reasoning or token setting). Reset controls or switch model.".into(),
-            ),
-            false,
-            None,
-            raw_detail,
-        );
-    }
-
-    if status >= 400 && is_malformed(&lower) {
-        return failure(
-            FailureCategory::MalformedProviderResponse,
-            Some(status),
-            message,
-            Some("Provider returned HTML or non-JSON where JSON was expected.".into()),
-            false,
-            None,
-            raw_detail,
-        );
-    }
-
-    if status >= 500 || status == 529 {
-        return failure(
-            FailureCategory::ProviderUnavailable,
-            Some(status),
-            message,
-            Some("Provider temporarily unavailable; transient retry applies.".into()),
-            true,
-            retry_after,
-            raw_detail,
-        );
-    }
-
+    use FailureCategory::*;
+    let category = category_for(status, &lower);
+    let exhausted = lower.contains("exceeded your current quota") || lower.contains("limit: 0");
+    let retryable = category == ProviderUnavailable || (category == RateLimited && !exhausted);
+    let delay = match category {
+        ProviderUnavailable | RateLimited | TokenRateLimit => retry_after,
+        _ => None,
+    };
+    let hint: String = match category {
+        AuthInvalid if ["token has expired","token expired","token revoked"]
+            .iter().any(|s| lower.contains(s)) => "Sign in again to renew your OAuth access.".into(),
+        AuthInvalid => "The provider rejected the credentials. Review the key in /provider.".into(),
+        EndpointNotFound => match hostname.filter(|_|!is_local) {
+            Some(host) => format!("HTTP 404 from {host}. Check the model and route in /provider."),
+            None => "HTTP 404. Check the endpoint path in /provider. Some servers need a /v1 suffix.".into()
+        },
+        RateLimited if exhausted => "Quota exhausted on provider account.".into(),
+        RateLimited => "Provider rate-limited the request. Retrying with backoff.".into(),
+        TokenRateLimit => "Request exceeds provider tokens-per-minute allowance. Reduce context or active skills.".into(),
+        RequestTooLarge => "Provider request payload limit exceeded.".into(),
+        ModelRetired => "This model has been retired or deprecated by the provider. Select an active replacement model with /model.".into(),
+        ModelNotFound => "Selected model is unavailable or not installed on this endpoint.".into(),
+        ContextOverflow => "Prompt context exceeded model limit. Compact history or reduce context.".into(),
+        ToolCallIncompatible => "Provider rejected tool-calling schema; verify model supports function/tool calls.".into(),
+        UnsupportedParameter => "Provider rejected a request parameter (e.g. reasoning or token setting). Reset controls or switch model.".into(),
+        MalformedProviderResponse => "Provider returned HTML or non-JSON where JSON was expected.".into(),
+        ProviderUnavailable => "Provider temporarily unavailable; transient retry applies.".into(),
+        _ => String::new()
+    };
     failure(
-        FailureCategory::Unknown,
+        category,
         Some(status),
         message,
-        None,
-        false,
-        None,
+        (!hint.is_empty()).then_some(hint),
+        retryable,
+        delay,
         raw_detail,
     )
 }
 
-/// Computes backoff delay in milliseconds honoring explicit Retry-After server directives.
 pub fn compute_retry_delay(
     attempt: u32,
     retry_after: Option<Duration>,
     max_delay_ms: u64,
 ) -> Duration {
-    if let Some(d) = retry_after {
-        return d.min(Duration::from_millis(max_delay_ms));
+    let cap = Duration::from_millis(max_delay_ms);
+    if let Some(server) = retry_after {
+        return server.min(cap);
     }
-    let exp = 500u64.saturating_mul(1u64 << attempt.min(10));
-    let capped = exp.min(max_delay_ms);
-    // Deterministic slight jitter (15%) based on attempt & nanos parity to avoid thundering herd.
-    let jitter_pct = (attempt as u64 * 7 + 3) % 15;
-    Duration::from_millis(capped + (capped * jitter_pct) / 100)
+    // The cap precedes the compatibility adjustment for locally computed delays.
+    let base = (500_u64 << attempt.min(10)).min(max_delay_ms);
+    let adjustment = (u64::from(attempt) * 7 + 3) % 15;
+    Duration::from_millis(base + base * adjustment / 100)
+}
+
+#[cfg(test)]
+mod policy_tests {
+    use super::*;
+    #[test]
+    fn ambiguous_responses_follow_status_specific_order() {
+        use FailureCategory::*;
+        for (code, text, want) in [
+            (401, "model retired", AuthInvalid),
+            (404, "model not found and retired", ModelRetired),
+            (400, "tool_calls context length", ContextOverflow),
+            (429, "limit: 0 tokens per minute", TokenRateLimit),
+            (503, "invalid json", MalformedProviderResponse),
+            (413, "unsupported parameter", RequestTooLarge),
+        ] {
+            assert_eq!(category_for(code, text), want);
+        }
+    }
+    #[test]
+    fn delay_falls_back_to_milliseconds() {
+        let mut headers = HeaderMap::new();
+        headers.insert("retry-after", "NaN".parse().unwrap());
+        headers.insert("retry-after-ms", "250".parse().unwrap());
+        assert_eq!(
+            parse_retry_after(Some(&headers)),
+            Some(Duration::from_millis(250))
+        );
+        assert_eq!(
+            compute_retry_delay(0, None, 100),
+            Duration::from_millis(103)
+        );
+    }
 }
 
 #[cfg(test)]

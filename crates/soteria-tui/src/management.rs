@@ -402,37 +402,27 @@ pub fn paste(state: &mut AppStateSnapshot, text: &str) {
     let ModalState::Management(modal) = &mut state.modal else {
         return;
     };
-    let Some((kind, buf)) = &mut modal.prompt else {
-        return;
-    };
-    match kind {
-        PromptKind::McpToken { .. }
-        | PromptKind::ConnectorToken { .. }
-        | PromptKind::SetupCustomEndpoint { .. }
-        | PromptKind::SetupCustomModel { .. }
-        | PromptKind::SetupReflectionModel => {
-            for ch in text.trim().chars().filter(|c| !c.is_control()) {
-                if buf.len() + ch.len_utf8() > 4096 {
-                    break;
-                }
-                buf.push(ch);
-            }
-        }
-        PromptKind::McpAdd
-        | PromptKind::PluginInstall
-        | PromptKind::ComputerUseRun
-        | PromptKind::TaskCreate => {
-            for ch in text
-                .replace(['\r', '\n'], " ")
-                .chars()
-                .filter(|c| !c.is_control())
-            {
-                if buf.len() + ch.len_utf8() > 4096 {
-                    break;
-                }
-                buf.push(ch);
-            }
-        }
+    modal.append_paste(text);
+}
+
+impl ManagementModal {
+    pub(crate) fn append_paste(&mut self, text: &str) {
+        let Some((kind, buf)) = &mut self.prompt else {
+            return;
+        };
+        use crate::app::FormInput::{Sentence, Trimmed};
+        let policy = match kind {
+            PromptKind::TaskCreate
+            | PromptKind::ComputerUseRun
+            | PromptKind::PluginInstall
+            | PromptKind::McpAdd => Sentence,
+            PromptKind::SetupReflectionModel
+            | PromptKind::SetupCustomModel { .. }
+            | PromptKind::SetupCustomEndpoint { .. }
+            | PromptKind::ConnectorToken { .. }
+            | PromptKind::McpToken { .. } => Trimmed,
+        };
+        policy.append(buf, text);
     }
 }
 
@@ -1075,6 +1065,7 @@ pub fn key(state: &mut AppStateSnapshot, session: &RuntimeSession, event: KeyEve
                 };
                 session.set_trust_mode(next);
                 state.trust_mode = next;
+                state.permission_mode = session.permission_mode();
                 modal.status = format!("Workspace trust switched to {next:?}.");
             }
         }

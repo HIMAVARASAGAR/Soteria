@@ -62,7 +62,7 @@ pub fn resolve_execution_tier(
             return TierResolution::Allowed {
                 tier: ExecutionTier::Container,
                 profile: ExecutionProfile::DisposableContainer,
-                note: "Executing inside ephemeral hardened container (--read-only --cap-drop=ALL)"
+                note: "The temporary container uses a read-only root filesystem and drops all capabilities."
                     .into(),
             };
         }
@@ -119,8 +119,8 @@ pub struct HardenedContainerConfig {
     pub pids_limit: u32,
 }
 
-/// Fail-closed hardened container argument builder:
-/// `--rm --init --read-only --cap-drop=ALL --security-opt=no-new-privileges:true --network=none`.
+/// Build a restricted launch with process and memory limits. Network access
+/// and mount permissions follow the explicit settings in the request.
 pub fn build_hardened_container_args(cfg: &HardenedContainerConfig) -> Result<Vec<String>, String> {
     if cfg.image.trim().is_empty() || BAD_IMAGE_CHARS_RE.is_match(&cfg.image) {
         return Err(format!("Invalid container image specifier: {}", cfg.image));

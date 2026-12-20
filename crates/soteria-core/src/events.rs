@@ -56,6 +56,12 @@ pub enum SemanticEvent {
         cwd: String,
         resumed: bool,
     },
+    #[serde(rename = "trust.decision_changed")]
+    TrustDecisionChanged {
+        trust_mode: String,
+        scope: String,
+        persistence: String,
+    },
     #[serde(rename = "scope.created")]
     ScopeCreated {
         investigation_id: String,
@@ -230,6 +236,8 @@ pub fn apply_semantic_event(state: &mut WorkbenchState, envelope: &SemanticEvent
                 state.started_at = Some(ts.clone());
             }
         }
+        // A session audit record must never restore privileges on replay.
+        SemanticEvent::TrustDecisionChanged { .. } => {}
         SemanticEvent::ScopeCreated {
             investigation_id,
             title,
@@ -724,6 +732,29 @@ pub enum RuntimeEvent {
 mod tests {
     use super::*;
     use crate::workbench::{ApprovalAuthority, ApprovalEffects};
+
+    #[test]
+    fn trust_record_round_trips_without_restoring_authority() {
+        let envelope = SemanticEventEnvelope {
+            seq: 1,
+            schema_version: SEMANTIC_EVENT_SCHEMA_VERSION,
+            timestamp: "2026-01-01T00:00:00Z".into(),
+            session_id: "local".into(),
+            event: SemanticEvent::TrustDecisionChanged {
+                trust_mode: "Trusted".into(),
+                scope: "FullAccess".into(),
+                persistence: "session".into(),
+            },
+        };
+        let wire = serde_json::to_value(&envelope).unwrap();
+        assert_eq!(wire["event"]["type"], "trust.decision_changed");
+        let restored: SemanticEventEnvelope = serde_json::from_value(wire).unwrap();
+        assert_eq!(restored, envelope);
+        assert_eq!(
+            replay_semantic_events("local", &[restored]),
+            WorkbenchState::new("local")
+        );
+    }
 
     #[test]
     fn replay_reconstructs_tool_and_approval_lifecycle_deterministically() {

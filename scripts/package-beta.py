@@ -77,9 +77,9 @@ def package(work):
     folder = work / NAME
     (folder / "bin").mkdir(parents=True)
     licenses = folder / "licenses"
-    for file in ["LICENSE", "THIRD_PARTY_NOTICES.txt", "release/README.md"]:
+    for file in ["LICENSE", "THIRD_PARTY_NOTICES.txt", "THIRD_PARTY_NOTICES.md", "release/README.md"]:
         shutil.copyfile(file, folder / Path(file).name)
-    for name in ["Cua-MIT", "Hybrid-Computer-Use-MIT", "OpenComputer-MIT", "legacy-NOTICE",
+    for name in ["PolyForm-Noncommercial-1.0.0", "Cua-MIT", "Hybrid-Computer-Use-MIT", "OpenComputer-MIT", "legacy-NOTICE",
                  "initial-NOTICE", "syntect/Base16", "syntect/CSharp", "syntect/InspiredGitHub.tmtheme",
                  "syntect/JavaScriptNext", "syntect/Packages", "syntect/Rust", "syntect/Solarized",
                  "syntect/YAML", "syntect/spacegray"]:

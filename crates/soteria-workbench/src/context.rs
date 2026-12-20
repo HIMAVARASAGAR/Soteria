@@ -1,6 +1,4 @@
-//! Model-aware Context Governor, strict category vs provider-measured separation,
-//! request size breakdown, and auto-compact circuit breaker
-//! (`src/utils/contextBudget.ts`, `src/utils/analyzeContext.ts`, `src/utils/requestSizeBreakdown.ts`, `src/services/compact/autoCompact.ts`).
+//! Input budget, usage accounting and compaction cooldown.
 
 use serde::{Deserialize, Serialize};
 use soteria_core::redaction::redact_secrets;
@@ -28,22 +26,22 @@ pub struct ContextBudget {
 }
 
 pub fn plan_context_budget(context_window: u64, requested_output: u64) -> ContextBudget {
-    let cw = context_window.max(1);
-    let output_reservation = requested_output
-        .min(COMPACTION_MAX_SUMMARY_TOKENS)
-        .min(cw / 4);
-    let input_budget = cw.saturating_sub(output_reservation);
-    let compaction_threshold = 1.max(input_budget.saturating_sub(13_000.min(input_budget / 10)));
-    let warning_threshold =
-        1.max(compaction_threshold.saturating_sub(20_000.min(compaction_threshold / 10)));
-    let blocking_threshold = 1.max(input_budget.saturating_sub(3_000.min(input_budget / 20)));
+    fn reserve(capacity: u64, divisor: u64, ceiling: u64) -> u64 {
+        let headroom = (capacity / divisor).min(ceiling);
+        (capacity - headroom).max(1)
+    }
+    let context_window = context_window.max(1);
+    let output_reservation =
+        (context_window / 4).min(requested_output.min(COMPACTION_MAX_SUMMARY_TOKENS));
+    let input_budget = context_window - output_reservation;
+    let compaction_threshold = reserve(input_budget, 10, 13000);
     ContextBudget {
-        context_window: cw,
-        output_reservation,
+        warning_threshold: reserve(compaction_threshold, 10, 20000),
+        blocking_threshold: reserve(input_budget, 20, 3000),
         input_budget,
         compaction_threshold,
-        warning_threshold,
-        blocking_threshold,
+        context_window,
+        output_reservation,
     }
 }
 
@@ -153,95 +151,49 @@ pub fn build_context_accounting_report_with_limits(
     limits: &ContextLimitsInput,
     provider_measured: Option<(u64, u64)>,
 ) -> ContextAccountingReport {
-    let base_cw = limits
+    let published = limits
         .published_max_input
         .or(limits.published_context_window)
         .unwrap_or_else(|| default_context_window_for_model(model));
-    let cw = limits
-        .user_context_cap
-        .map(|cap| base_cw.min(cap.max(1)))
-        .unwrap_or(base_cw);
-    let requested_out = limits
-        .published_max_output
-        .unwrap_or(4096)
-        .clamp(1024, COMPACTION_MAX_SUMMARY_TOKENS);
-    let budget = plan_context_budget(cw, requested_out);
-
-    let categories = vec![
-        ContextCategory {
-            name: "System prompt".into(),
-            tokens: demand.system_prompt_tokens,
-            is_deferred: false,
-        },
-        ContextCategory {
-            name: "System tools".into(),
-            tokens: demand.tool_schema_tokens,
-            is_deferred: false,
-        },
-        ContextCategory {
-            name: "MCP tools".into(),
-            tokens: demand.mcp_tool_schema_tokens,
-            is_deferred: false,
-        },
-        ContextCategory {
-            name: "Conversation history".into(),
-            tokens: demand.conversation_history_tokens,
-            is_deferred: false,
-        },
-        ContextCategory {
-            name: "Tool calls".into(),
-            tokens: demand.tool_call_tokens,
-            is_deferred: false,
-        },
-        ContextCategory {
-            name: "Tool results".into(),
-            tokens: demand.tool_result_tokens,
-            is_deferred: false,
-        },
-        ContextCategory {
-            name: "Attachments".into(),
-            tokens: demand.attachment_tokens,
-            is_deferred: false,
-        },
-        ContextCategory {
-            name: "Memory".into(),
-            tokens: demand.memory_tokens,
-            is_deferred: false,
-        },
-        ContextCategory {
-            name: "Agents".into(),
-            tokens: demand.agent_tokens,
-            is_deferred: false,
-        },
-        ContextCategory {
-            name: "Active skills".into(),
-            tokens: demand.skill_tokens,
-            is_deferred: false,
-        },
-        ContextCategory {
-            name: "Deferred MCP tools".into(),
-            tokens: demand.deferred_mcp_tokens,
-            is_deferred: true,
-        },
-        ContextCategory {
-            name: "Deferred system tools".into(),
-            tokens: demand.deferred_system_tool_tokens,
-            is_deferred: true,
-        },
+    let window = published.min(limits.user_context_cap.unwrap_or(u64::MAX).max(1));
+    let output = limits.published_max_output.unwrap_or(4096).max(1024);
+    let budget = plan_context_budget(window, output);
+    let sections = [
+        ("System prompt", demand.system_prompt_tokens, false),
+        ("System tools", demand.tool_schema_tokens, false),
+        ("MCP tools", demand.mcp_tool_schema_tokens, false),
+        (
+            "Conversation history",
+            demand.conversation_history_tokens,
+            false,
+        ),
+        ("Tool calls", demand.tool_call_tokens, false),
+        ("Tool results", demand.tool_result_tokens, false),
+        ("Attachments", demand.attachment_tokens, false),
+        ("Memory", demand.memory_tokens, false),
+        ("Agents", demand.agent_tokens, false),
+        ("Active skills", demand.skill_tokens, false),
+        ("Deferred MCP tools", demand.deferred_mcp_tokens, true),
+        (
+            "Deferred system tools",
+            demand.deferred_system_tool_tokens,
+            true,
+        ),
     ];
-
-    let estimated_total_tokens: u64 = categories
+    let estimated_total_tokens = sections
         .iter()
-        .filter(|c| !c.is_deferred)
-        .map(|c| c.tokens)
+        .filter_map(|&(_, n, deferred)| (!deferred).then_some(n))
         .sum();
-
-    let (provider_measured_input_tokens, provider_measured_output_tokens) = match provider_measured
-    {
-        Some((inp, out)) => (Some(inp), Some(out)),
-        None => (None, None),
-    };
-
+    let categories = sections
+        .into_iter()
+        .map(|(label, tokens, is_deferred)| ContextCategory {
+            name: label.into(),
+            tokens,
+            is_deferred,
+        })
+        .collect();
+    let (provider_measured_input_tokens, provider_measured_output_tokens) =
+        provider_measured.unzip();
     let governing_tokens = provider_measured_input_tokens.unwrap_or(estimated_total_tokens);
     ContextAccountingReport {
         model: model.to_string(),
@@ -328,7 +280,7 @@ fn sanitize_label(raw: &str) -> String {
     clean.chars().take(80).collect()
 }
 
-/// Circuit breaker preventing autocompact retry storms (`autoCompact.ts`).
+/// Track consecutive failures independently from the next allowed attempt.
 #[derive(Debug, Clone, Default)]
 pub struct AutoCompactCircuitBreaker {
     pub consecutive_failures: u32,
@@ -337,22 +289,20 @@ pub struct AutoCompactCircuitBreaker {
 
 impl AutoCompactCircuitBreaker {
     pub fn should_allow(&self, now_ms: u64) -> bool {
-        if self.consecutive_failures < MAX_CONSECUTIVE_AUTOCOMPACT_FAILURES {
-            return true;
-        }
-        self.next_retry_at_ms.is_some_and(|t| now_ms >= t)
+        self.consecutive_failures < MAX_CONSECUTIVE_AUTOCOMPACT_FAILURES
+            || matches!(self.next_retry_at_ms,Some(until) if until<=now_ms)
     }
 
     pub fn record_success(&mut self) {
-        self.consecutive_failures = 0;
-        self.next_retry_at_ms = None;
+        *self = Self::default();
     }
 
     pub fn record_failure(&mut self, now_ms: u64, cooldown_ms: u64) {
-        self.consecutive_failures = self.consecutive_failures.saturating_add(1);
-        if self.consecutive_failures >= MAX_CONSECUTIVE_AUTOCOMPACT_FAILURES {
-            self.next_retry_at_ms = Some(now_ms.saturating_add(cooldown_ms));
+        let next = self.consecutive_failures.saturating_add(1);
+        if next >= MAX_CONSECUTIVE_AUTOCOMPACT_FAILURES {
+            self.next_retry_at_ms = Some(cooldown_ms.saturating_add(now_ms));
         }
+        self.consecutive_failures = next;
     }
 }
 
@@ -474,5 +424,26 @@ mod tests {
         assert_eq!(report.budget.context_window, 1_048_576);
         assert_eq!(report.metadata_source, "models.dev (nvidia)");
         assert!(!report.should_warn);
+    }
+}
+
+#[cfg(test)]
+mod threshold_tests {
+    use super::*;
+    #[test]
+    fn tiny_window_and_saturated_cooldown() {
+        let budget = plan_context_budget(0, u64::MAX);
+        assert_eq!(
+            (budget.output_reservation, budget.blocking_threshold),
+            (0, 1)
+        );
+        let mut cb = AutoCompactCircuitBreaker::default();
+        for _ in 0..3 {
+            cb.record_failure(u64::MAX - 2, 5);
+        }
+        assert!(!cb.should_allow(u64::MAX - 1));
+        assert!(cb.should_allow(u64::MAX));
+        cb.record_success();
+        assert!(cb.should_allow(0));
     }
 }

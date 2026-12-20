@@ -5,7 +5,6 @@ use std::sync::LazyLock;
 
 static SECRET_PATTERNS: LazyLock<Vec<Regex>> = LazyLock::new(|| {
     vec![
-        Regex::new(r"sk-ant-[A-Za-z0-9\-_]{10,}").unwrap(),
         Regex::new(r"sk-(?:proj-|svcacct-)?[A-Za-z0-9\-_]{16,}").unwrap(),
         Regex::new(r"gh[pousr]_[A-Za-z0-9]{16,}").unwrap(),
         Regex::new(r"github_pat_[A-Za-z0-9_]{20,}").unwrap(),
@@ -24,9 +23,34 @@ pub fn sanitize_terminal_text(input: &str) -> String {
     ANSI_CONTROL_RE.replace_all(input, "").into_owned()
 }
 
+// Scan the vendor family first. Its shorter minimum takes precedence over
+// generic keys. Only ASCII payload bytes can enter the four-byte suffix.
+fn mask_vendor_keys(mut rest: &str) -> String {
+    const PREFIX: &str = "sk-ant-";
+    let mut result = String::with_capacity(rest.len());
+    while let Some((plain, tail)) = rest.split_once(PREFIX) {
+        result.push_str(plain);
+        let width = tail
+            .bytes()
+            .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+            .count();
+        if width < 10 {
+            result.push_str(PREFIX);
+            rest = tail;
+        } else {
+            result.push_str(&PREFIX[..4]);
+            result.push_str("***");
+            result.push_str(&tail[width - 4..width]);
+            rest = &tail[width..];
+        }
+    }
+    result.push_str(rest);
+    result
+}
+
 /// Masks known credential/token formats before writing to logs, UI, artifacts, or events.
 pub fn redact_secrets(input: &str) -> String {
-    let mut out = input.to_string();
+    let mut out = mask_vendor_keys(input);
     for (idx, pat) in SECRET_PATTERNS.iter().enumerate() {
         if idx == SECRET_PATTERNS.len() - 1 {
             out = pat.replace_all(&out, "${1}[REDACTED]").into_owned();
@@ -64,4 +88,15 @@ mod tests {
         assert!(!masked.contains("secret_token_12345"));
         assert!(masked.contains("Authorization: Bearer [REDACTED]"));
     }
+}
+
+#[test]
+fn vendor_key_threshold_is_ascii_only() {
+    let marker = "sk-ant-";
+    let short = format!("{marker}123456789λ");
+    assert_eq!(redact_secrets(&short), short);
+    assert_eq!(
+        redact_secrets(&format!("{marker}12345678_-λ")),
+        "sk-a***78_-λ"
+    );
 }

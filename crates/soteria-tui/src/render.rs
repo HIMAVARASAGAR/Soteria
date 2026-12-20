@@ -130,6 +130,7 @@ fn render_header(
         ModalState::ConfigDrawer { .. } => "Config",
         ModalState::DiffReview { .. } => "Diff Review",
         ModalState::EffortPicker { .. } => "Reasoning effort",
+        ModalState::PermissionsPicker { .. } => "Permissions",
         ModalState::Providers(_) => "Providers",
         ModalState::Management(m) => m.tab.title(),
         ModalState::ModelPicker(_) => "Models",
@@ -548,6 +549,7 @@ fn render_footer(
     let hints = match &state.modal {
         ModalState::TrustDialog { .. } => "Tab/←→ focus · Enter select · Esc cancel ",
         ModalState::Approval { .. } => "Tab/←→ choose · Enter confirm · Esc deny ",
+        ModalState::PermissionsPicker { .. } => "↑↓ choose · Enter apply · Esc close ",
         ModalState::ThemeStudio { .. } => "↑↓ preview · Enter save · Esc revert ",
         ModalState::ConfigDrawer { .. } => "/ filter · Esc clear/close ",
         ModalState::None => {
@@ -803,9 +805,15 @@ fn render_approval_modal(
         rows[0],
     );
 
-    let buttons = ["Deny", "Allow once", "Allow identical request"];
     let mut x_cursor = rows[1].x;
-    for (idx, label) in buttons.iter().take(req.choices.len()).enumerate() {
+    for (idx, choice) in req.choices.iter().enumerate() {
+        let label = match choice {
+            soteria_core::workbench::ApprovalChoice::Deny => "Deny",
+            soteria_core::workbench::ApprovalChoice::AllowOnce => "Allow once",
+            soteria_core::workbench::ApprovalChoice::AllowSession => "Allow for session",
+            soteria_core::workbench::ApprovalChoice::AllowPersistent => "Full access",
+            soteria_core::workbench::ApprovalChoice::EditScope => "Edit scope",
+        };
         let active = idx == selected_idx;
         let text = if active {
             format!(" › {label} ")

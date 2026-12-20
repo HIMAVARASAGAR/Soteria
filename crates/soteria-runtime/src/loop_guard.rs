@@ -22,12 +22,17 @@ pub enum LoopGuardDecision {
     },
 }
 
+#[derive(Debug, PartialEq, Eq, Hash)]
+enum Counter {
+    Operation(String, String),
+    File(String),
+    Streak(String),
+}
+
 #[derive(Debug, Default)]
 pub struct ToolFailureLoopGuard {
     limit: usize,
-    by_tool: HashMap<String, HashMap<String, usize>>,
-    by_file: HashMap<String, usize>,
-    consecutive: HashMap<String, usize>,
+    totals: HashMap<Counter, usize>,
 }
 
 pub struct StepToolOutcome<'a> {
@@ -37,51 +42,80 @@ pub struct StepToolOutcome<'a> {
     pub is_error: bool,
 }
 
-impl StepToolOutcome<'_> {
-    fn file(&self) -> Option<&str> {
-        let key = self
-            .arguments
-            .get("file_path")
-            .or_else(|| self.arguments.get("path"))?;
-        let value = key.as_str()?.trim();
-        (!value.is_empty()).then_some(value)
-    }
+fn target(args: &Value) -> Option<&str> {
+    ["file_path", "path"]
+        .into_iter()
+        .find_map(|key| args.get(key))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
 
-    fn failure(&self) -> Option<String> {
-        if !self.is_error {
-            return None;
-        }
-        let text = self.output.trim().to_ascii_lowercase();
-        let event = text.trim_matches(['[', ']']).trim();
-        let reason = event.strip_prefix("error:").unwrap_or(event).trim();
-        // These results describe user decisions, not retries of a failed operation.
-        if matches!(reason, "interrupted by user" | "user rejected tool use")
-            || [
-                "permission denied",
-                "request interrupted by user",
-                "tool blocked in read-only",
-            ]
-            .iter()
-            .any(|prefix| reason.starts_with(prefix))
+// Ignore policy and user decisions only for counting. Other errors retain
+// their original wrappers in the signature, even when they share a cause.
+fn fingerprint(output: &str) -> Option<String> {
+    let normalized = output.trim().to_ascii_lowercase();
+    let inner = normalized.trim_matches(&['[', ']'][..]).trim();
+    let decision = inner.strip_prefix("error:").map_or(inner, str::trim);
+    match decision {
+        "user rejected tool use" | "interrupted by user" => return None,
+        s if s.starts_with("request interrupted by user")
+            || s.starts_with("tool blocked in read-only")
+            || s.starts_with("permission denied") =>
         {
             return None;
         }
-        Some(
-            text.lines()
-                .next()
-                .unwrap_or("unknown_error")
-                .trim_end()
-                .chars()
-                .take(120)
-                .collect(),
-        )
+        _ => {}
     }
+    let line = normalized
+        .lines()
+        .next()
+        .unwrap_or("unknown_error")
+        .trim_end();
+    let end = line
+        .char_indices()
+        .nth(120)
+        .map_or(line.len(), |(offset, _)| offset);
+    Some(line[..end].to_owned())
 }
 
-fn reached(counts: &mut HashMap<String, usize>, key: &str, limit: usize) -> bool {
-    let total = counts.entry(key.to_owned()).or_default();
-    *total += 1;
-    *total >= limit
+#[derive(Default)]
+struct Progress<'a> {
+    tools: HashSet<&'a str>,
+    files: HashSet<&'a str>,
+}
+
+impl<'a> Progress<'a> {
+    fn in_batch(batch: &'a [StepToolOutcome<'_>]) -> Self {
+        let mut progress = Self::default();
+        for entry in batch {
+            if entry.is_error {
+                continue;
+            }
+            progress.tools.insert(entry.tool_name);
+            if [
+                "Edit",
+                "Write",
+                "MultiEdit",
+                "NotebookEdit",
+                "edit",
+                "write",
+            ]
+            .contains(&entry.tool_name)
+            {
+                progress.files.extend(target(entry.arguments));
+            }
+        }
+        progress
+    }
+
+    fn preserves(&self, key: &Counter) -> bool {
+        match key {
+            Counter::Operation(tool, _) => !self.tools.contains(tool.as_str()),
+            Counter::File(file) => !self.files.contains(file.as_str()),
+            Counter::Streak(_) => false,
+        }
+    }
 }
 
 impl ToolFailureLoopGuard {
@@ -113,67 +147,57 @@ impl ToolFailureLoopGuard {
         }
     }
 
+    fn count(&mut self, key: Counter) -> bool {
+        let n = self.totals.entry(key).or_insert(0);
+        *n += 1;
+        *n >= self.limit
+    }
+
     pub fn record_step(&mut self, outcomes: &[StepToolOutcome<'_>]) -> LoopGuardDecision {
         if self.limit == 0 {
             return LoopGuardDecision::Allow;
         }
-        // A parallel batch has no completion order. Apply all resets before counting.
-        let mut progress = false;
-        let mut changed = HashSet::new();
-        for item in outcomes.iter().filter(|o| !o.is_error) {
-            progress = true;
-            self.by_tool.remove(item.tool_name);
-            if matches!(
-                item.tool_name,
-                "Write" | "write" | "Edit" | "edit" | "MultiEdit" | "NotebookEdit"
-            ) && let Some(path) = item.file()
-            {
-                changed.insert(path);
-                self.by_file.remove(path);
-            }
-        }
-        if progress {
-            self.consecutive.clear();
+        let progress = Progress::in_batch(outcomes);
+        let stalled = progress.tools.is_empty();
+        if !stalled {
+            self.totals.retain(|key, _| progress.preserves(key));
         }
 
-        // Prefer a matching tool and error over a path, then a cross-tool error.
-        let mut file_hit = None;
-        let mut error_hit = None;
-        for item in outcomes {
-            let Some(reason) = item.failure() else {
+        // Delay lower-priority decisions while still recording subsequent failures.
+        let mut pending = None;
+        for failure in outcomes.iter().filter(|item| item.is_error) {
+            let Some(error) = fingerprint(failure.output) else {
                 continue;
             };
-            let tool = item.tool_name;
-            let errors = self.by_tool.entry(tool.to_owned()).or_default();
-            if reached(errors, &reason, self.limit) {
+            let name = failure.tool_name;
+            if self.count(Counter::Operation(name.into(), error.clone())) {
                 return self.stop(
                     LoopGuardKind::Signature,
-                    format!("Check the arguments for {tool} ({reason})."),
+                    format!("Check the arguments for {name} ({error})."),
                 );
             }
-            if let Some(path) = item.file()
-                && !changed.contains(path)
-                && reached(&mut self.by_file, path, self.limit)
+            if let Some(file) = target(failure.arguments)
+                && !progress.files.contains(file)
+                && self.count(Counter::File(file.into()))
+                && !matches!(pending, Some(Counter::File(_)))
             {
-                file_hit.get_or_insert(path);
+                pending = Some(Counter::File(file.into()));
             }
-            if !progress && reached(&mut self.consecutive, &reason, self.limit) {
-                error_hit.get_or_insert(reason);
+            if stalled && self.count(Counter::Streak(error.clone())) {
+                pending.get_or_insert(Counter::Streak(error));
             }
         }
-        if let Some(path) = file_hit {
-            return self.stop(
+        match pending {
+            Some(Counter::File(file)) => self.stop(
                 LoopGuardKind::Path,
-                format!("Review the target file `{path}`."),
-            );
-        }
-        if let Some(reason) = error_hit {
-            return self.stop(
+                format!("Review the target file `{file}`."),
+            ),
+            Some(Counter::Streak(error)) => self.stop(
                 LoopGuardKind::Category,
-                format!("The tools reported the same error ({reason})."),
-            );
+                format!("The tools reported the same error ({error})."),
+            ),
+            _ => LoopGuardDecision::Allow,
         }
-        LoopGuardDecision::Allow
     }
 }
 
@@ -320,6 +344,69 @@ mod tests {
                 guard.record_step(&[write, reset, cancelled]),
                 LoopGuardDecision::Allow
             );
+        }
+    }
+}
+
+#[cfg(test)]
+mod batch_regression {
+    use super::*;
+    use serde_json::json;
+    #[test]
+    fn first_signature_overrides_pending_file_and_category() {
+        let ctx = json!({"path":"x"});
+        let fail = |name| StepToolOutcome {
+            tool_name: name,
+            arguments: &ctx,
+            output: "same",
+            is_error: true,
+        };
+        let mut g = ToolFailureLoopGuard::with_threshold(2);
+        assert!(matches!(
+            g.record_step(&[fail("a"), fail("b"), fail("b")]),
+            LoopGuardDecision::Tripped {
+                kind: LoopGuardKind::Signature,
+                ..
+            }
+        ));
+        assert_eq!(
+            ToolFailureLoopGuard::default().record_step(&[fail("a"), fail("a")]),
+            LoopGuardDecision::Allow
+        );
+    }
+    #[test]
+    fn decisions_and_unicode_are_distinct() {
+        assert_eq!(fingerprint(" [ERROR: User rejected tool use] "), None);
+        assert_eq!(fingerprint("Permission denied: x"), None);
+        assert_eq!(fingerprint("   "), Some("unknown_error".into()));
+        assert_eq!(
+            fingerprint(&format!("{}z\nmore", "λ".repeat(120))),
+            Some("λ".repeat(120))
+        );
+        assert_eq!(target(&json!({"file_path":null,"path":"a"})), None);
+    }
+    #[test]
+    fn batch_resets_are_order_independent() {
+        for reverse in [true, false] {
+            let args = json!({"file_path":" a "});
+            let mut batch = ["Read", "Edit"].map(|tool_name| StepToolOutcome {
+                tool_name,
+                arguments: &args,
+                output: "oops",
+                is_error: tool_name == "Read",
+            });
+            if reverse {
+                batch.reverse();
+            }
+            let mut g = ToolFailureLoopGuard::with_threshold(2);
+            let old = StepToolOutcome {
+                tool_name: "Other",
+                arguments: &args,
+                output: "oops",
+                is_error: true,
+            };
+            g.record_step(&[old]);
+            assert_eq!(g.record_step(&batch), LoopGuardDecision::Allow);
         }
     }
 }

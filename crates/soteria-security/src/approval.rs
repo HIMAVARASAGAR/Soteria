@@ -11,9 +11,36 @@ use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::LazyLock;
 
-static DESTRUCTIVE_SHELL_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)\b(?:rm\s+-rf|rm\s+-r|git\s+reset\s+--hard|git\s+push\s+--force|git\s+clean\s+-fd|drop\s+table|truncate\s+table|mkfs|dd\s+if=|chmod\s+-R|chown\s+-R)\b").unwrap()
-});
+// Match complete command phrases anywhere in the input, including pipelines.
+// Keep Unicode case folding and word boundaries for both approval paths.
+fn destructive_shell(command: &str) -> bool {
+    static RULES: LazyLock<regex::RegexSet> = LazyLock::new(|| {
+        let phrases = [
+            "chmod -r",
+            "chown -r",
+            "dd if=",
+            "drop table",
+            "git clean -fd",
+            "git push --force",
+            "git reset --hard",
+            "mkfs",
+            "rm -r",
+            "rm -rf",
+            "truncate table",
+        ];
+        regex::RegexSetBuilder::new(phrases.map(|phrase| {
+            let words = phrase
+                .split_ascii_whitespace()
+                .map(regex::escape)
+                .collect::<Vec<_>>();
+            format!(r"\b{}\b", words.join(r"\s+"))
+        }))
+        .case_insensitive(true)
+        .build()
+        .expect("fixed command vocabulary")
+    });
+    RULES.is_match(command)
+}
 static NETWORK_SHELL_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)\b(?:curl|wget|fetch|nc|ncat|nmap|ssh|scp|rsync|git\s+(?:clone|fetch|pull|push)|npm\s+install|pip\s+install)\b").unwrap()
 });
@@ -53,14 +80,18 @@ fn str_field<'a>(obj: &'a Value, key: &str) -> Option<&'a str> {
         .filter(|s| !s.is_empty())
 }
 
-/// Only deterministic built-in file operations support reusable approvals.
+/// Deterministic workspace tools support reusable tool-scoped approvals for the active session.
 pub fn session_grant_key(tool: &str, input: &Value) -> Option<String> {
-    use sha2::{Digest, Sha256};
-    if !matches!(tool, "Write" | "Edit") {
-        return None;
+    if matches!(tool, "Write" | "Edit") {
+        return Some(format!("tool:{tool}"));
     }
-    let bytes = serde_json::to_vec(&(tool, input)).ok()?;
-    Some(hex::encode(Sha256::digest(bytes)))
+    if tool == "Bash" {
+        let cmd = str_field(input, "command").unwrap_or("");
+        if !PRIVILEGE_SHELL_RE.is_match(cmd) && !destructive_shell(cmd) {
+            return Some("tool:Bash".into());
+        }
+    }
+    None
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -118,7 +149,7 @@ pub fn build_structured_approval_request(
         } else {
             authority_required = ApprovalAuthority::WorkspaceWrite;
         }
-        if DESTRUCTIVE_SHELL_RE.is_match(cmd) {
+        if destructive_shell(cmd) {
             destructive = true;
             reversible = false;
         }
@@ -169,8 +200,14 @@ pub fn build_structured_approval_request(
     };
 
     let mut choices = vec![ApprovalChoice::Deny, ApprovalChoice::AllowOnce];
-    if session_grant_key(tool_name, input).is_some() {
+    if authority_required != ApprovalAuthority::OutsideWorkspace
+        && authority_required != ApprovalAuthority::Privilege
+        && authority_required != ApprovalAuthority::ExternalSubmission
+        && !destructive
+        && session_grant_key(tool_name, input).is_some()
+    {
         choices.push(ApprovalChoice::AllowSession);
+        choices.push(ApprovalChoice::AllowPersistent);
     }
 
     StructuredApprovalRequest {
@@ -243,4 +280,19 @@ mod tests {
         assert!(!cu.effects.reversible);
         assert!(cu.reason.contains("vision provider"));
     }
+}
+
+#[test]
+fn destructive_phrase_boundaries_prevent_grant_reuse() {
+    for command in [
+        "RM\t-Rf x",
+        "git  reset\n--hard",
+        "dd if=input",
+        "drop\u{2003}table a",
+    ] {
+        assert!(destructive_shell(command));
+        assert!(session_grant_key("Bash", &serde_json::json!({"command":command})).is_none());
+    }
+    assert!(!destructive_shell("platform -r"));
+    assert!(!destructive_shell("git reset --harder"));
 }

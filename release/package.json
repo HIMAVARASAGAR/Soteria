@@ -1,8 +1,8 @@
 {
   "name": "@himavarasagar/soteria",
-  "version": "0.19.0-beta.2",
+  "version": "0.19.0-beta.3",
   "description": "Native Soteria terminal coding assistant and security workbench for Apple Silicon",
-  "license": "PolyForm-Noncommercial-1.0.0",
+  "license": "SEE LICENSE IN LICENSE",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/HIMAVARASAGAR/Soteria.git"
@@ -10,6 +10,6 @@
   "os": ["darwin"],
   "cpu": ["arm64"],
   "bin": { "soteria": "bin/soteria" },
-  "files": ["bin/soteria", "SHA256SUMS", "THIRD_PARTY_NOTICES.txt", "licenses"],
+  "files": ["bin/soteria", "SHA256SUMS", "THIRD_PARTY_NOTICES.txt", "THIRD_PARTY_NOTICES.md", "licenses"],
   "publishConfig": { "access": "public", "tag": "beta" }
 }

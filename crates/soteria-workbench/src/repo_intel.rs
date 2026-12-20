@@ -9,25 +9,31 @@ use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 use std::time::{Instant, SystemTime};
 
-const IGNORED_DIRS: &[&str] = &[
-    ".git",
-    "node_modules",
-    "target",
-    "dist",
-    "build",
-    "reports",
-    ".next",
-    ".astro",
-    "coverage",
-];
+fn skip_directory(name: &str) -> bool {
+    matches!(
+        name,
+        ".astro"
+            | ".git"
+            | ".next"
+            | "build"
+            | "coverage"
+            | "dist"
+            | "node_modules"
+            | "reports"
+            | "target"
+    )
+}
 
 const CODE_EXTENSIONS: &[&str] = &[
     "ts", "tsx", "js", "jsx", "mjs", "cjs", "py", "rs", "go", "java", "proto",
 ];
 
 static TS_EXPORT_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?m)^\s*export\s+(?:async\s+)?(?:function|class|type|interface|const|enum)\s+([A-Za-z0-9_$]+)")
-        .unwrap()
+    let declarations = ["class", "const", "enum", "function", "interface", "type"].join("|");
+    Regex::new(&format!(
+        r"(?m)^\s*export\s+(?:async\s+)?(?:{declarations})\s+([[:alnum:]_$]+)"
+    ))
+    .expect("export declaration")
 });
 static RUST_PUB_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?m)^\s*pub(?:\(crate\))?\s+(?:async\s+)?(?:fn|struct|enum|trait|type|const)\s+([A-Za-z0-9_]+)")
@@ -118,7 +124,7 @@ impl RepositoryIndex {
                 }
                 let name = entry.file_name();
                 let name_str = name.to_string_lossy();
-                if IGNORED_DIRS.contains(&name_str.as_ref()) {
+                if skip_directory(&name_str) {
                     continue;
                 }
                 let path = entry.path();
@@ -214,7 +220,7 @@ impl RepositoryIndex {
                 .then_with(|| a.0.relative_path.cmp(&b.0.relative_path))
         });
 
-        let header = "[Repository Map (token-budgeted)]\n";
+        let header = "[Repository files and symbol map]\n";
         let mut used_tokens = estimate_text_tokens(header);
         let mut body = String::new();
         let mut included = Vec::new();
@@ -275,7 +281,7 @@ impl RepositoryIndex {
         let symbols = if size > 256 * 1024 {
             Vec::new()
         } else if let Ok(content) = std::fs::read_to_string(abs_path) {
-            extract_symbols(&content, abs_path)
+            declared_names(abs_path, &content)
         } else {
             Vec::new()
         };
@@ -295,30 +301,20 @@ impl RepositoryIndex {
     }
 }
 
-fn extract_symbols(content: &str, path: &Path) -> Vec<String> {
-    let ext = path
-        .extension()
-        .and_then(|s| s.to_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    let re = match ext.as_str() {
-        "rs" => &*RUST_PUB_RE,
-        "py" => &*PY_DEF_RE,
+fn declared_names(file: &Path, source: &str) -> Vec<String> {
+    let syntax = match file.extension().and_then(|x| x.to_str()) {
+        Some(ext) if ext.eq_ignore_ascii_case("py") => &*PY_DEF_RE,
+        Some(ext) if ext.eq_ignore_ascii_case("rs") => &*RUST_PUB_RE,
         _ => &*TS_EXPORT_RE,
     };
-    let mut out = Vec::new();
-    for caps in re.captures_iter(content) {
-        if let Some(m) = caps.get(1) {
-            let sym = m.as_str().to_string();
-            if !out.contains(&sym) {
-                out.push(sym);
-                if out.len() >= 16 {
-                    break;
-                }
-            }
-        }
-    }
-    out
+    let mut seen = std::collections::HashSet::new();
+    syntax
+        .captures_iter(source)
+        .filter_map(|c| c.get(1).map(|v| v.as_str()))
+        .filter(|name| seen.insert(*name))
+        .take(16)
+        .map(str::to_owned)
+        .collect()
 }
 
 fn tokenize_query(q: &str) -> Vec<String> {
@@ -458,4 +454,17 @@ mod tests {
                 .as_nanos()
         )
     }
+}
+
+#[test]
+fn symbol_order_and_ignore_contract() {
+    let mut code = String::from("export async function $first() {}\nexport class $first {}\n");
+    for n in 0..20 {
+        code.push_str(&format!("export const v{n} = 1;\n"));
+    }
+    let result = declared_names(Path::new("test.ts"), &code);
+    assert_eq!(result.len(), 16);
+    assert_eq!((&*result[0], &*result[15]), ("$first", "v14"));
+    assert!(skip_directory(".next"));
+    assert!(!skip_directory("Target"));
 }

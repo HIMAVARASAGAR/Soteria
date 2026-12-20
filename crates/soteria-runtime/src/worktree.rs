@@ -1,29 +1,37 @@
-//! Git worktree isolation and strict slug traversal validation (`src/utils/worktree.ts`).
+//! Validate slash-separated worktree names before invoking Git.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-const MAX_WORKTREE_SLUG_LENGTH: usize = 64;
-
 pub fn validate_worktree_slug(slug: &str) -> Result<(), String> {
-    if slug.is_empty() || slug.len() > MAX_WORKTREE_SLUG_LENGTH {
-        return Err(format!(
-            "Invalid worktree name: must be 1..={MAX_WORKTREE_SLUG_LENGTH} characters"
-        ));
+    if !(1..=64).contains(&slug.len()) {
+        return Err("Invalid worktree name: must be 1..=64 characters".into());
     }
-    for segment in slug.split('/') {
-        if segment.is_empty() || segment == "." || segment == ".." {
-            return Err(format!(
-                "Invalid worktree name \"{slug}\": empty, \".\", or \"..\" path segments forbidden"
-            ));
-        }
-        if !segment
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
-        {
-            return Err(format!(
-                "Invalid worktree name \"{slug}\": contains disallowed characters"
-            ));
+    // A component becomes usable after a non-dot or a third dot.
+    // A synthetic separator validates the final component too.
+    let mut width = 0;
+    let mut usable = false;
+    for byte in slug.bytes().chain([b'/']) {
+        match byte {
+            b'/' if !usable => {
+                return Err(format!(
+                    "Invalid worktree name \"{slug}\": empty, \".\", or \"..\" path segments forbidden"
+                ));
+            }
+            b'/' => {
+                width = 0;
+                usable = false;
+            }
+            b'.' => {
+                width += 1;
+                usable |= width >= 3;
+            }
+            b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'_' => usable = true,
+            _ => {
+                return Err(format!(
+                    "Invalid worktree name \"{slug}\": contains disallowed characters"
+                ));
+            }
         }
     }
     Ok(())
@@ -90,4 +98,26 @@ pub fn remove_worktree(repo_root: &Path, handle: &WorktreeHandle) -> Result<(), 
         .current_dir(repo_root)
         .output();
     Ok(())
+}
+
+#[cfg(test)]
+mod regression {
+    use super::*;
+
+    #[test]
+    fn valid_component_and_total_limits() {
+        for name in ["a/b_c-3", ".hidden/...", "-/a./..b", &"x".repeat(64)] {
+            assert!(validate_worktree_slug(name).is_ok(), "{name}");
+        }
+        assert!(validate_worktree_slug(&format!("a/{}", "x".repeat(63))).is_err());
+    }
+
+    #[test]
+    fn rejects_bad_components_before_git() {
+        for name in [
+            "", "/a", "a/", "a//b", "a/./b", "a/..", "../b", "a\\b", "a:b", "a b", "λ", "b\0",
+        ] {
+            assert!(validate_worktree_slug(name).is_err(), "{name:?}");
+        }
+    }
 }

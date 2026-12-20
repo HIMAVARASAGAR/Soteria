@@ -13,7 +13,7 @@ A provider-independent Rust workspace for building software, inspecting systems,
 [![Rust](https://img.shields.io/badge/Rust-2024-CEC5E5?style=flat-square&logo=rust&logoColor=white&labelColor=191921)](https://www.rust-lang.org/)
 [![Workspace](https://img.shields.io/badge/workspace-9_crates-CEC5E5?style=flat-square&labelColor=191921)](#architecture)
 [![Status](https://img.shields.io/badge/status-active_development-E3BD83?style=flat-square&labelColor=191921)](#development-status)
-[![Version](https://img.shields.io/badge/workspace-v0.19.0--beta.2-CEC5E5?style=flat-square&labelColor=191921)](Cargo.toml)
+[![Version](https://img.shields.io/badge/workspace-v0.19.0--beta.3-CEC5E5?style=flat-square&labelColor=191921)](Cargo.toml)
 
 [![Stars](https://img.shields.io/github/stars/HIMAVARASAGAR/Soteria?style=flat-square&color=CEC5E5&labelColor=191921&logo=github)](https://github.com/HIMAVARASAGAR/Soteria/stargazers)
 [![Forks](https://img.shields.io/github/forks/HIMAVARASAGAR/Soteria?style=flat-square&color=CEC5E5&labelColor=191921&logo=github)](https://github.com/HIMAVARASAGAR/Soteria/forks)
@@ -27,7 +27,7 @@ A provider-independent Rust workspace for building software, inspecting systems,
 </div>
 
 > [!IMPORTANT]
-> **Native Rust beta for Apple Silicon.** Use the npm `beta` tag for this build. The default `latest` tag still installs the legacy implementation. This is a development release. ComputerUse is experimental, with read-only window observation and live host input disabled. Review every permission request.
+> **Native Rust beta for Apple Silicon.** Check the exact version and availability before installation. This is a development release. ComputerUse is experimental, with read-only window observation and live host input disabled. Review every permission request.
 
 ## Overview
 
@@ -113,17 +113,17 @@ This is a conceptual view of the intended execution boundaries, not a certificat
 Use arm64 npm on an Apple Silicon Mac. The package contains the compiled executable and has no install scripts or runtime dependencies on Rust, Cargo, Node.js or Bun.
 
 ```sh
-npm install -g @himavarasagar/soteria@beta
+npm install -g @himavarasagar/soteria@0.19.0-beta.3
 soteria --version
 soteria --trust-read-only
 ```
 
-For a standalone installation, download the [macOS arm64 archive and SHA256SUMS](https://github.com/HIMAVARASAGAR/Soteria/releases/tag/v0.19.0-beta.2) into the same directory, then run the following commands.
+For a standalone installation, download the [macOS arm64 archive and SHA256SUMS](https://github.com/HIMAVARASAGAR/Soteria/releases/tag/v0.19.0-beta.3) into the same directory, then run the following commands.
 
 ```sh
 grep 'darwin-arm64.tar.gz$' SHA256SUMS | shasum -a 256 -c -
-tar -xzf soteria-v0.19.0-beta.2-darwin-arm64.tar.gz
-cd soteria-v0.19.0-beta.2-darwin-arm64
+tar -xzf soteria-v0.19.0-beta.3-darwin-arm64.tar.gz
+cd soteria-v0.19.0-beta.3-darwin-arm64
 shasum -a 256 -c SHA256SUMS
 ./bin/soteria --version
 ```
@@ -256,7 +256,7 @@ Report security-sensitive issues privately to the maintainer through the [contac
 
 The native ComputerUse subsystem derives from [Simular AI's Agent-S](https://github.com/simular-ai/Agent-S) and includes documented design influences from [Cua Driver](https://github.com/trycua/cua), [Hybrid-Computer-Use](https://github.com/microsoft/Hybrid-Computer-Use) and [OpenComputer](https://github.com/00cyre/opencomputer). See the [subsystem NOTICE](crates/soteria-agent-s/NOTICE) and [traceability document](AGENT_S_TRACEABILITY.md) for attribution.
 
-Soteria-owned Rust code in this version is available under [PolyForm Noncommercial 1.0.0](LICENSE). The [Agent-S crate](crates/soteria-agent-s/LICENSE) remains Apache-2.0. Third-party materials retain their original terms. See [third-party notices](THIRD_PARTY_NOTICES.txt) and the [provenance review](RELEASING.md#provenance-review). This license change does not apply to prior versions, previously granted rights or the [legacy branch](https://github.com/HIMAVARASAGAR/Soteria/blob/legacy/LICENSE).
+See the [scoped MIT license](LICENSE) for first-party Rust and [historical PolyForm terms](licenses/PolyForm-Noncommercial-1.0.0.txt) for prior versions. The [Agent-S crate](crates/soteria-agent-s/LICENSE) remains Apache-2.0. Third-party materials retain their original terms. See [third-party notices](THIRD_PARTY_NOTICES.txt) and the [provenance review](RELEASING.md#provenance-review). This license change does not apply to prior versions, previously granted rights or the [legacy branch](https://github.com/HIMAVARASAGAR/Soteria/blob/legacy/LICENSE).
 
 ---
 

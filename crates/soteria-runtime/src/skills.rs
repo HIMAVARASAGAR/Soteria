@@ -99,7 +99,7 @@ impl ActiveSkillRegistry {
             .map(|s| format!("Skill: {}\n{}", s.name, s.content))
             .collect();
         format!(
-            "Optional skills explicitly activated for this conversation:\n\n{}",
+            "These optional skills are enabled for this chat.\n\n{}",
             body.join("\n\n")
         )
     }

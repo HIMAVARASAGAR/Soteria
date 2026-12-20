@@ -76,6 +76,14 @@ pub struct SbomComponent {
     pub ecosystem: String,
 }
 
+fn github_token_pattern() -> Regex {
+    // Group 1 is the complete value consumed by the masking path.
+    let tail = "[[:alnum:]_]";
+    let classic = format!("gh[oprsu]_{tail}{{36}}");
+    let fine_grained = format!("github_pat_{tail}{{60,82}}");
+    Regex::new(&format!(r"\b({classic}|{fine_grained})\b")).expect("token formats")
+}
+
 static SECRET_RULES: LazyLock<Vec<(&'static str, &'static str, FindingSeverity, Regex)>> =
     LazyLock::new(|| {
         vec![
@@ -89,7 +97,7 @@ static SECRET_RULES: LazyLock<Vec<(&'static str, &'static str, FindingSeverity, 
                 "github-pat",
                 "GitHub Personal Access Token",
                 FindingSeverity::Critical,
-                Regex::new(r"\b((?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9_]{36}|github_pat_[A-Za-z0-9_]{60,82})\b").unwrap(),
+                github_token_pattern(),
             ),
             (
                 "gcp-api-key",
@@ -101,8 +109,10 @@ static SECRET_RULES: LazyLock<Vec<(&'static str, &'static str, FindingSeverity, 
                 "openai-api-key",
                 "OpenAI API Key",
                 FindingSeverity::Critical,
-                Regex::new(r"\b(sk-(?:proj|svcacct|admin)-[a-zA-Z0-9_-]{32,}|sk-[a-zA-Z0-9]{32,})\b")
-                    .unwrap(),
+                Regex::new(
+                    r"\b(sk-(?:proj|svcacct|admin)-[a-zA-Z0-9_-]{32,}|sk-[a-zA-Z0-9]{32,})\b",
+                )
+                .unwrap(),
             ),
             (
                 "anthropic-api-key",
@@ -635,7 +645,7 @@ pub async fn run_deterministic_security_scan(
             if has_from && !has_non_root_user {
                 findings.push(Finding {
                     id: stable_id("find", &["container", "dockerfile-user-root", &rel]),
-                    title: "Container process runs as root (missing non-root USER instruction)"
+                    title: "Dockerfile lacks a non-root USER setting. The process may run as root."
                         .into(),
                     severity: FindingSeverity::High,
                     confidence: FindingConfidence::Confirmed,
@@ -864,4 +874,23 @@ pub async fn verify_finding_remediation(
         }
     });
     Ok(!still_present)
+}
+
+#[test]
+fn synthetic_token_capture_limits() {
+    let pattern = github_token_pattern();
+    for (prefix, min, max) in [("ghp_", 36, 36), ("github_pat_", 60, 82)] {
+        for size in [min - 1, min, max, max + 1] {
+            let value = format!("{prefix}{}", "a_0".repeat(30).get(..size).unwrap());
+            let input = format!("[{value}]");
+            assert_eq!(
+                pattern
+                    .captures(&input)
+                    .and_then(|c| c.get(1))
+                    .map(|m| m.as_str()),
+                (min..=max).contains(&size).then_some(value.as_str())
+            );
+            assert!(!pattern.is_match(&format!("λ{value}")));
+        }
+    }
 }

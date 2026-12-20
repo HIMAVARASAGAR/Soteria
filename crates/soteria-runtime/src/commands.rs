@@ -270,8 +270,8 @@ pub const COMMANDS: &[CommandSpec] = &[
         id: CommandId::Permissions,
         slash: "/permissions",
         aliases: &["/perms"],
-        arguments: "[read-only|trusted]",
-        label: "Inspect or change session permission & trust policy",
+        arguments: "[read-only|ask|allow-edits|full-access]",
+        label: "Choose session permission mode (read-only, ask, allow-edits, full-access)",
         category: "Security",
     },
     CommandSpec {
@@ -496,8 +496,9 @@ Estimated tokens: {}\n",
         CommandId::Permissions => {
             if args.is_empty() {
                 Ok(format!(
-                    "Trust mode: {:?}\nWorkspace: {}",
+                    "Trust mode: {:?}\nPermission mode: {:?}\nWorkspace: {}",
                     session.trust_mode(),
+                    session.permission_mode(),
                     session.cwd.display()
                 ))
             } else {
