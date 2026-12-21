@@ -1,3 +1,4 @@
+//! Soteria streams OCR asynchronously during observation and cancels the sandboxed helper on drop.
 //! Typed Agent-Computer Interface (ACI) primitives & safe AST action parser
 //! derived from `gui_agents/s3/agents/grounding.py` (with Python `eval`/`exec` removed).
 
@@ -626,10 +627,7 @@ pub async fn ground_element_coords_with_telemetry(
     .map(|c| (c, telemetry))
 }
 
-/// Runs `tesseract` TSV OCR when installed (`grounding.py:get_ocr_elements`).
-pub fn extract_ocr_elements_with_tesseract(
-    png_bytes: &[u8],
-) -> Result<(String, Vec<OcrElement>), String> {
+fn ocr_command() -> Result<std::process::Command, String> {
     // Stream image data directly into the read-only OCR helper. It needs system
     // libraries and language data, but no access to the observed workspace.
     let system_bin = std::path::Path::new("/usr/bin");
@@ -640,13 +638,40 @@ pub fn extract_ocr_elements_with_tesseract(
         soteria_security::sandbox::WorkspaceAccess::ReadOnly,
     )
     .map_err(|e| format!("OCR sandbox unavailable: {e}"))?;
-    let mut child = cmd
-        .env_clear()
+    cmd.env_clear()
         .envs(soteria_security::child_env::child_environment())
         .current_dir(system_bin)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stderr(Stdio::piped());
+    Ok(cmd)
+}
+
+// Drain stdout and stderr while feeding the screenshot. Closing the input pipe
+// signals EOF, and abandoning the observation also stops its OCR subprocess.
+pub(crate) async fn read_ocr(png_bytes: &[u8]) -> Result<(String, Vec<OcrElement>), String> {
+    use tokio::io::AsyncWriteExt;
+    let mut child = tokio::process::Command::from(ocr_command()?)
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|e| format!("tesseract unavailable: {e}"))?;
+    let mut stdin = child.stdin.take().expect("piped OCR stdin");
+    let (sent, output) = tokio::join!(
+        async move { stdin.write_all(png_bytes).await },
+        child.wait_with_output()
+    );
+    let output = output.map_err(|e| format!("OCR helper failed: {e}"))?;
+    if output.status.success() {
+        sent.map_err(|e| format!("Incomplete OCR input: {e}"))?;
+    }
+    parse_ocr(output)
+}
+
+/// Runs `tesseract` TSV OCR when installed (`grounding.py:get_ocr_elements`).
+pub fn extract_ocr_elements_with_tesseract(
+    png_bytes: &[u8],
+) -> Result<(String, Vec<OcrElement>), String> {
+    let mut child = ocr_command()?
         .spawn()
         .map_err(|e| format!("tesseract unavailable: {e}"))?;
     let mut stdin = child.stdin.take().expect("piped OCR stdin");
@@ -657,6 +682,10 @@ pub fn extract_ocr_elements_with_tesseract(
         child.wait_with_output()
     })
     .map_err(|e| format!("OCR helper failed: {e}"))?;
+    parse_ocr(output)
+}
+
+fn parse_ocr(output: std::process::Output) -> Result<(String, Vec<OcrElement>), String> {
     if !output.status.success() {
         return Err(format!(
             "tesseract failed: {}",
@@ -704,7 +733,7 @@ pub async fn ground_text_span_coords(
     alignment: &str,
     cancel: CancellationToken,
 ) -> Result<(i32, i32), String> {
-    let (ocr_table, elements) = extract_ocr_elements_with_tesseract(&obs.screenshot_png)?;
+    let (ocr_table, elements) = read_ocr(&obs.screenshot_png).await?;
     if elements.is_empty() {
         return Err("OCR returned no text elements on screen.".into());
     }

@@ -178,8 +178,8 @@ pub fn render_active_overlay(
                 inner,
             );
         }
-        ModalState::PermissionsPicker { selected } => {
-            render_permissions_picker(frame, area, *selected, state, theme, hits)
+        ModalState::PermissionsPicker { selected, grants } => {
+            render_permissions_picker(frame, area, *selected, grants, state, theme, hits)
         }
         ModalState::Providers(manager) => manager.render(frame, area, theme, hits),
         ModalState::Management(modal) => {
@@ -232,6 +232,7 @@ fn render_permissions_picker(
     frame: &mut Frame<'_>,
     area: Rect,
     selected: usize,
+    grants: &[&str],
     state: &AppStateSnapshot,
     theme: &RatatuiTheme,
     hits: &mut HitRegions,
@@ -255,6 +256,14 @@ fn render_permissions_picker(
                     .add_modifier(Modifier::BOLD),
             ),
         ]),
+        Line::from(Span::styled(
+            if grants.is_empty() {
+                "Tool grants · none".to_owned()
+            } else {
+                format!("Tool grants · {}", grants.join(", "))
+            },
+            theme.muted_style(),
+        )),
         Line::from(""),
     ];
     for (i, mode) in modes.iter().enumerate() {
@@ -266,18 +275,14 @@ fn render_permissions_picker(
         let sel = i == selected;
         let mark = if *mode == current { "* " } else { "  " };
         let locked = state.force_read_only && *mode != PermissionMode::ReadOnly;
-        let suffix = if locked {
-            " [locked by --trust-read-only]"
-        } else {
-            ""
-        };
+
         let raw_row = format!(
-            "{} {}{} — {}{}",
+            "{} {}{}{}  {}",
             if sel { "›" } else { " " },
             mark,
+            if locked { "[locked] " } else { "" },
             mode.label(),
-            mode.description(),
-            suffix
+            mode.description()
         );
         let row_txt = if sel {
             format!(
@@ -298,12 +303,12 @@ fn render_permissions_picker(
     }
     lines.push(Line::from(""));
     lines.push(Line::from(Span::styled(
-        "Boundary: outside-workspace writes, credential paths (~/.ssh, ~/.aws), and host-control commands remain blocked.",
+        "Selecting a mode clears tool grants. Computer actions still ask.",
         theme.muted_style(),
     )));
     if state.force_read_only {
         lines.push(Line::from(Span::styled(
-            "Session was launched with --trust-read-only; only Read-only is permitted.",
+            "--trust-read-only locks this session to Read-only.",
             Style::default().bg(theme.surface).fg(theme.warning),
         )));
     }

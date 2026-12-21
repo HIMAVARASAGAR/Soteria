@@ -87,7 +87,12 @@ pub fn session_grant_key(tool: &str, input: &Value) -> Option<String> {
     }
     if tool == "Bash" {
         let cmd = str_field(input, "command").unwrap_or("");
-        if !PRIVILEGE_SHELL_RE.is_match(cmd) && !destructive_shell(cmd) {
+        if !cmd.trim().is_empty()
+            && host_shell_denial(cmd).is_none()
+            && !NETWORK_SHELL_RE.is_match(cmd)
+            && !PRIVILEGE_SHELL_RE.is_match(cmd)
+            && !destructive_shell(cmd)
+        {
             return Some("tool:Bash".into());
         }
     }
@@ -186,9 +191,12 @@ pub fn build_structured_approval_request(
     {
         let goal = str_field(input, "instruction").unwrap_or("window observation");
         let target = str_field(input, "target_app").unwrap_or("(unspecified)");
-        format!(
-            "Observe {target} and send selected window pixels to the vision provider for this request: {goal}"
-        )
+        let request = str_field(input,"control_reason").map(str::to_owned).unwrap_or_else(||format!(
+            "Observe {target} and send selected window pixels and extracted text to the vision provider for this request: {goal}"
+        ));
+        soteria_core::redaction::redact_secrets(&soteria_core::redaction::sanitize_terminal_text(
+            &request,
+        ))
     } else if let Some(cmd) = command {
         format!("Execute {tool_name}: {cmd}")
     } else if let Some(u) = url {
@@ -207,7 +215,6 @@ pub fn build_structured_approval_request(
         && session_grant_key(tool_name, input).is_some()
     {
         choices.push(ApprovalChoice::AllowSession);
-        choices.push(ApprovalChoice::AllowPersistent);
     }
 
     StructuredApprovalRequest {
@@ -279,6 +286,7 @@ mod tests {
         assert!(cu.effects.destructive);
         assert!(!cu.effects.reversible);
         assert!(cu.reason.contains("vision provider"));
+        assert!(cu.reason.contains("pixels and extracted text"));
     }
 }
 

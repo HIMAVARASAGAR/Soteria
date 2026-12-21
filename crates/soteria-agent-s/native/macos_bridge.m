@@ -3,7 +3,9 @@
 // FocusGuard, GhostMotion, ActivityOverlay) and Cua Driver (window-scoped capture,
 // AXPageReader, per-PID background dispatch), using public macOS frameworks only.
 
+// Soteria adds batched reading, scoped AX actions, a private WebKit panel and preview controls.
 #import <AppKit/AppKit.h>
+#import <WebKit/WebKit.h>
 #import <ApplicationServices/ApplicationServices.h>
 #import <CoreGraphics/CoreGraphics.h>
 #import <Foundation/Foundation.h>
@@ -46,6 +48,31 @@ static id ax_attr(AXUIElementRef el, CFStringRef attr) {
     return (__bridge_transfer id)val;
 }
 
+// One cross-process message per group. Some apps implement only scalar
+// reads. Missing attributes and per-item AX errors must never become values.
+static NSDictionary *ax_batch(AXUIElementRef el, BOOL *useBatch, NSArray<NSString *> *keys) {
+    CFArrayRef raw = NULL;
+    AXError err = kAXErrorNotImplemented;
+    if (*useBatch) {
+        err = AXUIElementCopyMultipleAttributeValues(el, (__bridge CFArrayRef)keys, 0, &raw);
+        // Limit an unsupported API probe to one per app per observation.
+        if (err == kAXErrorNotImplemented) *useBatch = NO;
+    }
+    NSArray *items = CFBridgingRelease(raw);
+    BOOL scalar = err != kAXErrorSuccess || items.count != keys.count;
+    NSMutableDictionary *result = [NSMutableDictionary dictionaryWithCapacity:keys.count];
+    for (NSUInteger i = 0; i < keys.count; ++i) {
+        id value = scalar ? ax_attr(el, (__bridge CFStringRef)keys[i]) : items[i];
+        if (!value || value == [NSNull null]) continue;
+        if (CFGetTypeID((__bridge CFTypeRef)value) == AXValueGetTypeID() &&
+            AXValueGetType((__bridge AXValueRef)value) == kAXValueAXErrorType) {
+            continue;
+        }
+        result[keys[i]] = value;
+    }
+    return result;
+}
+
 static NSArray<NSString *> *ax_action_names(AXUIElementRef el) {
     if (!el) return @[];
     CFArrayRef names = NULL;
@@ -62,17 +89,20 @@ static BOOL ax_is_settable(AXUIElementRef el, CFStringRef attr) {
     return settable ? YES : NO;
 }
 
-static BOOL ax_rect(AXUIElementRef el, CGRect *out) {
-    if (!el || !out) return NO;
-    id posObj = ax_attr(el, kAXPositionAttribute);
-    id sizeObj = ax_attr(el, kAXSizeAttribute);
-    if (!posObj || !sizeObj) return NO;
+static BOOL ax_rect_from_values(id posObj, id sizeObj, CGRect *out) {
+    if (!out || !posObj || !sizeObj ||
+        CFGetTypeID((__bridge CFTypeRef)posObj) != AXValueGetTypeID() ||
+        CFGetTypeID((__bridge CFTypeRef)sizeObj) != AXValueGetTypeID()) return NO;
     CGPoint pt = CGPointZero;
     CGSize sz = CGSizeZero;
     if (!AXValueGetValue((__bridge AXValueRef)posObj, kAXValueTypeCGPoint, &pt)) return NO;
     if (!AXValueGetValue((__bridge AXValueRef)sizeObj, kAXValueTypeCGSize, &sz)) return NO;
     *out = CGRectMake(pt.x, pt.y, sz.width, sz.height);
     return YES;
+}
+
+static BOOL ax_rect(AXUIElementRef el, CGRect *out) {
+    return ax_rect_from_values(ax_attr(el, kAXPositionAttribute), ax_attr(el, kAXSizeAttribute), out);
 }
 
 static NSArray<NSString *> *process_args(pid_t pid) {
@@ -350,18 +380,25 @@ int soteria_macos_discover_windows(const char *app_query,
                     NSArray *axWins = ax_attr(root, kAXWindowsAttribute);
                     NSMutableArray<NSDictionary *> *frameList = [NSMutableArray array];
                     if ([axWins isKindOfClass:[NSArray class]]) {
+                        BOOL useBatch = YES;
                         for (id wObj in axWins) {
                             AXUIElementRef w = (__bridge AXUIElementRef)wObj;
-                            NSString *subrole = ax_attr(w, kAXSubroleAttribute) ?: @"";
-                            NSString *role = ax_attr(w, kAXRoleAttribute) ?: @"";
-                            NSString *axTitle = ax_attr(w, kAXTitleAttribute) ?: @"";
-                            BOOL isMain = [ax_attr(w, kAXMainAttribute) boolValue];
-                            BOOL minimized = [ax_attr(w, kAXMinimizedAttribute) boolValue];
+                            NSDictionary *meta = ax_batch(w, &useBatch, @[
+                                (id)kAXSubroleAttribute, (id)kAXRoleAttribute, (id)kAXTitleAttribute,
+                                (id)kAXMainAttribute, (id)kAXMinimizedAttribute, @"AXWindowNumber",
+                                (id)kAXPositionAttribute, (id)kAXSizeAttribute
+                            ]);
+                            NSString *subrole = meta[(id)kAXSubroleAttribute] ?: @"";
+                            NSString *role = meta[(id)kAXRoleAttribute] ?: @"";
+                            NSString *axTitle = meta[(id)kAXTitleAttribute] ?: @"";
+                            BOOL isMain = [meta[(id)kAXMainAttribute] boolValue];
+                            BOOL minimized = [meta[(id)kAXMinimizedAttribute] boolValue];
                             BOOL isStd = [subrole isEqualToString:(__bridge NSString *)kAXStandardWindowSubrole] ||
                                          ([role isEqualToString:(__bridge NSString *)kAXWindowRole] && subrole.length == 0);
-                            NSNumber *winNum = ax_attr(w, CFSTR("AXWindowNumber"));
+                            NSNumber *winNum = meta[@"AXWindowNumber"];
                             CGRect b = CGRectZero;
-                            BOOL hasRect = ax_rect(w, &b);
+                            BOOL hasRect = ax_rect_from_values(meta[(id)kAXPositionAttribute],
+                                                                meta[(id)kAXSizeAttribute], &b);
                             NSDictionary *entry = @{
                                 @"standard": @(isStd),
                                 @"title": axTitle,
@@ -623,14 +660,16 @@ static void walk_ax_collect_web_and_text(AXUIElementRef el,
                                          int *visited,
                                          int *total_chars,
                                          int max_chars,
-                                         CFAbsoluteTime deadline) {
+                                         CFAbsoluteTime deadline, BOOL *useBatch) {
     if (!el || *visited >= 1600 || *total_chars >= max_chars || CFAbsoluteTimeGetCurrent() > deadline) {
         return;
     }
     (*visited)++;
 
-    NSString *role = ax_attr(el, kAXRoleAttribute);
-    NSString *subrole = ax_attr(el, kAXSubroleAttribute);
+    // Check secure-field status before requesting any text or value.
+    NSDictionary *kind = ax_batch(el, useBatch, @[(id)kAXRoleAttribute, (id)kAXSubroleAttribute]);
+    NSString *role = kind[(id)kAXRoleAttribute];
+    NSString *subrole = kind[(id)kAXSubroleAttribute];
     if ([subrole isEqualToString:(__bridge NSString *)kAXSecureTextFieldSubrole]) {
         return;
     }
@@ -641,15 +680,17 @@ static void walk_ax_collect_web_and_text(AXUIElementRef el,
     BOOL is_web = [role isEqualToString:@"AXWebArea"];
     BOOL inside_web = in_web_area || is_web;
 
+    NSDictionary *details = nil;
     if (is_web) {
+        details = ax_batch(el, useBatch, @[(id)kAXURLAttribute, (id)kAXTitleAttribute, (id)kAXChildrenAttribute]);
         NSString *urlStr = nil;
-        id urlVal = ax_attr(el, kAXURLAttribute);
+        id urlVal = details[(id)kAXURLAttribute];
         if ([urlVal isKindOfClass:[NSURL class]]) {
             urlStr = [(NSURL *)urlVal absoluteString];
         } else if ([urlVal isKindOfClass:[NSString class]]) {
             urlStr = (NSString *)urlVal;
         }
-        NSString *title = ax_attr(el, kAXTitleAttribute);
+        NSString *title = details[(id)kAXTitleAttribute];
         if (title.length > 0 || urlStr.length > 0) {
             NSString *hdr = [NSString stringWithFormat:@"[PAGE] %@ (%@)", title ?: @"", urlStr ?: @""];
             if (![dedup containsObject:hdr]) {
@@ -668,11 +709,12 @@ static void walk_ax_collect_web_and_text(AXUIElementRef el,
                          [role isEqualToString:(__bridge NSString *)kAXTextFieldRole] ||
                          [role isEqualToString:(__bridge NSString *)kAXTextAreaRole];
         if (want_text) {
-            NSString *title = ax_attr(el, kAXTitleAttribute);
-            NSString *val = nil;
-            id rawVal = ax_attr(el, kAXValueAttribute);
-            if ([rawVal isKindOfClass:[NSString class]]) val = (NSString *)rawVal;
-            NSString *desc = ax_attr(el, kAXDescriptionAttribute);
+            details = ax_batch(el, useBatch, @[(id)kAXTitleAttribute, (id)kAXValueAttribute,
+                                      (id)kAXDescriptionAttribute, (id)kAXChildrenAttribute]);
+            NSString *title = details[(id)kAXTitleAttribute];
+            id rawVal = details[(id)kAXValueAttribute];
+            NSString *val = [rawVal isKindOfClass:[NSString class]] ? rawVal : nil;
+            NSString *desc = details[(id)kAXDescriptionAttribute];
             NSString *picked = (val.length > 0) ? val : (title.length > 0 ? title : desc);
             if (picked) {
                 picked = [picked stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
@@ -690,31 +732,32 @@ static void walk_ax_collect_web_and_text(AXUIElementRef el,
         }
     }
 
-    id childrenObj = ax_attr(el, kAXChildrenAttribute);
+    id childrenObj = details ? details[(id)kAXChildrenAttribute] : ax_attr(el, kAXChildrenAttribute);
     if ([childrenObj isKindOfClass:[NSArray class]]) {
         NSArray *children = (NSArray *)childrenObj;
         for (id child in children) {
             AXUIElementRef childRef = (__bridge AXUIElementRef)child;
             walk_ax_collect_web_and_text(childRef, inside_web, web_found, lines, dedup,
-                                         visited, total_chars, max_chars, deadline);
+                                         visited, total_chars, max_chars, deadline, useBatch);
             if (*total_chars >= max_chars || CFAbsoluteTimeGetCurrent() > deadline) break;
         }
     }
 }
 
-static AXUIElementRef find_web_area_recursive(AXUIElementRef el, int depth, int *visited, CFAbsoluteTime deadline) {
+static AXUIElementRef find_web_area_recursive(AXUIElementRef el, int depth, int *visited, CFAbsoluteTime deadline, BOOL *useBatch) {
     if (!el || depth > 25 || *visited > 600 || CFAbsoluteTimeGetCurrent() > deadline) return NULL;
     (*visited)++;
-    NSString *role = ax_attr(el, kAXRoleAttribute);
+    NSDictionary *node = *useBatch ? ax_batch(el, useBatch, @[(id)kAXRoleAttribute, (id)kAXChildrenAttribute]) : nil;
+    NSString *role = node ? node[(id)kAXRoleAttribute] : ax_attr(el, kAXRoleAttribute);
     if ([role isEqualToString:@"AXWebArea"]) {
         CFRetain(el);
         return el;
     }
     if ([role isEqualToString:@"AXMenuBar"]) return NULL;
-    id childrenObj = ax_attr(el, kAXChildrenAttribute);
+    id childrenObj = node ? node[(id)kAXChildrenAttribute] : ax_attr(el, kAXChildrenAttribute);
     if ([childrenObj isKindOfClass:[NSArray class]]) {
         for (id child in (NSArray *)childrenObj) {
-            AXUIElementRef res = find_web_area_recursive((__bridge AXUIElementRef)child, depth + 1, visited, deadline);
+            AXUIElementRef res = find_web_area_recursive((__bridge AXUIElementRef)child, depth + 1, visited, deadline, useBatch);
             if (res) return res;
         }
     }
@@ -744,8 +787,9 @@ int soteria_macos_read_ax_text(int pid, uint32_t wid, int max_chars, char *out_b
         }
 
         CFAbsoluteTime deadline = CFAbsoluteTimeGetCurrent() + 1.2;
+        BOOL useBatch = YES;
         int web_probe_visited = 0;
-        AXUIElementRef webArea = find_web_area_recursive(winRef, 0, &web_probe_visited, deadline);
+        AXUIElementRef webArea = find_web_area_recursive(winRef, 0, &web_probe_visited, deadline, &useBatch);
 
         NSMutableArray<NSString *> *lines = [NSMutableArray array];
         NSMutableSet<NSString *> *dedup = [NSMutableSet set];
@@ -753,10 +797,10 @@ int soteria_macos_read_ax_text(int pid, uint32_t wid, int max_chars, char *out_b
         int total_chars = 0;
         int budget = max_chars > 0 ? max_chars : 6000;
         if (webArea) {
-            walk_ax_collect_web_and_text(webArea, YES, YES, lines, dedup, &visited, &total_chars, budget, deadline);
+            walk_ax_collect_web_and_text(webArea, YES, YES, lines, dedup, &visited, &total_chars, budget, deadline, &useBatch);
             CFRelease(webArea);
         } else {
-            walk_ax_collect_web_and_text(winRef, NO, NO, lines, dedup, &visited, &total_chars, budget, deadline);
+            walk_ax_collect_web_and_text(winRef, NO, NO, lines, dedup, &visited, &total_chars, budget, deadline, &useBatch);
         }
         CFRelease(winRef);
         CFRelease(root);
@@ -1293,7 +1337,22 @@ static BOOL preview_target_matches(pid_t pid, CGWindowID wid, NSString *title) {
         [(info[(id)kCGWindowName] ?: @"") isEqualToString:title];
 }
 
+#include "window_controls.inc"
+
+static void cu_emit(NSDictionary *message) {
+    NSData *json=[NSJSONSerialization dataWithJSONObject:message options:0 error:nil];
+    if (json) { fwrite(json.bytes,1,json.length,stdout); fputc('\n',stdout); fflush(stdout); }
+}
+static void cu_reply(NSNumber *rid,id result) {
+    if (rid) cu_emit(@{@"id":rid,@"result":result});
+}
+
 @interface SoteriaHudController : NSObject
+@property (nonatomic,assign) BOOL paused;
+@property (nonatomic,strong) NSButton *pauseButton;
+- (void)setup;
+- (void)applyCommand:(NSDictionary *)cmd;
+- (void)installButtons:(BOOL)browser;
 @property (nonatomic, strong) NSPanel *pillPanel;
 @property (nonatomic, strong) NSPanel *ghostPanel;
 @property (nonatomic, strong) NSTextField *titleLabel;
@@ -1316,6 +1375,36 @@ static BOOL preview_target_matches(pid_t pid, CGWindowID wid, NSString *title) {
 @end
 
 @implementation SoteriaHudController
+- (void)pauseControl:(id)sender {
+    self.paused=!self.paused;
+    self.pauseButton.title=self.paused?@"Resume":@"Pause";
+    self.detailLabel.stringValue=self.paused?@"Paused":@"Resumed";
+    self.reticleView.hidden=NO;
+    [self.ghostPanel orderOut:nil];
+    cu_emit(@{@"event":self.paused?@"pause":@"resume"});
+}
+- (void)stopControl:(id)sender {
+    self.paused=YES;
+    cu_emit(@{@"event":@"stop"});
+    [self.pillPanel orderOut:nil];
+    [self.ghostPanel orderOut:nil];
+}
+- (void)takeOver:(id)sender { [self stopControl:sender]; }
+- (void)installButtons:(BOOL)browser {
+    NSView *parent=self.pillPanel.contentView;
+    self.pillPanel.ignoresMouseEvents=NO;
+    CGFloat left=browser?parent.bounds.size.width-300:8;
+    NSArray *titles=@[@"Pause",@"Take over",@"Stop"];
+    SEL actions[]={@selector(pauseControl:),@selector(takeOver:),@selector(stopControl:)};
+    for (NSUInteger i=0;i<3;i++) {
+        NSButton *button=[NSButton buttonWithTitle:titles[i] target:self action:actions[i]];
+        button.frame=NSMakeRect(left+i*99,6,97,30);
+        if (browser) button.autoresizingMask=NSViewMinXMargin;
+        if (!i) self.pauseButton=button;
+        [parent addSubview:button];
+    }
+    if (!browser) self.detailLabel.frame=NSMakeRect(310,8,110,26);
+}
 - (void)setup {
     [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
     NSScreen *screen = [NSScreen mainScreen];
@@ -1403,6 +1492,42 @@ static BOOL preview_target_matches(pid_t pid, CGWindowID wid, NSString *title) {
         }];
 }
 
+// An explicit visual approval requests a fresh frame of this one window.
+// Never persist the frame or use the scaled preview as evidence.
+- (void)captureFrame:(NSNumber *)rid API_AVAILABLE(macos(14.2)) {
+    if (self.paused || !preview_target_matches(self.previewPid,self.previewWindow,self.previewTitle)) {
+        cu_reply(rid,@{@"error":@"Window unavailable"}); return;
+    }
+    [SCShareableContent getShareableContentExcludingDesktopWindows:YES onScreenWindowsOnly:YES
+        completionHandler:^(SCShareableContent *content,NSError *error) {
+            for (SCWindow *window in content.windows) {
+                if (window.windowID != self.previewWindow || window.owningApplication.processID != self.previewPid) continue;
+                SCContentFilter *filter=[[SCContentFilter alloc] initWithDesktopIndependentWindow:window];
+                SCStreamConfiguration *cfg=[SCStreamConfiguration new];
+                CGRect bounds=filter.contentRect;
+                CGFloat scale=MIN(1,1440/MAX(1,MAX(bounds.size.width,bounds.size.height)));
+                cfg.width=MAX(1,bounds.size.width*scale);
+                cfg.height=MAX(1,bounds.size.height*scale);
+                cfg.showsCursor=NO;
+                cfg.ignoreShadowsSingleWindow=YES;
+                cfg.includeChildWindows=NO;
+                [SCScreenshotManager captureImageWithFilter:filter configuration:cfg
+                    completionHandler:^(CGImageRef frame,NSError *captureError) {
+                        NSBitmapImageRep *rep=frame ? [[NSBitmapImageRep alloc] initWithCGImage:frame] : nil;
+                        NSData *data=[rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
+                        dispatch_async(dispatch_get_main_queue(), ^{
+                            if (!data || data.length>4500000 || self.paused || captureError ||
+                                !preview_target_matches(self.previewPid,self.previewWindow,self.previewTitle))
+                                cu_reply(rid,@{@"error":@"No stable window frame"});
+                            else cu_reply(rid,@{@"png":[data base64EncodedStringWithOptions:0]});
+                        });
+                    }];
+                return;
+            }
+            dispatch_async(dispatch_get_main_queue(), ^{cu_reply(rid,@{@"error":@"Window unavailable for capture"});});
+        }];
+}
+
 - (void)refreshPreview API_AVAILABLE(macos(14.2)) {
     NSTimeInterval now = NSProcessInfo.processInfo.systemUptime;
     if (!self.previewFilter || self.fetchingFrame || now < self.nextFrame) return;
@@ -1439,7 +1564,7 @@ static BOOL preview_target_matches(pid_t pid, CGWindowID wid, NSString *title) {
 }
 
 - (void)tick {
-    if (@available(macOS 14.2, *)) { if (self.pillPanel.visible) [self refreshPreview]; }
+    if (@available(macOS 14.2, *)) { if (!self.paused && self.pillPanel.visible) [self refreshPreview]; }
     if (!self.ghostPanel.visible) return;
     NSTimeInterval now = [NSProcessInfo processInfo].systemUptime;
     double elapsed = MAX(0.0, now - self.motionStart);
@@ -1458,6 +1583,17 @@ static BOOL preview_target_matches(pid_t pid, CGWindowID wid, NSString *title) {
 
 - (void)applyCommand:(NSDictionary *)cmd {
     NSString *type = cmd[@"type"];
+    if ([type isEqual:@"capture"]) {
+        if (@available(macOS 14.2,*)) [self captureFrame:cmd[@"id"]];
+        else cu_reply(cmd[@"id"],@{@"error":@"Window capture requires macOS 14.2 or later"});
+        return;
+    }
+    if ([type isEqual:@"controls"]) {
+        [self installButtons:NO];
+        if (@available(macOS 14.2,*)) [self bindPreview:cmd];
+        cu_reply(cmd[@"id"],@{});
+    }
+    if (self.paused && ![type isEqual:@"quit"]) return;
     if ([type isEqualToString:@"quit"]) {
         [NSApp terminate:nil];
         return;
@@ -1509,10 +1645,19 @@ static BOOL preview_target_matches(pid_t pid, CGWindowID wid, NSString *title) {
 }
 @end
 
-int soteria_macos_cu_hud_run(void) {
+#include "browser_window.inc"
+
+static int cu_panel(NSString *script) {
     @autoreleasepool {
         [NSApplication sharedApplication];
-        SoteriaHudController *ctrl = [[SoteriaHudController alloc] init];
+        SoteriaHudController *ctrl;
+        if (script) {
+            SoteriaWebController *browser=[SoteriaWebController new];
+            browser.program=[NSString stringWithFormat:@"return await (%@\n)(request)",script];
+            ctrl=browser;
+        } else {
+            ctrl=[SoteriaHudController new];
+        }
         [ctrl setup];
 
         dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
@@ -1549,4 +1694,9 @@ int soteria_macos_cu_hud_run(void) {
         [NSApp run];
         return 0;
     }
+}
+
+int soteria_macos_cu_hud_run(void) { return cu_panel(nil); }
+int soteria_web_window(const char *js) {
+    return cu_panel([NSString stringWithUTF8String:js]);
 }

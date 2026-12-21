@@ -1,5 +1,6 @@
 //! Safe Rust wrapper around documented macOS AppKit / CoreGraphics / Accessibility helpers
 //! compiled from `native/macos_bridge.m` (and graceful stubs on other OS targets).
+//! Soteria reaps the preview as soon as it exits.
 
 use serde::Deserialize;
 #[cfg(target_os = "macos")]
@@ -733,7 +734,16 @@ impl LiveOverlayHud {
                 let _ = writeln!(stdin, "{{\"type\":\"quit\"}}");
                 let _ = stdin.flush();
             }
-            std::thread::sleep(std::time::Duration::from_millis(40));
+            // Keep the original shutdown grace period for a busy preview, but
+            // return immediately once the process has exited.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(40);
+            while std::time::Instant::now() < deadline {
+                match child.try_wait() {
+                    Ok(Some(_)) => return,
+                    Ok(None) => std::thread::sleep(std::time::Duration::from_millis(2)),
+                    Err(_) => break,
+                }
+            }
             let _ = child.kill();
             let _ = child.wait();
         }
@@ -743,5 +753,22 @@ impl LiveOverlayHud {
 impl Drop for LiveOverlayHud {
     fn drop(&mut self) {
         self.close();
+    }
+}
+
+/// Private WebKit helper. Only the static isolated-world program is executable.
+pub fn run_private_browser() -> i32 {
+    #[cfg(target_os = "macos")]
+    {
+        unsafe extern "C" {
+            fn soteria_web_window(js: *const std::ffi::c_char) -> i32;
+        }
+        let program = CString::new(include_str!("../native/dom.js")).expect("static DOM reader");
+        // SAFETY: the NUL-terminated program lives until the AppKit loop exits.
+        unsafe { soteria_web_window(program.as_ptr()) }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        1
     }
 }

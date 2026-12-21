@@ -70,8 +70,9 @@ pub fn render_app(frame: &mut Frame<'_>, state: &AppStateSnapshot, hits: &mut Hi
         ModalState::Approval {
             request,
             selected_idx,
+            scroll,
         } => {
-            render_approval_modal(frame, area, request, *selected_idx, theme, hits);
+            render_approval_modal(frame, area, request, *selected_idx, *scroll, theme, hits);
         }
         _ => render_active_overlay(frame, area, state, theme, hits),
     }
@@ -151,8 +152,19 @@ fn render_header(
         _ => state.workspace_name.clone(),
     };
 
+    use soteria_security::trust::PermissionMode;
+    let (mode, color) = match state.permission_mode {
+        PermissionMode::ReadOnly => ("Read-only", theme.muted),
+        PermissionMode::Ask => ("Ask", theme.muted),
+        PermissionMode::AllowEditsSession => ("Edits", theme.accent),
+        PermissionMode::FullAccess => ("Full access", theme.warning),
+    };
     let left_spans = vec![
         Span::styled(format!(" {APP_NAME}"), theme.accent_bold()),
+        Span::styled(
+            format!(" · {mode}"),
+            Style::default().bg(theme.bg).fg(color),
+        ),
         Span::styled(" / ", theme.muted_style()),
         Span::styled(breadcrumb, Style::default().bg(theme.bg).fg(theme.fg)),
     ];
@@ -548,7 +560,7 @@ fn render_footer(
     }
     let hints = match &state.modal {
         ModalState::TrustDialog { .. } => "Tab/←→ focus · Enter select · Esc cancel ",
-        ModalState::Approval { .. } => "Tab/←→ choose · Enter confirm · Esc deny ",
+        ModalState::Approval { .. } => "Tab choose · Enter confirm · Esc deny · PgUp/PgDn details",
         ModalState::PermissionsPicker { .. } => "↑↓ choose · Enter apply · Esc close ",
         ModalState::ThemeStudio { .. } => "↑↓ preview · Enter save · Esc revert ",
         ModalState::ConfigDrawer { .. } => "/ filter · Esc clear/close ",
@@ -720,11 +732,12 @@ fn render_approval_modal(
     area: Rect,
     req: &soteria_core::workbench::StructuredApprovalRequest,
     selected_idx: usize,
+    scroll: u16,
     theme: &RatatuiTheme,
     hits: &mut HitRegions,
 ) {
     let w = area.width.saturating_sub(6).min(88);
-    let h = area.height.saturating_sub(4).min(17);
+    let h = area.height.saturating_sub(4).min(22);
     let popup = centered_rect(w, h, area);
     frame.render_widget(Clear, popup);
     frame.render_widget(Block::default().style(theme.surface_style()), popup);
@@ -738,16 +751,15 @@ fn render_approval_modal(
     let inner = block.inner(popup);
     frame.render_widget(block, popup);
 
-    let max_val_w = inner.width.saturating_sub(25) as usize;
     let paths_written = if req.effects.paths_written.is_empty() {
         "None".into()
     } else {
-        truncate_chars(&req.effects.paths_written.join(", "), max_val_w)
+        req.effects.paths_written.join(", ")
     };
     let net_hosts = if req.effects.network_hosts.is_empty() {
         "None".into()
     } else {
-        truncate_chars(&req.effects.network_hosts.join(", "), max_val_w)
+        req.effects.network_hosts.join(", ")
     };
 
     let lines = vec![
@@ -759,7 +771,7 @@ fn render_approval_modal(
                 .add_modifier(Modifier::BOLD),
         )),
         Line::from(Span::styled(
-            truncate_chars(&req.reason, inner.width.saturating_sub(1) as usize),
+            soteria_core::redaction::sanitize_terminal_text(&req.reason).replace('\n', " ↵ "),
             Style::default()
                 .bg(theme.surface)
                 .fg(theme.fg)
@@ -793,24 +805,49 @@ fn render_approval_modal(
         ),
     ];
 
-    let rows = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([Constraint::Min(8), Constraint::Length(1)])
-        .split(inner);
-
+    let rows = Layout::vertical([
+        Constraint::Min(1),
+        Constraint::Length(1),
+        Constraint::Length(req.choices.len() as u16),
+    ])
+    .split(inner);
+    let lines: Vec<_> = lines
+        .into_iter()
+        .flat_map(|line| crate::transcript::wrap_line_to_width(line, inner.width.max(1) as usize))
+        .collect();
+    let max_scroll = lines
+        .len()
+        .saturating_sub(rows[0].height as usize)
+        .min(u16::MAX as usize) as u16;
+    let offset = scroll.min(max_scroll);
     frame.render_widget(
-        Paragraph::new(Text::from(lines))
+        Paragraph::new(lines)
             .style(theme.surface_style())
-            .wrap(Wrap { trim: false }),
+            .scroll((offset, 0)),
         rows[0],
     );
+    if max_scroll > 0 {
+        frame.render_widget(
+            Paragraph::new(format!(
+                "PgUp/PgDn details · {} / {}",
+                offset + 1,
+                max_scroll.saturating_add(1)
+            ))
+            .style(theme.muted_style()),
+            rows[1],
+        );
+    }
 
-    let mut x_cursor = rows[1].x;
     for (idx, choice) in req.choices.iter().enumerate() {
         let label = match choice {
             soteria_core::workbench::ApprovalChoice::Deny => "Deny",
             soteria_core::workbench::ApprovalChoice::AllowOnce => "Allow once",
-            soteria_core::workbench::ApprovalChoice::AllowSession => "Allow for session",
+            soteria_core::workbench::ApprovalChoice::AllowSession => match req.tool_name.as_str() {
+                "Bash" => "Allow routine Bash for session",
+                "Edit" => "Allow Edit for session",
+                "Write" => "Allow Write for session",
+                _ => "Allow for session",
+            },
             soteria_core::workbench::ApprovalChoice::AllowPersistent => "Full access",
             soteria_core::workbench::ApprovalChoice::EditScope => "Edit scope",
         };
@@ -820,26 +857,20 @@ fn render_approval_modal(
         } else {
             format!("   {label} ")
         };
-        let bw = text.width() as u16;
-        if x_cursor + bw <= rows[1].x + rows[1].width {
-            let rect = Rect {
-                x: x_cursor,
-                y: rows[1].y,
-                width: bw,
-                height: 1,
-            };
-            let style = if active {
-                Style::default()
-                    .bg(theme.selection)
-                    .fg(theme.accent)
-                    .add_modifier(Modifier::BOLD)
-            } else {
-                Style::default().bg(theme.surface).fg(theme.fg)
-            };
-            frame.render_widget(Paragraph::new(text).style(style), rect);
-            hits.modal_buttons.push((rect, idx));
-            x_cursor += bw + 2;
+        if idx >= rows[2].height as usize {
+            break;
         }
+        let rect = Rect::new(rows[2].x, rows[2].y + idx as u16, rows[2].width, 1);
+        let style = if active {
+            Style::default()
+                .bg(theme.selection)
+                .fg(theme.accent)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            theme.surface_style()
+        };
+        frame.render_widget(Paragraph::new(text).style(style), rect);
+        hits.modal_buttons.push((rect, idx));
     }
 }
 

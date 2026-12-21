@@ -2,6 +2,7 @@
 
 pub mod commands;
 pub mod compact;
+mod computer;
 pub mod computer_use;
 pub mod connectors;
 pub mod export;

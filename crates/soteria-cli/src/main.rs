@@ -51,6 +51,10 @@ struct Cli {
     #[arg(long = "resume")]
     resume: Option<String>,
 
+    /// Permit requests for native AX input for this exact macOS bundle ID. Each action still needs approval.
+    #[arg(long = "control-app", value_name = "BUNDLE_ID")]
+    control_apps: Vec<String>,
+
     /// Disable terminal mouse capture
     #[arg(long = "no-mouse")]
     no_mouse: bool,
@@ -62,6 +66,9 @@ struct Cli {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    if std::env::args().nth(1).as_deref() == Some("--cu-browser") {
+        std::process::exit(soteria_agent_s::macos_native::run_private_browser());
+    }
     if std::env::args().nth(1).as_deref() == Some("--cu-hud") {
         std::process::exit(soteria_agent_s::macos_native::run_cu_hud_process());
     }
@@ -164,6 +171,7 @@ async fn main() -> Result<()> {
             .map_err(|e| anyhow::anyhow!(e))?
     };
 
+    let session = session.with_control_apps(cli.control_apps);
     if let Some(prompt) = cli.print {
         if prompt.trim_start().starts_with('/') {
             if let Some(target) = prompt.trim().strip_prefix("/computer-use inspect ") {

@@ -6,7 +6,10 @@ fn main() {
         use std::process::Command;
 
         println!("cargo:rerun-if-changed=native/macos_bridge.m");
+        println!("cargo:rerun-if-changed=native/window_controls.inc");
 
+        println!("cargo:rerun-if-changed=native/browser_window.inc");
+        println!("cargo:rustc-link-lib=framework=WebKit");
         let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
         let obj_path = out_dir.join("macos_bridge.o");
         let lib_path = out_dir.join("libmacos_bridge.a");

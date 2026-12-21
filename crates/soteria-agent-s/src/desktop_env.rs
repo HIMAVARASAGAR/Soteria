@@ -1,6 +1,7 @@
 //! Observation screenshots, pure-Rust PNG codec & visual marker canvas,
 //! and ComputerEnvironment implementations (`MockComputerEnvironment`, `HostDesktopEnvironment`)
 //! gated by Soteria TrustMode & structured user approval.
+//! Soteria optimizes the screenshot codec and offloads blocking observation work.
 
 use crate::aci::GroundedCommand;
 use async_trait::async_trait;
@@ -136,24 +137,54 @@ impl RgbaCanvas {
         let nw = ((self.width as f64) * scale).round().max(1.0) as u32;
         let nh = ((self.height as f64) * scale).round().max(1.0) as u32;
         let mut out = vec![0u8; (nw as usize) * (nh as usize) * 4];
+        // At exactly 2:1 every bilinear sample is centered on four source
+        // pixels. Integer rounding gives the same RGBA values, including ties.
+        if nw.checked_mul(2) == Some(self.width) && nh.checked_mul(2) == Some(self.height) {
+            let stride = self.width as usize * 4;
+            for (rows, dst) in self
+                .data
+                .chunks_exact(stride * 2)
+                .zip(out.chunks_exact_mut(stride / 2))
+            {
+                let (top, bottom) = rows.split_at(stride);
+                for ((a, b), pixel) in top
+                    .chunks_exact(8)
+                    .zip(bottom.chunks_exact(8))
+                    .zip(dst.chunks_exact_mut(4))
+                {
+                    for c in 0..4 {
+                        let sum = a[c] as u16 + a[c + 4] as u16 + b[c] as u16 + b[c + 4] as u16;
+                        pixel[c] = ((sum + 2) / 4) as u8;
+                    }
+                }
+            }
+            return Self {
+                width: nw,
+                height: nh,
+                data: out,
+            };
+        }
         let x_ratio = self.width as f64 / nw as f64;
         let y_ratio = self.height as f64 / nh as f64;
+        let columns: Vec<_> = (0..nw)
+            .map(|nx| {
+                let sx = ((nx as f64 + 0.5) * x_ratio - 0.5).clamp(0.0, (self.width - 1) as f64);
+                let x0 = sx.floor() as usize;
+                (x0, (x0 + 1).min((self.width - 1) as usize), sx - x0 as f64)
+            })
+            .collect();
         for ny in 0..nh {
             let sy = ((ny as f64 + 0.5) * y_ratio - 0.5).clamp(0.0, (self.height - 1) as f64);
             let y0 = sy.floor() as usize;
             let y1 = (y0 + 1).min((self.height - 1) as usize);
             let fy = sy - y0 as f64;
-            for nx in 0..nw {
-                let sx = ((nx as f64 + 0.5) * x_ratio - 0.5).clamp(0.0, (self.width - 1) as f64);
-                let x0 = sx.floor() as usize;
-                let x1 = (x0 + 1).min((self.width - 1) as usize);
-                let fx = sx - x0 as f64;
+            for (nx, &(x0, x1, fx)) in columns.iter().enumerate() {
                 let w = self.width as usize;
                 let i00 = (y0 * w + x0) * 4;
                 let i10 = (y0 * w + x1) * 4;
                 let i01 = (y1 * w + x0) * 4;
                 let i11 = (y1 * w + x1) * 4;
-                let dst = ((ny as usize) * (nw as usize) + (nx as usize)) * 4;
+                let dst = ((ny as usize) * (nw as usize) + nx) * 4;
                 for c in 0..4 {
                     let top =
                         self.data[i00 + c] as f64 * (1.0 - fx) + self.data[i10 + c] as f64 * fx;
@@ -172,13 +203,15 @@ impl RgbaCanvas {
 
     pub fn encode_png(&self) -> Vec<u8> {
         let row_bytes = (self.width as usize) * 4;
-        let mut raw = Vec::with_capacity((row_bytes + 1) * (self.height as usize));
-        for y in 0..self.height as usize {
-            raw.push(1); // PNG Sub filter drastically reduces UI screenshot payload sizes
+        let mut raw = vec![0; (row_bytes + 1) * self.height as usize];
+        for (y, scan) in raw.chunks_exact_mut(row_bytes + 1).enumerate() {
+            scan[0] = 1; // PNG Sub filter
             let row = &self.data[y * row_bytes..(y + 1) * row_bytes];
-            for x in 0..row_bytes {
-                let left = if x >= 4 { row[x - 4] } else { 0 };
-                raw.push(row[x].wrapping_sub(left));
+            if !row.is_empty() {
+                scan[1..5].copy_from_slice(&row[..4]);
+                for ((dst, &val), &left) in scan[5..].iter_mut().zip(&row[4..]).zip(row) {
+                    *dst = val.wrapping_sub(left);
+                }
             }
         }
         let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
@@ -238,40 +271,50 @@ impl RgbaCanvas {
         dec.read_to_end(&mut inflated)
             .map_err(|e| format!("PNG zlib decode failed: {e}"))?;
         let stride = (width as usize) * bpp;
+        if inflated.len() / (stride + 1) < height as usize {
+            return Err("Truncated PNG scanline".into());
+        }
         let mut data = vec![255u8; (width as usize) * (height as usize) * 4];
-        let mut prev_row = vec![0u8; stride];
-        for y in 0..height as usize {
-            let row_start = y * (stride + 1);
-            if row_start + 1 + stride > inflated.len() {
-                return Err("Truncated PNG scanline".into());
+        let zeros = vec![0u8; stride];
+        let mut prev: &[u8] = &zeros;
+        for (scan, dst) in inflated
+            .chunks_exact_mut(stride + 1)
+            .zip(data.chunks_exact_mut(width as usize * 4))
+        {
+            let (filter, cur) = scan.split_first_mut().unwrap();
+            match *filter {
+                0 => {}
+                1 => {
+                    for i in bpp..stride {
+                        cur[i] = cur[i].wrapping_add(cur[i - bpp]);
+                    }
+                }
+                2 => {
+                    for (v, &up) in cur.iter_mut().zip(prev) {
+                        *v = v.wrapping_add(up);
+                    }
+                }
+                3 | 4 => {
+                    for i in 0..stride {
+                        let left = if i >= bpp { cur[i - bpp] } else { 0 };
+                        let predictor = if *filter == 3 {
+                            ((left as u16 + prev[i] as u16) / 2) as u8
+                        } else {
+                            paeth(left, prev[i], if i >= bpp { prev[i - bpp] } else { 0 })
+                        };
+                        cur[i] = cur[i].wrapping_add(predictor);
+                    }
+                }
+                other => return Err(format!("Unsupported PNG filter {other}")),
             }
-            let filter = inflated[row_start];
-            let mut cur = inflated[row_start + 1..row_start + 1 + stride].to_vec();
-            for i in 0..stride {
-                let left = if i >= bpp { cur[i - bpp] } else { 0 };
-                let up = prev_row[i];
-                let up_left = if i >= bpp { prev_row[i - bpp] } else { 0 };
-                cur[i] = match filter {
-                    0 => cur[i],
-                    1 => cur[i].wrapping_add(left),
-                    2 => cur[i].wrapping_add(up),
-                    3 => cur[i].wrapping_add(((left as u16 + up as u16) / 2) as u8),
-                    4 => cur[i].wrapping_add(paeth(left, up, up_left)),
-                    other => return Err(format!("Unsupported PNG filter {other}")),
-                };
-            }
-            for x in 0..width as usize {
-                let dst = (y * (width as usize) + x) * 4;
-                if bpp == 4 {
-                    data[dst..dst + 4].copy_from_slice(&cur[x * 4..x * 4 + 4]);
-                } else {
-                    data[dst] = cur[x * 3];
-                    data[dst + 1] = cur[x * 3 + 1];
-                    data[dst + 2] = cur[x * 3 + 2];
-                    data[dst + 3] = 255;
+            if bpp == 4 {
+                dst.copy_from_slice(cur);
+            } else {
+                for (rgba, rgb) in dst.chunks_exact_mut(4).zip(cur.chunks_exact(3)) {
+                    rgba[..3].copy_from_slice(rgb);
                 }
             }
-            prev_row = cur;
+            prev = cur;
         }
         Ok(Self {
             width,
@@ -534,6 +577,26 @@ pub fn probe_host_computer_use() -> ComputerUseHostProbe {
     }
 }
 
+fn prepare_frame(bytes: Vec<u8>) -> Result<Observation, String> {
+    let decoded = RgbaCanvas::decode_png(&bytes)?;
+    let resize = decoded.width.max(decoded.height) > 1280;
+    let frame = if resize {
+        decoded.downscale_max_dim(1280)
+    } else {
+        decoded
+    };
+    let encoded = frame.encode_png();
+    Ok(Observation {
+        screenshot_png: if resize || encoded.len() < bytes.len() {
+            encoded
+        } else {
+            bytes
+        },
+        width: frame.width,
+        height: frame.height,
+    })
+}
+
 fn clean_observation(text: &str) -> String {
     use soteria_core::redaction::{redact_secrets, sanitize_terminal_text};
     redact_secrets(&sanitize_terminal_text(text))
@@ -645,7 +708,7 @@ impl HostDesktopEnvironment {
         }
     }
 
-    fn resolve_target_window(&self) -> Result<crate::macos_native::TargetWindowInfo, String> {
+    pub fn resolve_target_window(&self) -> Result<crate::macos_native::TargetWindowInfo, String> {
         use crate::macos_native::WindowDiscoveryResult;
         let app = self
             .target_app
@@ -787,7 +850,11 @@ impl ComputerEnvironment for HostDesktopEnvironment {
     }
     async fn ax_read_page(&self, max_chars: usize) -> Option<String> {
         let win = self.resolve_target_window().ok()?;
-        let text = crate::macos_native::read_ax_text(win.pid, win.window_id, max_chars)?;
+        let text = tokio::task::spawn_blocking(move || {
+            crate::macos_native::read_ax_text(win.pid, win.window_id, max_chars)
+        })
+        .await
+        .ok()??;
         self.resolve_target_window().ok()?;
         Some(clean_observation(&text))
     }
@@ -889,27 +956,16 @@ impl ComputerEnvironment for HostDesktopEnvironment {
                 }
             ));
         }
-        let decoded = RgbaCanvas::decode_png(&bytes).map_err(|e| {
-            format!(
-                "Captured file for `{}` (wid={}, {} bytes) was not a valid PNG: {e}",
-                win.title,
-                win.window_id,
-                bytes.len()
-            )
-        })?;
-        let (orig_w, orig_h) = (decoded.width, decoded.height);
-        let scaled = if orig_w.max(orig_h) > 1280 {
-            decoded.downscale_max_dim(1280)
-        } else {
-            decoded
-        };
-        let encoded = scaled.encode_png();
-        let final_bytes =
-            if scaled.width != orig_w || scaled.height != orig_h || encoded.len() < bytes.len() {
-                encoded
-            } else {
-                bytes
-            };
+        let len = bytes.len();
+        let obs = tokio::task::spawn_blocking(move || prepare_frame(bytes))
+            .await
+            .map_err(|e| format!("Screenshot processing failed: {e}"))?
+            .map_err(|e| {
+                format!(
+                    "Captured file for `{}` (wid={}, {len} bytes) was not a valid PNG: {e}",
+                    win.title, win.window_id
+                )
+            })?;
         *self.preview_path.lock().expect("preview") = Some(frame);
         let norm = *self.last_norm_cursor.lock().expect("norm cursor");
         self.hud.refresh_frame(
@@ -921,14 +977,10 @@ impl ComputerEnvironment for HostDesktopEnvironment {
                 .map(|f| f.0.as_path()),
             norm,
         );
-        *self.last_capture_dims.lock().expect("capture dims") = Some((scaled.width, scaled.height));
+        *self.last_capture_dims.lock().expect("capture dims") = Some((obs.width, obs.height));
         *self.last_capture_bounds.lock().expect("capture bounds") =
             Some((win.x, win.y, win.width, win.height));
-        Ok(Observation {
-            screenshot_png: final_bytes,
-            width: scaled.width,
-            height: scaled.height,
-        })
+        Ok(obs)
     }
 
     async fn execute_grounded(&self, cmd: &GroundedCommand) -> Result<String, String> {
@@ -951,9 +1003,7 @@ impl ComputerEnvironment for HostDesktopEnvironment {
                     return Ok(ax_text);
                 }
                 let obs = self.capture_observation().await?;
-                if let Ok((_, els)) =
-                    crate::aci::extract_ocr_elements_with_tesseract(&obs.screenshot_png)
-                {
+                if let Ok((_, els)) = crate::aci::read_ocr(&obs.screenshot_png).await {
                     let preview: String = els
                         .into_iter()
                         .map(|e| e.text.trim().to_string())
@@ -1242,6 +1292,53 @@ mod tests {
         assert_eq!(scaled.height, 900);
         let roundtrip = RgbaCanvas::decode_png(&scaled.encode_png()).unwrap();
         assert_eq!((roundtrip.width, roundtrip.height), (1440, 900));
+    }
+
+    #[test]
+    fn retina_average_rounds_each_channel_and_preserves_transparency() {
+        let frame = RgbaCanvas {
+            width: 2,
+            height: 2,
+            data: vec![0, 0, 255, 0, 1, 1, 255, 255, 0, 1, 255, 0, 0, 0, 254, 255],
+        };
+        assert_eq!(frame.downscale_max_dim(1).data, [0, 1, 255, 128]);
+    }
+
+    #[test]
+    fn decode_mixed_png_filters_with_rgb_and_alpha() {
+        // Two pixels with identical channels per row. Encoded sample values
+        // exercise None, Sub, Up, Average and Paeth in sequence.
+        for (color, bpp) in [(2u8, 3), (6, 4)] {
+            let mut raw = Vec::new();
+            for (filter, left, right) in
+                [(0, 10, 12), (1, 20, 2), (2, 10, 10), (3, 25, 6), (4, 10, 2)]
+            {
+                raw.push(filter);
+                raw.extend(std::iter::repeat_n(left, bpp));
+                raw.extend(std::iter::repeat_n(right, bpp));
+            }
+            let mut z = ZlibEncoder::new(Vec::new(), Compression::default());
+            z.write_all(&raw).unwrap();
+            let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+            push_png_chunk(
+                &mut png,
+                b"IHDR",
+                &[0, 0, 0, 2, 0, 0, 0, 5, 8, color, 0, 0, 0],
+            );
+            push_png_chunk(&mut png, b"IDAT", &z.finish().unwrap());
+            push_png_chunk(&mut png, b"IEND", &[]);
+            let canvas = RgbaCanvas::decode_png(&png).unwrap();
+            for (pixel, expected) in canvas
+                .data
+                .chunks_exact(4)
+                .zip([10, 12, 20, 22, 30, 32, 40, 42, 50, 52])
+            {
+                assert_eq!(&pixel[..bpp], vec![expected; bpp]);
+                if bpp == 3 {
+                    assert_eq!(pixel[3], 255);
+                }
+            }
+        }
     }
 
     #[test]

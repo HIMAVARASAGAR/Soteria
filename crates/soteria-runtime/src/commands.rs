@@ -270,7 +270,7 @@ pub const COMMANDS: &[CommandSpec] = &[
         id: CommandId::Permissions,
         slash: "/permissions",
         aliases: &["/perms"],
-        arguments: "[read-only|ask|allow-edits|full-access]",
+        arguments: "[status|read-only|ask|allow-edits|full-access]",
         label: "Choose session permission mode (read-only, ask, allow-edits, full-access)",
         category: "Security",
     },
@@ -366,8 +366,8 @@ pub const COMMANDS: &[CommandSpec] = &[
         id: CommandId::ComputerUse,
         slash: "/computer-use",
         aliases: &["/agent-s"],
-        arguments: "[status|run <instruction>]",
-        label: "Inspect computer-use readiness or run Agent-S3 GUI/code task",
+        arguments: "[status|setup|inspect <app>]",
+        label: "Read a window locally or configure ComputerUse",
         category: "Orchestration",
     },
     CommandSpec {
@@ -494,13 +494,8 @@ Estimated tokens: {}\n",
         CommandId::Tag => session.tag_current_session(args),
         CommandId::Memory => Ok(session.memory_report(args)),
         CommandId::Permissions => {
-            if args.is_empty() {
-                Ok(format!(
-                    "Trust mode: {:?}\nPermission mode: {:?}\nWorkspace: {}",
-                    session.trust_mode(),
-                    session.permission_mode(),
-                    session.cwd.display()
-                ))
+            if args.is_empty() || args.eq_ignore_ascii_case("status") {
+                Ok(session.permission_report())
             } else {
                 Err("/permissions changes require interactive confirmation in the TUI.".into())
             }

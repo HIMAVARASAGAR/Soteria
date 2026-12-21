@@ -27,7 +27,7 @@ A provider-independent Rust workspace for building software, inspecting systems,
 </div>
 
 > [!IMPORTANT]
-> **Native Rust beta for Apple Silicon.** Check the exact version and availability before installation. This is a development release. ComputerUse is experimental, with read-only window observation and live host input disabled. Review every permission request.
+> **Native Rust beta for Apple Silicon.** Check the exact version and availability before installation. This is a development release. ComputerUse is experimental. This source build adds a private browser and opt-in native controls. Native input is off by default. Review every permission request.
 
 ## Overview
 
@@ -50,8 +50,8 @@ Use configured cloud or local model endpoints. Provider profiles, model discover
 Run security inspection, scanning and evidence/reporting workflows without requiring a model to perform the underlying analysis.
 </td>
 <td valign="top">
-<h3>04 — Visual observation</h3>
-An experimental native Agent-S subsystem combines vision-model reasoning, accessibility observations, grounding and scoped window capture.
+<h3>04 — ComputerUse</h3>
+The chat model can inspect controls in a private WebKit page or a selected macOS window, request an action and check the result. Agent-S remains available for visual inspection.
 </td>
 </tr>
 </table>
@@ -95,7 +95,10 @@ flowchart TD
     P --> M[Cloud / local models]
     RT --> A[Authorization and execution policy]
     A --> T[Built-in tools / MCP]
-    A --> C[Scoped ComputerUse observation]
+    A --> C[ComputerUse approval]
+    C --> D[Private WebKit page]
+    C --> N[Selected macOS window]
+    C --> V[Agent-S observation]
     RT --> O[Task orchestration]
     RT --> S[(Session storage)]
     RT --> E[Runtime events]
@@ -169,7 +172,7 @@ The native core does not require Node.js, Bun or Ink. Individual external integr
 | **Web and MCP** | Exa-backed search/fetch, MCP connections, plugin and hook infrastructure |
 | **Task execution** | Subagent orchestration foundations, scheduling, task dependencies and execution telemetry |
 | **Security workbench** | Deterministic inspection, scanning and evidence/reporting workflows |
-| **ComputerUse** | Experimental macOS window capture and accessibility-based observation; live host input disabled |
+| **ComputerUse** | Private WebKit controls, opt-in macOS Accessibility actions and approved window observations |
 | **Persistence** | Local SQLite sessions, resume, configuration and redacted transcript export |
 
 Provider features, authentication, model compatibility, operating-system support and individual workflows vary. The engineering records describe implementation milestones; they do not guarantee complete parity or security qualification.
@@ -182,11 +185,45 @@ Provider features, authentication, model compatibility, operating-system support
 | `/provider` | Manage provider profiles |
 | `/model` | Select a model |
 | `/context` | Inspect context usage |
-| `/computer-use` | Inspect ComputerUse configuration and available controls |
+| `/permissions` | Choose the session mode and review tool grants |
+| `/permissions status` | Show the active workspace, mode and grants |
+| `/computer-use` | Inspect settings, or press Enter to read a named window locally |
+| `/computer-use inspect Safari` | Read window text locally using macOS Accessibility with a scoped OCR fallback |
 | `/export` | Export the session transcript |
 | `Ctrl+P` | Open the command palette |
 | `Ctrl+O` | Inspect expanded conversation details |
 | `Esc` | Interrupt an active turn |
+
+### Workspace permissions
+
+In the interactive terminal, open `/permissions`, choose a row with the arrow keys and press Enter. Selecting any mode clears individual grants, including when you select the current mode again. `--trust-read-only` locks the session.
+
+| Command | Workspace behavior |
+| :--- | :--- |
+| `/permissions read-only` | Block edits, writes, shell commands and ComputerUse. |
+| `/permissions ask` | Prompt for each workspace mutation unless you grant a tool for the session. |
+| `/permissions allow-edits` | Allow workspace Write and Edit. Ask for Bash. |
+| `/permissions full-access` | Allow workspace Write, Edit and routine sandboxed Bash. |
+
+In the approval dialog use **Deny**, **Allow once** or, when offered, **Allow for session**. A session grant covers later eligible calls of that tool in this workspace, including different arguments. Write, Edit and Bash have separate grants. Use PgUp and PgDn to inspect longer requests. Check grants with `/permissions status` and clear them with `/permissions ask`. Print mode can display status only.
+
+Workspace containment, credential checks and shell sandbox rules still apply. Recognized higher-risk commands need a one-time decision or are blocked. Command classification is heuristic. A sandboxed command can still modify or delete project files. Computer actions require separate approval in every mode that permits them.
+
+### Choosing a ComputerUse path
+
+These instructions describe this source build on macOS. Use a trusted test workspace with non-sensitive content and a tool-capable chat model.
+
+- **Private browser.** Ask in chat, for example, “Use the private browser to open my demo at http://127.0.0.1:8000/, click Save once and verify the Saved heading.” Use a running demo you control. A dedicated, nonpersistent WebKit window opens for the turn. Provide a public HTTPS or loopback HTTP(S) URL. Main-frame navigation stays on that origin. Ordinary page resources and scripts can still make network requests. Personal browser cookies and tabs are separate.
+- **Native app.** Name the exact bundle ID of one already-open, visible window. For a non-sensitive test app, start Soteria with `--control-app com.apple.calculator` to allow action requests for that bundle. Each action still asks. The backend uses supported Accessibility actions. If it cannot identify the AX window reliably, input stays disabled. A separately approved window image may be available with Screen Recording on macOS 14.2 or later. No global input fallback is used by these tools.
+- **Local inspection.** Run `/computer-use inspect Safari` to read window text locally with a scoped OCR fallback. This command makes no model request. The older `ComputerUse` tool remains a read-only Agent-S visual path. It uses a single verified snapshot by default and a planning loop for repeated observation.
+
+The chat model starts with `computer_observe` and can use `computer_find`, `computer_click`, `computer_type`, `computer_scroll`, `computer_press`, `computer_wait_for` and `computer_verify`. A view ID belongs to a single observation. An action consumes its reference. Check the requested outcome before assuming success. Typing replaces a supported field, and key support is limited to Enter and Escape. The structured view is bounded and can miss canvas content, frames, custom controls and offscreen elements.
+
+The preview shows the target and a visual pointer. **Pause** invalidates pending action references. **Take over** pauses the browser for manual interaction or stops native automation. **Stop** cancels the turn. A dispatched action may already have taken effect. The browser closes at turn end.
+
+The initial inspection authorizes structured reads of that target for the turn. Each image request needs approval. Approved pixels go to the next model request only. Visible text, tool arguments and results can appear in chat history, logs and configured hooks. Avoid credentials and private data. For an offscreen check with a synthetic page and mock chat provider, run `python3 scripts/test-computer-use.py` on macOS with the locked dependencies already cached.
+
+To reproduce the offline benchmark, run `cargo test --release --locked --offline -p soteria-agent-s --test observation -- observation_benchmark --ignored --nocapture`. It uses synthetic images and a simulated 100 ms delay per model call. It never accesses your desktop.
 
 ## Development status
 
@@ -201,7 +238,7 @@ Current priorities:
 
 - Harden authorization scope and enforce consistent execution boundaries across tools and subprocesses.
 - Improve agent termination, verified task completion, model efficiency and recovery behavior.
-- Refine scoped ComputerUse observation and native previews before enabling interactive host control.
+- Validate opt-in Accessibility controls and preview behavior across more macOS applications.
 - Improve conversation grouping, readable tool details and inline visual artifacts.
 - Verify additional platforms and continue functional parity testing.
 
@@ -230,7 +267,7 @@ See [the release guide](RELEASING.md) for locked builds, archive checks and beta
 
 ## Security and responsible use
 
-Use Soteria only on systems and repositories that you own or are explicitly authorized to inspect. Treat model-generated commands and untrusted web or UI content as data requiring validation. Keep live host input disabled at this checkpoint, review tool permissions, and avoid running experiments in environments containing sensitive data.
+Use Soteria only on systems and repositories that you own or are explicitly authorized to inspect. Treat model-generated commands and untrusted web or UI content as data requiring validation. Enable native control only for intended test apps, review each request and avoid sensitive data.
 
 Do not publish API keys, provider configuration secrets, personal session exports or raw screenshots. The repository's ignore rules reduce accidental inclusion of local artifacts; they do not replace secret scanning or manual review.
 

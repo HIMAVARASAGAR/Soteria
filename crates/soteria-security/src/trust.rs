@@ -42,12 +42,10 @@ impl PermissionMode {
 
     pub fn description(self) -> &'static str {
         match self {
-            Self::ReadOnly => "Inspection only; blocks edits, writes, and shell commands",
-            Self::Ask => "Prompt before workspace edits, writes, and shell commands",
-            Self::AllowEditsSession => {
-                "Auto-approve Write and Edit in workspace; still ask for Bash"
-            }
-            Self::FullAccess => "Auto-approve Write, Edit, and Bash in this workspace",
+            Self::ReadOnly => "Inspect only. No edits or shell commands.",
+            Self::Ask => "Ask before Write, Edit and Bash.",
+            Self::AllowEditsSession => "Allow Write and Edit. Ask for Bash.",
+            Self::FullAccess => "Allow Write, Edit and routine Bash.",
         }
     }
 }
@@ -100,11 +98,12 @@ impl WorkspaceTrustPolicy {
                 "Cannot leave ReadOnly mode when --trust-read-only was specified at launch.",
             );
         }
+        // A deliberate mode selection resets exceptions, including Ask -> Ask.
+        self.session_grants.clear();
         match mode {
             PermissionMode::ReadOnly => {
                 self.trust_mode = TrustMode::ReadOnly;
                 self.permission_mode = PermissionMode::ReadOnly;
-                self.session_grants.clear();
             }
             PermissionMode::Ask
             | PermissionMode::AllowEditsSession
@@ -164,10 +163,7 @@ impl WorkspaceTrustPolicy {
             PermissionMode::ReadOnly => ToolAuthorization::Deny(
                 "Tool blocked in read-only mode. Trust this workspace and select a mode that permits commands or edits.",
             ),
-            PermissionMode::FullAccess
-                if !tool_name.eq_ignore_ascii_case("ComputerUse")
-                    && !tool_name.eq_ignore_ascii_case("AgentS") =>
-            {
+            PermissionMode::FullAccess if matches!(tool_name, "Write" | "Edit" | "Bash") => {
                 ToolAuthorization::Allow
             }
             PermissionMode::AllowEditsSession if matches!(tool_name, "Write" | "Edit") => {
@@ -179,6 +175,13 @@ impl WorkspaceTrustPolicy {
 
     pub fn has_session_grant(&self, key: &str) -> bool {
         !self.is_read_only() && self.session_grants.contains(key)
+    }
+
+    pub fn granted_tools(&self) -> Vec<&'static str> {
+        ["Write", "Edit", "Bash"]
+            .into_iter()
+            .filter(|name| self.has_session_grant(&format!("tool:{name}")))
+            .collect()
     }
 
     pub fn grant_exact_request(&mut self, key: String) {

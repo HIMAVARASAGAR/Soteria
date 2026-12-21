@@ -78,6 +78,7 @@ pub enum ModalState {
     Approval {
         request: Box<StructuredApprovalRequest>,
         selected_idx: usize,
+        scroll: u16,
     },
     CommandPalette {
         query: String,
@@ -91,6 +92,7 @@ pub enum ModalState {
     },
     PermissionsPicker {
         selected: usize,
+        grants: Vec<&'static str>,
     },
     Providers(Box<crate::provider_manager::Manager>),
     Management(Box<crate::management::ManagementModal>),
@@ -969,6 +971,7 @@ fn apply_runtime_event(state: &mut AppStateSnapshot, ev: RuntimeEvent, session: 
             state.modal = ModalState::Approval {
                 request: approval,
                 selected_idx: 0,
+                scroll: 0,
             };
         }
         RuntimeEvent::PermissionResolved { approved, .. } => {
@@ -1173,11 +1176,15 @@ fn handle_key_event(
         ModalState::Approval {
             request,
             selected_idx,
+            scroll,
         } => {
             let req_id = request.id.clone();
             let count = request.choices.len().max(1);
             let mut resolved_choice = None;
             match key.code {
+                KeyCode::PageDown => *scroll = scroll.saturating_add(3),
+                KeyCode::PageUp => *scroll = scroll.saturating_sub(3),
+                KeyCode::Home => *scroll = 0,
                 KeyCode::Left | KeyCode::Up => *selected_idx = (*selected_idx + count - 1) % count,
                 KeyCode::Right | KeyCode::Down | KeyCode::Tab => {
                     *selected_idx = (*selected_idx + 1) % count
@@ -1190,11 +1197,6 @@ fn handle_key_event(
                 }
                 KeyCode::Char('s') if request.choices.contains(&ApprovalChoice::AllowSession) => {
                     resolved_choice = Some(ApprovalChoice::AllowSession);
-                }
-                KeyCode::Char('f')
-                    if request.choices.contains(&ApprovalChoice::AllowPersistent) =>
-                {
-                    resolved_choice = Some(ApprovalChoice::AllowPersistent);
                 }
                 KeyCode::Enter => {
                     resolved_choice = Some(
@@ -1215,7 +1217,7 @@ fn handle_key_event(
             }
             return false;
         }
-        ModalState::PermissionsPicker { selected } => {
+        ModalState::PermissionsPicker { selected, .. } => {
             const MODES: [PermissionMode; 4] = [
                 PermissionMode::ReadOnly,
                 PermissionMode::Ask,
@@ -1833,7 +1835,7 @@ fn apply_permission_mode(
             state.permission_mode = session.permission_mode();
             state.transcript.push(TranscriptItem::SystemNotice {
                 text: format!(
-                    "Session permissions set to {}: {}",
+                    "{} · {} Previous tool grants cleared.",
                     mode.label(),
                     mode.description()
                 ),
@@ -2294,27 +2296,21 @@ fn handle_composer_submit(
                         PermissionMode::AllowEditsSession => 2,
                         PermissionMode::FullAccess => 3,
                     };
-                    state.modal = ModalState::PermissionsPicker { selected };
+                    state.modal = ModalState::PermissionsPicker { selected, grants: session.session_grants() };
                 }
                 "status" => {
-                    let mode = session.permission_mode();
                     state.transcript.push(TranscriptItem::SystemNotice {
-                        text: format!(
-                            "Permission mode: {} ({:?} · trust {:?})\nUse `/permissions` to pick interactively, or `/permissions [read-only|ask|allow-edits|full-access]`.",
-                            mode.label(),
-                            mode,
-                            session.trust_mode(),
-                        ),
+                        text: session.permission_report(),
                         is_error: false,
                     });
                 }
                 "read-only" | "readonly" => {
                     apply_permission_mode(state, session, PermissionMode::ReadOnly);
                 }
-                "ask" | "trusted" => {
+                "ask" | "trusted" | "prompt" => {
                     apply_permission_mode(state, session, PermissionMode::Ask);
                 }
-                "allow-edits" | "edits" | "session-edits" => {
+                "allow-edits" | "edits" | "session-edits" | "session" => {
                     apply_permission_mode(state, session, PermissionMode::AllowEditsSession);
                 }
                 "full-access" | "full" | "bypass" => {
@@ -2535,62 +2531,21 @@ fn handle_composer_submit(
                     crate::management::open_computer_use_setup(state, session);
                 } else if let Some(target) = trimmed.strip_prefix("inspect ") {
                     let target = target.trim().to_owned();
-                    let session = session.clone();
-                    let notices = state.notice_tx.clone();
-                    tokio::spawn(async move {
-                        let result = session.inspect_computer_window(&target).await;
-                        if let Some(tx) = notices {
-                            let _ = tx.send(match result { Ok(text) => (text, false), Err(err) => (err, true) });
-                        }
+                    state.transcript.push(TranscriptItem::SystemNotice {
+                        text: format!("Reading {target} locally…"),
+                        is_error: false,
                     });
+                    inspect_window(session.clone(), state.notice_tx.clone(), target);
                 } else if trimmed == "status" {
                     state.transcript.push(TranscriptItem::SystemNotice {
                         text: session.computer_use_status_report(),
                         is_error: false,
                     });
                 } else {
-                    let instr = trimmed
-                        .strip_prefix("run ")
-                        .unwrap_or(trimmed)
-                        .trim()
-                        .to_string();
-                    if instr.is_empty() {
-                        state.transcript.push(TranscriptItem::SystemNotice {
-                            text: "Usage: /computer-use [setup|status|run <instruction>]".into(),
-                            is_error: true,
-                        });
-                    } else {
-                        let s = session.clone();
-                        let notice_tx = state.notice_tx.clone();
-                        state.transcript.push(TranscriptItem::SystemNotice {
-                            text: format!("Starting Agent-S3 task: {instr}"),
-                            is_error: false,
-                        });
-                        tokio::spawn(async move {
-                            let res = s
-                                .run_computer_use_task(
-                                    &instr,
-                                    12,
-                                    true,
-                                    tokio_util::sync::CancellationToken::new(),
-                                )
-                                .await;
-                            let (msg, is_err) = match res {
-                                Ok(rep) => (
-                                    format!(
-                                        "Agent-S3 {} · {} step(s).",
-                                        rep.completion_status,
-                                        rep.telemetry.planning_steps
-                                    ),
-                                    rep.completion_status != "DONE",
-                                ),
-                                Err(e) => (format!("Agent-S3 failed: {e}"), true),
-                            };
-                            if let Some(tx) = notice_tx {
-                                let _ = tx.send((msg, is_err));
-                            }
-                        });
-                    }
+                    state.transcript.push(TranscriptItem::SystemNotice {
+                        text: "Use /computer-use inspect <app name> for local text. In chat, specify a private browser URL or a macOS bundle ID. Native actions need --control-app <bundle-id> at launch.".into(),
+                        is_error: true,
+                    });
                 }
             }
         }
@@ -2666,6 +2621,22 @@ fn handle_composer_submit(
 
     spawn_user_turn(state, session, text);
     false
+}
+
+pub(crate) fn inspect_window(
+    session: RuntimeSession,
+    notices: Option<tokio::sync::mpsc::UnboundedSender<(String, bool)>>,
+    target: String,
+) {
+    tokio::spawn(async move {
+        let result = session.inspect_computer_window(&target).await;
+        if let Some(tx) = notices {
+            let _ = tx.send(match result {
+                Ok(text) => (text, false),
+                Err(err) => (err, true),
+            });
+        }
+    });
 }
 
 fn detect_git_branch(cwd: &std::path::Path) -> Option<String> {
@@ -3154,6 +3125,51 @@ pub(crate) mod tests {
             modal_tx: None,
             notice_tx: None,
         }
+    }
+
+    #[test]
+    fn permissions_keyboard_shortcuts_and_launch_lock() {
+        let runtime = soteria_runtime::AgentSessionRuntime::new(
+            soteria_storage::StorageDb::open_in_memory().unwrap(),
+        );
+        let session = runtime
+            .create_session(
+                std::env::temp_dir().join("soteria-permission-test"),
+                TrustMode::ReadOnly,
+                None,
+            )
+            .unwrap();
+        let mut state = test_state(ModalState::None);
+        let cmd = |state: &mut AppStateSnapshot, arg: &str| {
+            handle_composer_submit(state, &session, format!("/permissions{arg}"), false);
+        };
+        cmd(&mut state, "");
+        assert!(matches!(
+            state.modal,
+            ModalState::PermissionsPicker { selected: 0, .. }
+        ));
+        for code in [KeyCode::Down, KeyCode::Down, KeyCode::Enter] {
+            handle_key_event(
+                &mut state,
+                &session,
+                crossterm::event::KeyEvent::new(code, KeyModifiers::NONE),
+            );
+        }
+        assert_eq!(session.permission_mode(), PermissionMode::AllowEditsSession);
+        for (arg, mode) in [
+            (" full-access", PermissionMode::FullAccess),
+            (" status", PermissionMode::FullAccess),
+            (" prompt", PermissionMode::Ask),
+            (" session", PermissionMode::AllowEditsSession),
+            (" read-only", PermissionMode::ReadOnly),
+        ] {
+            cmd(&mut state, arg);
+            assert_eq!(session.permission_mode(), mode);
+            assert_eq!(state.permission_mode, mode);
+        }
+        state.force_read_only = true;
+        cmd(&mut state, " full-access");
+        assert_eq!(session.permission_mode(), PermissionMode::ReadOnly);
     }
 
     #[test]

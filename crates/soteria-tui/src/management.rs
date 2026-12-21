@@ -64,7 +64,7 @@ pub enum PromptKind {
     ConnectorToken { id: String },
     McpAdd,
     PluginInstall,
-    ComputerUseRun,
+    ComputerUseInspect,
     TaskCreate,
     SetupCustomEndpoint { role: SetupRoleTarget },
     SetupCustomModel { role: SetupRoleTarget },
@@ -413,7 +413,7 @@ impl ManagementModal {
         use crate::app::FormInput::{Sentence, Trimmed};
         let policy = match kind {
             PromptKind::TaskCreate
-            | PromptKind::ComputerUseRun
+            | PromptKind::ComputerUseInspect
             | PromptKind::PluginInstall
             | PromptKind::McpAdd => Sentence,
             PromptKind::SetupReflectionModel
@@ -639,34 +639,10 @@ pub fn key(state: &mut AppStateSnapshot, session: &RuntimeSession, event: KeyEve
                             Err(e) => modal.status = e,
                         }
                     }
-                    PromptKind::ComputerUseRun if !value.is_empty() => {
-                        let s = session.clone();
-                        let notice_tx = state.notice_tx.clone();
-                        spawn_notice = Some((format!("Starting Agent-S3 task: {value}"), false));
+                    PromptKind::ComputerUseInspect if !value.is_empty() => {
+                        spawn_notice = Some((format!("Reading {value} locally…"), false));
                         close_modal = true;
-                        tokio::spawn(async move {
-                            let res = s
-                                .run_computer_use_task(
-                                    &value,
-                                    12,
-                                    true,
-                                    tokio_util::sync::CancellationToken::new(),
-                                )
-                                .await;
-                            let msg = match res {
-                                Ok(rep) => (
-                                    format!(
-                                        "Agent-S3 {} · {} step(s).",
-                                        rep.completion_status, rep.telemetry.planning_steps
-                                    ),
-                                    rep.completion_status != "DONE",
-                                ),
-                                Err(e) => (format!("Agent-S3 failed: {e}"), true),
-                            };
-                            if let Some(tx) = notice_tx {
-                                let _ = tx.send(msg);
-                            }
-                        });
+                        crate::app::inspect_window(session.clone(), state.notice_tx.clone(), value);
                     }
                     PromptKind::TaskCreate if !value.is_empty() => {
                         let task = session
@@ -1044,7 +1020,7 @@ pub fn key(state: &mut AppStateSnapshot, session: &RuntimeSession, event: KeyEve
                 modal.prompt = Some((PromptKind::PluginInstall, String::new()));
             }
             ManagementTab::ComputerUse => {
-                modal.prompt = Some((PromptKind::ComputerUseRun, String::new()));
+                modal.prompt = Some((PromptKind::ComputerUseInspect, String::new()));
             }
             ManagementTab::Agents => {
                 modal.prompt = Some((PromptKind::TaskCreate, String::new()));
@@ -1231,7 +1207,7 @@ pub fn key(state: &mut AppStateSnapshot, session: &RuntimeSession, event: KeyEve
                 }
             }
             ManagementTab::ComputerUse => {
-                modal.prompt = Some((PromptKind::ComputerUseRun, String::new()));
+                modal.prompt = Some((PromptKind::ComputerUseInspect, String::new()));
             }
             ManagementTab::Agents => {
                 session.reload_extensions();
@@ -1592,7 +1568,7 @@ pub fn render(
             }
             PromptKind::McpAdd => "Add MCP (`<name> <url-or-cmd> [args]`): ".into(),
             PromptKind::PluginInstall => "Install plugin (`<local-path-or-git-url>`): ".into(),
-            PromptKind::ComputerUseRun => "Agent-S3 task instruction: ".into(),
+            PromptKind::ComputerUseInspect => "Read locally · exact app name: ".into(),
             PromptKind::TaskCreate => "New DAG task subject: ".into(),
             PromptKind::SetupCustomEndpoint { role } => {
                 format!("Custom {:?} endpoint URL: ", role)
@@ -1645,7 +1621,7 @@ pub fn render(
             if modal.setup.is_some() {
                 "↑↓ navigate · Enter select/next · c custom input · b back · q re-qualify · s save · Esc exit setup"
             } else {
-                "s guided setup wizard · Enter/a run Agent-S3 task · p toggle Trust · r refresh probes"
+                "s guided setup wizard · Enter/a read window locally · p toggle Trust · r refresh probes"
             }
         }
         ManagementTab::Agents => "a create DAG task · r refresh telemetry",

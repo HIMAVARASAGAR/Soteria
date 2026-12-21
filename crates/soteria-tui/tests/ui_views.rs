@@ -666,3 +666,62 @@ fn setup_wizard_scroll_keeps_far_selection_visible_and_live_preview_renders() {
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn permission_modes_and_long_approvals_stay_reviewable() {
+    use soteria_core::workbench::ExecutionTier;
+    use soteria_security::approval::build_structured_approval_request;
+    for (width, height) in [(60, 20), (80, 24), (120, 30)] {
+        let mut state = base_state(SoteriaPaletteId::Obsidian);
+        let mut term = Terminal::new(TestBackend::new(width, height)).unwrap();
+        let mut hits = HitRegions::default();
+        state.force_read_only = true;
+        state.trust_mode = TrustMode::ReadOnly;
+        state.permission_mode = PermissionMode::ReadOnly;
+        state.modal = ModalState::PermissionsPicker {
+            selected: 0,
+            grants: vec![],
+        };
+        term.draw(|f| render_app(f, &state, &mut hits)).unwrap();
+        let text = buffer_text(&term);
+        for label in [
+            "Read-only",
+            "Tool grants · none",
+            "[locked] Ask every time",
+            "Allow edits for session",
+            "Full access (workspace)",
+        ] {
+            assert!(text.contains(label), "{text}");
+        }
+        assert_eq!(hits.modal_buttons.len(), 4);
+
+        let approval = build_structured_approval_request(
+            "r",
+            "s",
+            "Bash",
+            "t",
+            &serde_json::json!({"command":format!("echo {} end-of-command","x".repeat(1250))}),
+            Some("/tmp"),
+            ExecutionTier::Host,
+            None,
+        );
+        for scroll in [0, 1000] {
+            state.modal = ModalState::Approval {
+                request: Box::new(approval.clone()),
+                selected_idx: 2,
+                scroll,
+            };
+            term.draw(|f| render_app(f, &state, &mut hits)).unwrap();
+            let text = buffer_text(&term);
+            assert!(text.contains("PgUp/PgDn"), "{text}");
+            assert!(text.contains("› Allow routine Bash for session"), "{text}");
+            assert_eq!(hits.modal_buttons.len(), 3);
+            assert!(hits.modal_buttons.windows(2).all(|r| r[0].0.y < r[1].0.y));
+            if scroll == 0 {
+                assert!(text.contains("Execute Bash"))
+            } else {
+                assert!(text.contains("Reversible"), "{text}")
+            }
+        }
+    }
+}
