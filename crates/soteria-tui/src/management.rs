@@ -95,6 +95,8 @@ pub struct SourceOption {
     pub endpoint: Option<String>,
     pub is_custom_endpoint: bool,
     pub is_reuse_worker: bool,
+    pub is_follow_chat_model: bool,
+    pub is_same_as_worker_model: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -137,8 +139,9 @@ impl ComputerUseSetupWizard {
             option_idx: 0,
             loading: false,
             qual_report: None,
-            report_scroll:0,
-            status: "Step 1/6: Choose Worker planner/vision source (profile, session, or local endpoint).".into(),
+            report_scroll: 0,
+            status: "Step 1/6: Follow your active chat model, or pick a dedicated vision provider."
+                .into(),
         }
     }
 
@@ -146,19 +149,42 @@ impl ComputerUseSetupWizard {
         let mut out = Vec::new();
         if include_reuse_worker {
             out.push(SourceOption {
-                label: "Same provider source as Worker (independent Grounding model)".into(),
+                label: "Same model as planner (recommended — skip extra setup)".into(),
+                profile_id: None,
+                provider_kind: None,
+                endpoint: None,
+                is_custom_endpoint: false,
+                is_reuse_worker: false,
+                is_follow_chat_model: false,
+                is_same_as_worker_model: true,
+            });
+            out.push(SourceOption {
+                label: "Same provider, pick a different click model".into(),
                 profile_id: None,
                 provider_kind: None,
                 endpoint: None,
                 is_custom_endpoint: false,
                 is_reuse_worker: true,
+                is_follow_chat_model: false,
+                is_same_as_worker_model: false,
+            });
+        } else {
+            out.push(SourceOption {
+                label: "Follow active chat model (recommended — updates with /model)".into(),
+                profile_id: None,
+                provider_kind: None,
+                endpoint: None,
+                is_custom_endpoint: false,
+                is_reuse_worker: false,
+                is_follow_chat_model: true,
+                is_same_as_worker_model: false,
             });
         }
         let diag = session.diagnostics();
         let active_label = match (session.provider_label(), diag.model.as_deref()) {
-            (Some(p), Some(m)) => format!("Active session provider ({p} · current={m})"),
-            (Some(p), None) => format!("Active session provider ({p})"),
-            _ => "Active session provider (none configured)".into(),
+            (Some(p), Some(m)) => format!("Pick a model on active provider ({p} · current={m})"),
+            (Some(p), None) => format!("Pick a model on active provider ({p})"),
+            _ => "Pick a model on active provider (none configured)".into(),
         };
         out.push(SourceOption {
             label: active_label,
@@ -167,6 +193,8 @@ impl ComputerUseSetupWizard {
             endpoint: None,
             is_custom_endpoint: false,
             is_reuse_worker: false,
+            is_follow_chat_model: false,
+            is_same_as_worker_model: false,
         });
         if let Ok(profiles) = session.storage().profiles() {
             for p in profiles {
@@ -177,6 +205,8 @@ impl ComputerUseSetupWizard {
                     endpoint: Some(p.endpoint),
                     is_custom_endpoint: false,
                     is_reuse_worker: false,
+                    is_follow_chat_model: false,
+                    is_same_as_worker_model: false,
                 });
             }
         }
@@ -187,6 +217,8 @@ impl ComputerUseSetupWizard {
             endpoint: Some("http://localhost:11434/v1".into()),
             is_custom_endpoint: false,
             is_reuse_worker: false,
+            is_follow_chat_model: false,
+            is_same_as_worker_model: false,
         });
         out.push(SourceOption {
             label: "Local OpenAI-compatible VLM / GUI endpoint (http://127.0.0.1:8000/v1)".into(),
@@ -195,6 +227,8 @@ impl ComputerUseSetupWizard {
             endpoint: Some("http://127.0.0.1:8000/v1".into()),
             is_custom_endpoint: false,
             is_reuse_worker: false,
+            is_follow_chat_model: false,
+            is_same_as_worker_model: false,
         });
         out.push(SourceOption {
             label: "Custom OpenAI-compatible local/cloud endpoint URL...".into(),
@@ -203,6 +237,8 @@ impl ComputerUseSetupWizard {
             endpoint: None,
             is_custom_endpoint: true,
             is_reuse_worker: false,
+            is_follow_chat_model: false,
+            is_same_as_worker_model: false,
         });
         out
     }
@@ -709,7 +745,26 @@ pub fn key(state: &mut AppStateSnapshot, session: &RuntimeSession, event: KeyEve
                     KeyCode::End => wiz.source_idx = len.saturating_sub(1),
                     KeyCode::Enter => {
                         if let Some(opt) = wiz.sources.get(wiz.source_idx).cloned() {
-                            if opt.is_custom_endpoint {
+                            if opt.is_follow_chat_model {
+                                wiz.draft.worker = None;
+                                wiz.draft.grounding = None;
+                                wiz.draft.reflection = None;
+                                wiz.draft.qualification = Some(ComputerUseQualificationRecord {
+                                    status: ComputerUseQualificationStatus::Configured,
+                                    ..Default::default()
+                                });
+                                save_and_exit = true;
+                            } else if opt.is_same_as_worker_model {
+                                wiz.draft.grounding = wiz.draft.worker.clone();
+                                wiz.step = SetupStep::QualifyAndSave;
+                                wiz.option_idx = 0;
+                                wiz.loading = true;
+                                wiz.draft.qualification = None;
+                                wiz.qual_report = None;
+                                wiz.status = "Step 6/6: Checking model (press [s] to save now or [b] to cancel)…".into();
+                                wizard_async =
+                                    Some(WizardAsyncAction::Qualify(Box::new(wiz.draft.clone())));
+                            } else if opt.is_custom_endpoint {
                                 modal.prompt = Some((
                                     PromptKind::SetupCustomEndpoint {
                                         role: if is_grounder {
@@ -736,13 +791,14 @@ pub fn key(state: &mut AppStateSnapshot, session: &RuntimeSession, event: KeyEve
                                     wiz.step = SetupStep::GroundingModel;
                                     wiz.grounding_candidates.clear();
                                     wiz.status =
-                                        "Discovering & ranking Grounding candidates…".into();
+                                        "Discovering & ranking click-model candidates…".into();
                                     ComputerUseRole::Grounder
                                 } else {
                                     wiz.draft.worker = Some(rc.clone());
                                     wiz.step = SetupStep::WorkerModel;
                                     wiz.worker_candidates.clear();
-                                    wiz.status = "Discovering & ranking Worker candidates…".into();
+                                    wiz.status =
+                                        "Discovering & ranking planner-model candidates…".into();
                                     ComputerUseRole::Worker
                                 };
                                 wiz.loading = true;
@@ -848,8 +904,13 @@ pub fn key(state: &mut AppStateSnapshot, session: &RuntimeSession, event: KeyEve
                 }
             }
             SetupStep::ReflectionAndCoords => match event.code {
-                KeyCode::Esc => exit_wizard = true,
-                KeyCode::Char('b') | KeyCode::Left if wiz.option_idx != 3 => {
+                KeyCode::Esc => {
+                    if let Some(job) = state.model_discovery.take() {
+                        job.abort();
+                    }
+                    exit_wizard = true;
+                }
+                KeyCode::Char('b') => {
                     wiz.step = SetupStep::GroundingModel;
                 }
                 KeyCode::Up => wiz.option_idx = (wiz.option_idx + 4) % 5,
@@ -913,30 +974,45 @@ pub fn key(state: &mut AppStateSnapshot, session: &RuntimeSession, event: KeyEve
                 KeyCode::PageUp => wiz.report_scroll = wiz.report_scroll.saturating_sub(3),
                 KeyCode::PageDown => wiz.report_scroll = wiz.report_scroll.saturating_add(3),
                 KeyCode::Home => wiz.report_scroll = 0,
-                KeyCode::Esc => exit_wizard = true,
+                KeyCode::Esc => {
+                    if let Some(job) = state.model_discovery.take() {
+                        job.abort();
+                    }
+                    exit_wizard = true;
+                }
                 KeyCode::Char('b') | KeyCode::Left => {
+                    if let Some(job) = state.model_discovery.take() {
+                        job.abort();
+                    }
                     wiz.loading = false;
                     wiz.step = SetupStep::ReflectionAndCoords;
                     wiz.draft.qualification = None;
                     wiz.qual_report = None;
+                    wiz.status =
+                        "Cancelled check. Press [s] anytime to save without waiting.".into();
                 }
                 KeyCode::Up => wiz.option_idx = (wiz.option_idx + 2) % 3,
                 KeyCode::Down => wiz.option_idx = (wiz.option_idx + 1) % 3,
                 KeyCode::Char('q') => {
                     wiz.loading = true;
-                    wiz.status = "Re-running non-mutating Read-Only Qualification…".into();
+                    wiz.status =
+                        "Checking model (up to 15s/20s)… press [s] to save now or [b] to cancel."
+                            .into();
                     wizard_async = Some(WizardAsyncAction::Qualify(Box::new(wiz.draft.clone())));
                 }
                 KeyCode::Char('s') => save_and_exit = true,
                 KeyCode::Enter => match wiz.option_idx {
                     0 => {
                         wiz.loading = true;
-                        wiz.status = "Re-running non-mutating Read-Only Qualification…".into();
+                        wiz.status = "Checking model (up to 15s/20s)… press [s] to save now or [b] to cancel.".into();
                         wizard_async =
                             Some(WizardAsyncAction::Qualify(Box::new(wiz.draft.clone())));
                     }
                     1 => save_and_exit = true,
                     _ => {
+                        if let Some(job) = state.model_discovery.take() {
+                            job.abort();
+                        }
                         wiz.loading = false;
                         wiz.step = SetupStep::ReflectionAndCoords;
                     }
@@ -944,7 +1020,11 @@ pub fn key(state: &mut AppStateSnapshot, session: &RuntimeSession, event: KeyEve
                 _ => {}
             },
         }
-        if save_and_exit && !wiz.loading {
+        if save_and_exit {
+            if let Some(job) = state.model_discovery.take() {
+                job.abort();
+            }
+            wiz.loading = false;
             let mut cfg = wiz.draft.clone();
             if cfg.qualification.is_none() {
                 cfg.qualification = Some(ComputerUseQualificationRecord {
@@ -959,11 +1039,11 @@ pub fn key(state: &mut AppStateSnapshot, session: &RuntimeSession, event: KeyEve
                         cfg.worker
                             .as_ref()
                             .map(|w| w.model.as_str())
-                            .unwrap_or("unset"),
+                            .unwrap_or("follows /model"),
                         cfg.grounding
                             .as_ref()
                             .map(|g| g.model.as_str())
-                            .unwrap_or("unset"),
+                            .unwrap_or("follows /model"),
                         cfg.qualification
                             .as_ref()
                             .map(|q| q.status.label())
@@ -975,6 +1055,9 @@ pub fn key(state: &mut AppStateSnapshot, session: &RuntimeSession, event: KeyEve
             }
         }
         if exit_wizard {
+            if let Some(job) = state.model_discovery.take() {
+                job.abort();
+            }
             modal.setup = None;
             modal.refresh(session);
         }
@@ -1848,12 +1931,12 @@ fn render_setup_wizard(
         .unwrap_or_else(|| "unset".into());
 
     let steps = [
-        (SetupStep::WorkerSource, "Source"),
-        (SetupStep::WorkerModel, "Worker"),
-        (SetupStep::GroundingSource, "Source"),
-        (SetupStep::GroundingModel, "Grounder"),
-        (SetupStep::ReflectionAndCoords, "Tune"),
-        (SetupStep::QualifyAndSave, "Check"),
+        (SetupStep::WorkerSource, "Planner"),
+        (SetupStep::WorkerModel, "Model"),
+        (SetupStep::GroundingSource, "Clicker"),
+        (SetupStep::GroundingModel, "Model"),
+        (SetupStep::ReflectionAndCoords, "Options"),
+        (SetupStep::QualifyAndSave, "Test/Save"),
     ];
     let mut breadcrumb_spans = Vec::new();
     for (index, (step, name)) in steps.iter().enumerate() {
@@ -1989,7 +2072,7 @@ fn render_setup_wizard(
             )));
             let items = [
                 format!(
-                    "Reflection enabled: {}",
+                    "Check after actions: {}",
                     if wiz.draft.enable_reflection {
                         "yes"
                     } else {
@@ -1997,22 +2080,22 @@ fn render_setup_wizard(
                     }
                 ),
                 format!(
-                    "Reflection model: {} (Enter toggle · c custom)",
+                    "Extra checker model: {} (Enter toggle · c custom)",
                     wiz.draft
                         .reflection
                         .as_ref()
                         .map(|r| r.model.as_str())
-                        .unwrap_or("same as Worker")
+                        .unwrap_or("same as planner")
                 ),
                 format!(
-                    "Coordinate convention: {} (Enter cycle)",
+                    "Coordinate style: {} (Enter cycle)",
                     wiz.draft.coordinate_convention.label()
                 ),
                 format!(
-                    "Limits: max_steps={} (Enter cycle) · max_trajectory_length={} (←/→ adjust)",
+                    "Limits: max steps={} (Enter cycle) · history={} (←/→ adjust)",
                     wiz.draft.max_steps, wiz.draft.max_trajectory_length
                 ),
-                "[Next -> Run Non-Mutating Read-Only Qualification]".into(),
+                "[Continue -> Test & Save]".into(),
             ];
             for (i, item) in items.iter().enumerate() {
                 let sel = i == wiz.option_idx;
@@ -2045,7 +2128,7 @@ fn render_setup_wizard(
             )));
             if wiz.loading {
                 rows.push(Line::from(Span::styled(
-                    "  ⠋ Running OS permissions, vision ping, and synthetic 1440x936 grounding probe…",
+                    "  ⠋ Testing model (up to 15s/20s)… press [s] to save now or [b] to cancel",
                     Style::default().bg(theme.surface).fg(theme.warning),
                 )));
             } else if let Some(rep) = &wiz.qual_report {

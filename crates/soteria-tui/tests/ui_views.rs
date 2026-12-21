@@ -559,6 +559,37 @@ fn part_b_guided_computer_use_setup_wizard_renders_candidates_and_qualification(
         persisted.qualification.unwrap().status,
         ComputerUseQualificationStatus::Qualified
     );
+
+    // Quick follow-chat option clears pinned worker/grounding immediately.
+    if let ModalState::Management(m) = &mut s.modal {
+        m.start_setup(&session);
+    }
+    term.draw(|f| render_app(f, &s, &mut hits)).unwrap();
+    assert!(buffer_text(&term).contains("Follow active chat model"));
+    key(
+        &mut s,
+        &session,
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+    );
+    let reset = session.computer_use_config();
+    assert!(reset.worker.is_none());
+    assert!(reset.grounding.is_none());
+
+    // Pressing 's' on Step 6 while qualification is still loading saves and exits.
+    if let ModalState::Management(m) = &mut s.modal {
+        m.start_setup(&session);
+        let wiz = m.setup.as_mut().unwrap();
+        wiz.step = SetupStep::QualifyAndSave;
+        wiz.loading = true;
+    }
+    key(
+        &mut s,
+        &session,
+        KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE),
+    );
+    if let ModalState::Management(m) = &s.modal {
+        assert!(m.setup.is_none());
+    }
     let _ = std::fs::remove_dir_all(&root);
 }
 

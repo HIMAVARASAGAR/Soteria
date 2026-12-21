@@ -413,6 +413,17 @@ fn terminal_state(
     (outcome, status, ExecutionPhase::Completed)
 }
 
+fn is_multimodal_unsupported_error(err: &ProviderError) -> bool {
+    let lower = err.to_string().to_ascii_lowercase();
+    lower.contains("multimodal processing is not enabled")
+        || lower.contains("--enable-multimodal")
+        || lower.contains("does not support image")
+        || lower.contains("does not support vision")
+        || lower.contains("image input not supported")
+        || (lower.contains("image_url")
+            && (lower.contains("not supported") || lower.contains("invalid")))
+}
+
 impl RuntimeSession {
     /// Explicit session-local native control opt-ins. Never persisted or inferred from workspace trust.
     pub fn with_control_apps(mut self, apps: Vec<String>) -> Self {
@@ -2758,6 +2769,8 @@ Active workspace (cwd): {}\n\
         let mut attempts = TurnAttempts::new();
         let mut fetched_urls = HashMap::<String, u64>::new();
         let mut search_cache = HashMap::<String, (String, bool, String)>::new();
+        let mut text_only_vision_disabled =
+            self.resolved_model_info().capabilities.vision == Some(false);
 
         for _step in 0..24 {
             if cancel.is_cancelled() {
@@ -2771,12 +2784,38 @@ Active workspace (cwd): {}\n\
             computer.ready(&cancel).await.map_err(TurnError::Blocked)?;
             let mut request = self.step_request(model, reasoning);
             // Pixels go to the next model call only, never to persistent messages or hooks.
-            if let Some(image) = computer.take_image() {
-                request.messages.push(image);
-            }
-            let step = self
+            let attached_image = computer.take_image();
+            let sent_image = if let Some(image) = attached_image {
+                if text_only_vision_disabled {
+                    request.messages.push(ProviderMessage::User {
+                        content: "[Screenshot omitted: active chat model is text-only. Continue using the structured DOM/AX observation above.]".into(),
+                    });
+                    false
+                } else {
+                    request.messages.push(image);
+                    true
+                }
+            } else {
+                false
+            };
+            let step = match self
                 .provider_step(provider.clone(), request, turn_id, &cancel)
-                .await?;
+                .await
+            {
+                Ok(step) => step,
+                Err(TurnError::Provider(err))
+                    if sent_image && is_multimodal_unsupported_error(&err) =>
+                {
+                    text_only_vision_disabled = true;
+                    let mut retry_req = self.step_request(model, reasoning);
+                    retry_req.messages.push(ProviderMessage::User {
+                        content: "[Screenshot omitted: active chat model rejected multimodal image input. Continue using the structured DOM/AX observation above.]".into(),
+                    });
+                    self.provider_step(provider.clone(), retry_req, turn_id, &cancel)
+                        .await?
+                }
+                Err(err) => return Err(err),
+            };
             step.check_ids(&mut attempts.ids)?;
             self.inner
                 .lock()
@@ -3976,6 +4015,25 @@ mod batch_regression {
         ));
         reply.calls[0].id.clear();
         assert!(reply.check_ids(&mut seen).is_err());
+    }
+
+    #[test]
+    fn detects_multimodal_unsupported_errors() {
+        let e1 = ProviderError::Http {
+            status: 400,
+            message: "Received multimodal data but multimodal processing is not enabled. Use --enable-multimodal flag to enable multimodal processing.".into(),
+        };
+        assert!(is_multimodal_unsupported_error(&e1));
+        let e2 = ProviderError::Http {
+            status: 400,
+            message: "This model does not support image inputs".into(),
+        };
+        assert!(is_multimodal_unsupported_error(&e2));
+        let e3 = ProviderError::Http {
+            status: 503,
+            message: "content safety screening is temporarily unavailable".into(),
+        };
+        assert!(!is_multimodal_unsupported_error(&e3));
     }
 
     #[test]

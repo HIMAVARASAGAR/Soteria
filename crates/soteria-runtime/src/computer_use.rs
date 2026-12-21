@@ -439,18 +439,21 @@ pub async fn qualify_computer_use_config(
         }],
         put_text_last: false,
     };
-    let worker_res = soteria_agent_s::formatters::call_llm_once_with_outcome(
-        worker_provider.as_ref(),
-        &worker_model,
-        vec![w_msg],
-        Some(64),
-        Reasoning::Default,
-        cancel.clone(),
+    let worker_res = tokio::time::timeout(
+        std::time::Duration::from_secs(15),
+        soteria_agent_s::formatters::call_llm_once_with_outcome(
+            worker_provider.as_ref(),
+            &worker_model,
+            vec![w_msg],
+            Some(128),
+            Reasoning::Default,
+            cancel.clone(),
+        ),
     )
     .await;
 
     let worker_latency_ms = match worker_res {
-        Ok(out) => {
+        Ok(Ok(out)) => {
             lines.push(format!(
                 "Worker multimodal check: PASSED in {} ms (reply: `{}`)",
                 out.latency_ms,
@@ -458,7 +461,7 @@ pub async fn qualify_computer_use_config(
             ));
             Some(out.latency_ms)
         }
-        Err(e) => {
+        Ok(Err(e)) => {
             let msg = format!("Worker multimodal check failed: {e}");
             notes.push(msg.clone());
             lines.push(msg);
@@ -470,7 +473,34 @@ pub async fn qualify_computer_use_config(
             };
             return ComputerUseQualificationReport { record: rec, lines };
         }
+        Err(_) => {
+            let msg = "Worker multimodal check timed out after 15s (endpoint did not respond). You can still press [s] to save or pick another model.".to_string();
+            notes.push(msg.clone());
+            lines.push(msg);
+            let rec = ComputerUseQualificationRecord {
+                status: ComputerUseQualificationStatus::Configured,
+                notes,
+                verified_at: Some(chrono::Utc::now().to_rfc3339()),
+                ..Default::default()
+            };
+            return ComputerUseQualificationReport { record: rec, lines };
+        }
     };
+
+    if cancel.is_cancelled() {
+        let msg = "Qualification cancelled.".to_string();
+        notes.push(msg.clone());
+        lines.push(msg);
+        return ComputerUseQualificationReport {
+            record: ComputerUseQualificationRecord {
+                status: ComputerUseQualificationStatus::Configured,
+                notes,
+                verified_at: Some(chrono::Utc::now().to_rfc3339()),
+                ..Default::default()
+            },
+            lines,
+        };
+    }
 
     // Step 2: Controlled synthetic screenshot grounding accuracy & coordinate convention test
     let (syn_png, (sw, sh), (target_x, target_y)) = build_synthetic_grounding_target_png();
@@ -485,12 +515,15 @@ pub async fn qualify_computer_use_config(
         model: ground_model.clone(),
         convention: to_agent_convention(cfg.coordinate_convention),
     };
-    let g_res = ground_element_coords_with_telemetry(
-        ground_provider.as_ref(),
-        &g_cfg,
-        "The dark blue Search rectangle with a white dot in the center of the screen",
-        &syn_obs,
-        cancel,
+    let g_res = tokio::time::timeout(
+        std::time::Duration::from_secs(20),
+        ground_element_coords_with_telemetry(
+            ground_provider.as_ref(),
+            &g_cfg,
+            "The dark blue Search rectangle with a white dot in the center of the screen",
+            &syn_obs,
+            cancel,
+        ),
     )
     .await;
 
@@ -500,7 +533,7 @@ pub async fn qualify_computer_use_config(
     let mut grounding_qualified = false;
 
     match g_res {
-        Ok(((gx, gy), tel)) => {
+        Ok(Ok(((gx, gy), tel))) => {
             grounding_latency_ms = Some(tel.latency_ms);
             let dist = (((gx - target_x).pow(2) + (gy - target_y).pow(2)) as f64).sqrt();
             grounding_accuracy_px = Some(dist);
@@ -518,8 +551,13 @@ pub async fn qualify_computer_use_config(
                 lines.push(msg);
             }
         }
-        Err(e) => {
+        Ok(Err(e)) => {
             let msg = format!("Synthetic grounding check failed: {e}");
+            notes.push(msg.clone());
+            lines.push(msg);
+        }
+        Err(_) => {
+            let msg = "Synthetic grounding check timed out after 20s (endpoint did not respond). You can still press [s] to save or pick another model.".to_string();
             notes.push(msg.clone());
             lines.push(msg);
         }
