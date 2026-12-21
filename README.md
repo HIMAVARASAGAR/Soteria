@@ -13,7 +13,7 @@ A provider-independent Rust workspace for building software, inspecting systems,
 [![Rust](https://img.shields.io/badge/Rust-2024-CEC5E5?style=flat-square&logo=rust&logoColor=white&labelColor=191921)](https://www.rust-lang.org/)
 [![Workspace](https://img.shields.io/badge/workspace-9_crates-CEC5E5?style=flat-square&labelColor=191921)](#architecture)
 [![Status](https://img.shields.io/badge/status-active_development-E3BD83?style=flat-square&labelColor=191921)](#development-status)
-[![Version](https://img.shields.io/badge/workspace-v0.19.0--beta.3-CEC5E5?style=flat-square&labelColor=191921)](Cargo.toml)
+[![Version](https://img.shields.io/badge/workspace-v0.19.0--beta.4-CEC5E5?style=flat-square&labelColor=191921)](Cargo.toml)
 
 [![Stars](https://img.shields.io/github/stars/HIMAVARASAGAR/Soteria?style=flat-square&color=CEC5E5&labelColor=191921&logo=github)](https://github.com/HIMAVARASAGAR/Soteria/stargazers)
 [![Forks](https://img.shields.io/github/forks/HIMAVARASAGAR/Soteria?style=flat-square&color=CEC5E5&labelColor=191921&logo=github)](https://github.com/HIMAVARASAGAR/Soteria/forks)
@@ -116,17 +116,17 @@ This is a conceptual view of the intended execution boundaries, not a certificat
 Use arm64 npm on an Apple Silicon Mac. The package contains the compiled executable and has no install scripts or runtime dependencies on Rust, Cargo, Node.js or Bun.
 
 ```sh
-npm install -g @himavarasagar/soteria@0.19.0-beta.3
+npm install -g @himavarasagar/soteria@0.19.0-beta.4
 soteria --version
 soteria --trust-read-only
 ```
 
-For a standalone installation, download the [macOS arm64 archive and SHA256SUMS](https://github.com/HIMAVARASAGAR/Soteria/releases/tag/v0.19.0-beta.3) into the same directory, then run the following commands.
+For a standalone installation, download the [macOS arm64 archive and SHA256SUMS](https://github.com/HIMAVARASAGAR/Soteria/releases/tag/v0.19.0-beta.4) into the same directory, then run the following commands.
 
 ```sh
 grep 'darwin-arm64.tar.gz$' SHA256SUMS | shasum -a 256 -c -
-tar -xzf soteria-v0.19.0-beta.3-darwin-arm64.tar.gz
-cd soteria-v0.19.0-beta.3-darwin-arm64
+tar -xzf soteria-v0.19.0-beta.4-darwin-arm64.tar.gz
+cd soteria-v0.19.0-beta.4-darwin-arm64
 shasum -a 256 -c SHA256SUMS
 ./bin/soteria --version
 ```
