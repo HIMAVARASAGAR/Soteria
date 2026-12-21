@@ -5,8 +5,24 @@
 @property (nonatomic,strong) WKContentWorld *controlWorld;
 @property (nonatomic,copy) NSString *program;
 @property (nonatomic,copy) NSString *origin;
+@property (nonatomic,copy) NSString *blockedOrigin;
 @property (nonatomic,strong) NSNumber *opening;
 @end
+
+static BOOL cu_www_equivalent_origin(NSString *a, NSString *b) {
+    if (!a.length || !b.length) return NO;
+    if ([a isEqual:b]) return YES;
+    NSURLComponents *ca = [NSURLComponents componentsWithString:a];
+    NSURLComponents *cb = [NSURLComponents componentsWithString:b];
+    if (!ca || !cb || !ca.scheme || !cb.scheme || !ca.host || !cb.host) return NO;
+    // Allow apex <-> www only on HTTPS (never downgrade scheme) and matching port.
+    if (![ca.scheme.lowercaseString isEqual:@"https"] || ![cb.scheme.lowercaseString isEqual:@"https"]) return NO;
+    if (ca.port != cb.port && ![ca.port isEqual:cb.port]) return NO;
+    NSString *ha = ca.host.lowercaseString;
+    NSString *hb = cb.host.lowercaseString;
+    return [ha isEqual:[NSString stringWithFormat:@"www.%@", hb]]
+        || [hb isEqual:[NSString stringWithFormat:@"www.%@", ha]];
+}
 
 static NSString *cu_origin(NSURL *url) {
     if (!url || url.user || url.password || !url.host.length) return nil;
@@ -54,12 +70,26 @@ static NSString *cu_origin(NSURL *url) {
 #endif
 }
 - (BOOL)allowed:(NSURL *)url {return self.origin && [self.origin isEqual:cu_origin(url)];}
+- (BOOL)allowNavigationURL:(NSURL *)url isMain:(BOOL)isMain {
+    NSString *cand = cu_origin(url);
+    if (!cand) return NO;
+    if (self.origin && [self.origin isEqual:cand]) return YES;
+    if (self.opening && isMain && cu_www_equivalent_origin(self.origin, cand)) {
+        self.origin = cand;
+        self.pillPanel.title = [@"Soteria · " stringByAppendingString:self.origin];
+        return YES;
+    }
+    if (isMain) self.blockedOrigin = cand;
+    return NO;
+}
 - (void)webView:(WKWebView *)web decidePolicyForNavigationAction:(WKNavigationAction *)action decisionHandler:(void (^)(WKNavigationActionPolicy))handler {
-    BOOL ok=action.targetFrame && [self allowed:action.request.URL] && !action.shouldPerformDownload;
+    BOOL isMain = action.targetFrame && action.targetFrame.isMainFrame;
+    BOOL ok = action.targetFrame && [self allowNavigationURL:action.request.URL isMain:isMain] && !action.shouldPerformDownload;
     handler(ok ? WKNavigationActionPolicyAllow : WKNavigationActionPolicyCancel);
 }
 - (void)webView:(WKWebView *)web decidePolicyForNavigationResponse:(WKNavigationResponse *)response decisionHandler:(void (^)(WKNavigationResponsePolicy))handler {
-    handler(response.canShowMIMEType && [self allowed:response.response.URL] ? WKNavigationResponsePolicyAllow : WKNavigationResponsePolicyCancel);
+    BOOL ok = response.canShowMIMEType && [self allowNavigationURL:response.response.URL isMain:response.isForMainFrame];
+    handler(ok ? WKNavigationResponsePolicyAllow : WKNavigationResponsePolicyCancel);
 }
 - (void)webView:(WKWebView *)web didReceiveAuthenticationChallenge:(NSURLAuthenticationChallenge *)challenge completionHandler:(void (^)(NSURLSessionAuthChallengeDisposition,NSURLCredential *))handler {
     BOOL tls=[challenge.protectionSpace.authenticationMethod isEqual:NSURLAuthenticationMethodServerTrust];
@@ -68,11 +98,20 @@ static NSString *cu_origin(NSURL *url) {
 - (void)webView:(WKWebView *)web runOpenPanelWithParameters:(WKOpenPanelParameters *)parameters initiatedByFrame:(WKFrameInfo *)frame completionHandler:(void (^)(NSArray<NSURL *> *))handler {handler(nil);}
 - (void)webView:(WKWebView *)web requestMediaCapturePermissionForOrigin:(WKSecurityOrigin *)origin initiatedByFrame:(WKFrameInfo *)frame type:(WKMediaCaptureType)type decisionHandler:(void (^)(WKPermissionDecision))handler {handler(WKPermissionDecisionDeny);}
 - (void)webView:(WKWebView *)web didFinishNavigation:(WKNavigation *)nav {
-    if (self.opening) {cu_reply(self.opening,@{});self.opening=nil;}
+    if (self.opening) {self.blockedOrigin=nil;cu_reply(self.opening,@{});self.opening=nil;}
     self.detailLabel.stringValue=@"Ready";
 }
 - (void)webView:(WKWebView *)web didFailNavigation:(WKNavigation *)nav withError:(NSError *)error {
-    if (self.opening) {cu_reply(self.opening,@{@"error":@"Private page navigation failed"}); self.opening=nil;}
+    if (self.opening) {
+        NSString *msg = self.blockedOrigin.length
+            ? [NSString stringWithFormat:@"Private page navigation blocked cross-origin redirect to %@", self.blockedOrigin]
+            : (error.localizedDescription.length
+                ? [NSString stringWithFormat:@"Private page navigation failed: %@", error.localizedDescription]
+                : @"Private page navigation failed");
+        self.blockedOrigin = nil;
+        cu_reply(self.opening,@{@"error":msg});
+        self.opening=nil;
+    }
 }
 - (void)webView:(WKWebView *)web didFailProvisionalNavigation:(WKNavigation *)nav withError:(NSError *)error {
     [self webView:web didFailNavigation:nav withError:error];
@@ -112,6 +151,7 @@ static NSString *cu_origin(NSURL *url) {
         self.origin=cu_origin(url);
         if (!self.origin) {cu_reply(rid,@{@"error":@"Invalid origin"});return;}
         self.pillPanel.title=[@"Soteria · " stringByAppendingString:self.origin];
+        self.blockedOrigin=nil;
         self.opening=rid;
         [self.web loadRequest:[NSURLRequest requestWithURL:url]];
         return;

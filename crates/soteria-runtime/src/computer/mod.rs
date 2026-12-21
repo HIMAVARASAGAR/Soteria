@@ -313,7 +313,7 @@ impl Controller {
                     .bytes()
                     .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
             {
-                return Err("Specify browser or an exact macOS bundle ID".into());
+                return Err("Specify 'browser' for a private WebKit page or an exact macOS bundle ID (e.g. 'com.brave.Browser', 'com.google.Chrome', 'com.apple.Safari').".into());
             }
             let mut destination = self.destination(target).to_owned();
             if target == "browser" {

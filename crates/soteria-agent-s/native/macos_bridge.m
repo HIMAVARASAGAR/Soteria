@@ -11,6 +11,7 @@
 #import <Foundation/Foundation.h>
 #import <ScreenCaptureKit/ScreenCaptureKit.h>
 #include <math.h>
+#include <signal.h>
 #include <stdint.h>
 #include <string.h>
 #include <sys/sysctl.h>
@@ -319,14 +320,49 @@ int soteria_macos_discover_windows(const char *app_query,
             : nil;
         BOOL want_agent_browser = (isolate_agent_browser != 0) || [query isEqualToString:@"agent-browser"];
 
+        // Collect live running apps without relying solely on the cached NSWorkspace array,
+        // which stays stale inside CLI/TUI processes that do not pump AppKit's NSRunLoop.
+        NSMutableDictionary<NSNumber *, NSRunningApplication *> *liveAppsByPid = [NSMutableDictionary dictionary];
+        NSMutableDictionary<NSNumber *, NSString *> *ownerNamesByPid = [NSMutableDictionary dictionary];
+        CFArrayRef cgAllWins = CGWindowListCopyWindowInfo(kCGWindowListOptionAll | kCGWindowListExcludeDesktopElements, kCGNullWindowID);
+        if (cgAllWins) {
+            NSArray *winList = CFBridgingRelease(cgAllWins);
+            for (NSDictionary *info in winList) {
+                NSNumber *pidNum = info[(id)kCGWindowOwnerPID];
+                if (!pidNum || pidNum.intValue <= 0) continue;
+                pid_t pid = (pid_t)pidNum.intValue;
+                if (kill(pid, 0) != 0) continue;
+                NSString *owner = info[(id)kCGWindowOwnerName];
+                if (owner.length > 0 && !ownerNamesByPid[pidNum]) {
+                    ownerNamesByPid[pidNum] = owner;
+                }
+                if (!liveAppsByPid[pidNum]) {
+                    NSRunningApplication *app = [NSRunningApplication runningApplicationWithProcessIdentifier:pid];
+                    if (app && !app.terminated) {
+                        liveAppsByPid[pidNum] = app;
+                    }
+                }
+            }
+        }
+        for (NSRunningApplication *app in [NSWorkspace sharedWorkspace].runningApplications) {
+            if (app.terminated || app.processIdentifier <= 0) continue;
+            if (kill(app.processIdentifier, 0) != 0) continue;
+            NSNumber *pidNum = @(app.processIdentifier);
+            if (!liveAppsByPid[pidNum]) {
+                liveAppsByPid[pidNum] = app;
+            }
+        }
+
         NSMutableArray<NSRunningApplication *> *regularMatches = [NSMutableArray array];
         NSMutableArray<NSRunningApplication *> *allMatches = [NSMutableArray array];
 
-        for (NSRunningApplication *app in [NSWorkspace sharedWorkspace].runningApplications) {
+        for (NSNumber *pidNum in liveAppsByPid) {
+            NSRunningApplication *app = liveAppsByPid[pidNum];
             if (app.terminated) continue;
+            NSString *ownerName = [(ownerNamesByPid[pidNum] ?: @"") lowercaseString];
             NSString *name = [(app.localizedName ?: @"") lowercaseString];
             NSString *bundle = [(app.bundleIdentifier ?: @"") lowercaseString];
-            BOOL is_chrome = [bundle isEqualToString:@"com.google.chrome"] || [name isEqualToString:@"google chrome"];
+            BOOL is_chrome = [bundle isEqualToString:@"com.google.chrome"] || [name isEqualToString:@"google chrome"] || [ownerName isEqualToString:@"google chrome"];
             BOOL matched = NO;
             if (want_agent_browser) {
                 matched = is_chrome && pid_is_agent_browser(app.processIdentifier);
@@ -334,7 +370,7 @@ int soteria_macos_discover_windows(const char *app_query,
                 if (is_chrome && pid_is_agent_browser(app.processIdentifier)) {
                     continue;
                 }
-                if ([name isEqualToString:query] || [bundle isEqualToString:query]) {
+                if ([name isEqualToString:query] || [ownerName isEqualToString:query] || [bundle isEqualToString:query]) {
                     matched = YES;
                 } else if (([query isEqualToString:@"chrome"] || [query isEqualToString:@"google-chrome"] || [query isEqualToString:@"google chrome"]) && is_chrome) {
                     matched = YES;
@@ -352,11 +388,12 @@ int soteria_macos_discover_windows(const char *app_query,
         if (pool.count == 0) {
             NSMutableArray<NSString *> *runningApps = [NSMutableArray array];
             NSMutableSet<NSString *> *seenApps = [NSMutableSet set];
-            for (NSRunningApplication *app in [NSWorkspace sharedWorkspace].runningApplications) {
+            for (NSNumber *pidNum in liveAppsByPid) {
+                NSRunningApplication *app = liveAppsByPid[pidNum];
                 if (app.terminated || app.activationPolicy != NSApplicationActivationPolicyRegular) {
                     continue;
                 }
-                NSString *loc = app.localizedName ?: @"";
+                NSString *loc = app.localizedName ?: (ownerNamesByPid[pidNum] ?: @"");
                 NSString *bid = app.bundleIdentifier ?: @"";
                 if (loc.length == 0 && bid.length == 0) continue;
                 NSString *entry = (loc.length > 0 && bid.length > 0)
