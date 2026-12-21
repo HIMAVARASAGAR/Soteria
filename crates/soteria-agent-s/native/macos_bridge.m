@@ -1336,6 +1336,307 @@ int soteria_macos_key_and_scroll(int pid,
     }
 }
 
+// ── Opt-in Visible Mouse Cursor + Real Keyboard (HID, --control-app only) ──
+
+static void move_cursor_smooth(CGEventSourceRef src, CGPoint target) {
+    CGPoint start = target;
+    CGEventRef curEv = CGEventCreate(NULL);
+    if (curEv) {
+        start = CGEventGetLocation(curEv);
+        CFRelease(curEv);
+    }
+    const int steps = 10;
+    for (int i = 1; i <= steps; i++) {
+        double t = (double)i / (double)steps;
+        double ease = t * t * (3.0 - 2.0 * t); // smoothstep
+        CGPoint p = CGPointMake(start.x + (target.x - start.x) * ease,
+                                start.y + (target.y - start.y) * ease);
+        CGEventRef mv = CGEventCreateMouseEvent(src, kCGEventMouseMoved, p, kCGMouseButtonLeft);
+        if (mv) {
+            CGEventPost(kCGHIDEventTap, mv);
+            CFRelease(mv);
+        }
+        usleep(14000);
+    }
+}
+
+static BOOL activate_target_app_for_hid(pid_t pid) {
+    NSRunningApplication *app = [NSRunningApplication runningApplicationWithProcessIdentifier:pid];
+    if (!app || app.terminated) return NO;
+    if (!app.active) {
+        [app activateWithOptions:NSApplicationActivateAllWindows];
+        for (int i = 0; i < 12; i++) {
+            usleep(25000);
+            NSRunningApplication *fresh = [NSRunningApplication runningApplicationWithProcessIdentifier:pid];
+            if (fresh && fresh.active) break;
+        }
+    }
+    return YES;
+}
+
+static void post_hid_keycode(CGEventSourceRef src, CGKeyCode code, CGEventFlags flags) {
+    CGEventRef kd = CGEventCreateKeyboardEvent(src, code, true);
+    CGEventRef ku = CGEventCreateKeyboardEvent(src, code, false);
+    if (kd) {
+        CGEventSetFlags(kd, flags);
+        CGEventPost(kCGHIDEventTap, kd);
+        CFRelease(kd);
+    }
+    usleep(8000);
+    if (ku) {
+        CGEventSetFlags(ku, flags);
+        CGEventPost(kCGHIDEventTap, ku);
+        CFRelease(ku);
+    }
+}
+
+static BOOL focused_field_is_secure(pid_t pid) {
+    if (!AXIsProcessTrusted()) return NO;
+    BOOL secure = NO;
+    AXUIElementRef appRef = AXUIElementCreateApplication(pid);
+    if (appRef) {
+        AXUIElementSetMessagingTimeout(appRef, 0.35f);
+        id foc = ax_attr(appRef, kAXFocusedUIElementAttribute);
+        if (foc) {
+            NSString *subrole = ax_attr((__bridge AXUIElementRef)foc, kAXSubroleAttribute);
+            if ([subrole isEqualToString:(__bridge NSString *)kAXSecureTextFieldSubrole]) {
+                secure = YES;
+            }
+        }
+        CFRelease(appRef);
+    }
+    return secure;
+}
+
+int soteria_macos_hid_click(int pid,
+                            uint32_t wid,
+                            double x,
+                            double y,
+                            int num_clicks,
+                            int button_type,
+                            uint64_t hold_flags,
+                            char *channel_buf,
+                            int channel_cap) {
+    @autoreleasepool {
+        if (pid <= 0 || pid_is_host_ancestor((pid_t)pid)) {
+            copy_cstr(@"host_app_protected", channel_buf, channel_cap);
+            return -1;
+        }
+        CGRect wb = CGRectZero;
+        if (!get_cg_window_bounds((pid_t)pid, wid, &wb)) {
+            copy_cstr(@"target_window_gone", channel_buf, channel_cap);
+            return -1;
+        }
+        if (!CGRectContainsPoint(wb, CGPointMake(x, y))) {
+            copy_cstr(@"point_outside_target_window", channel_buf, channel_cap);
+            return -1;
+        }
+        if (!activate_target_app_for_hid((pid_t)pid)) {
+            copy_cstr(@"target_app_unavailable", channel_buf, channel_cap);
+            return -1;
+        }
+        CGEventSourceRef src = CGEventSourceCreate(kCGEventSourceStateHIDSystemState);
+        if (!src) {
+            copy_cstr(@"cgevent_source_failed", channel_buf, channel_cap);
+            return -1;
+        }
+        CGPoint pt = CGPointMake(x, y);
+        move_cursor_smooth(src, pt);
+        CGMouseButton btn = kCGMouseButtonLeft;
+        CGEventType evDown = kCGEventLeftMouseDown;
+        CGEventType evUp = kCGEventLeftMouseUp;
+        if (button_type == 1) {
+            btn = kCGMouseButtonRight;
+            evDown = kCGEventRightMouseDown;
+            evUp = kCGEventRightMouseUp;
+        } else if (button_type == 2) {
+            btn = kCGMouseButtonCenter;
+            evDown = kCGEventOtherMouseDown;
+            evUp = kCGEventOtherMouseUp;
+        }
+        int clicks = num_clicks > 0 ? MIN(num_clicks, 3) : 1;
+        for (int c = 1; c <= clicks; c++) {
+            CGEventRef dEv = CGEventCreateMouseEvent(src, evDown, pt, btn);
+            CGEventRef uEv = CGEventCreateMouseEvent(src, evUp, pt, btn);
+            if (dEv) {
+                CGEventSetIntegerValueField(dEv, kCGMouseEventClickState, c);
+                CGEventSetFlags(dEv, (CGEventFlags)hold_flags);
+                CGEventPost(kCGHIDEventTap, dEv);
+                CFRelease(dEv);
+            }
+            usleep(18000);
+            if (uEv) {
+                CGEventSetIntegerValueField(uEv, kCGMouseEventClickState, c);
+                CGEventSetFlags(uEv, (CGEventFlags)hold_flags);
+                CGEventPost(kCGHIDEventTap, uEv);
+                CFRelease(uEv);
+            }
+            if (c < clicks) usleep(40000);
+        }
+        CFRelease(src);
+        usleep(40000);
+        copy_cstr(@"HidMouse", channel_buf, channel_cap);
+        return 0;
+    }
+}
+
+int soteria_macos_hid_type_text(int pid,
+                                uint32_t wid,
+                                int has_xy,
+                                double x,
+                                double y,
+                                const char *text_cstr,
+                                int overwrite,
+                                int press_enter,
+                                char *channel_buf,
+                                int channel_cap) {
+    @autoreleasepool {
+        if (pid <= 0 || !text_cstr || pid_is_host_ancestor((pid_t)pid)) {
+            copy_cstr(@"invalid_or_protected", channel_buf, channel_cap);
+            return -1;
+        }
+        CGRect wb = CGRectZero;
+        if (!get_cg_window_bounds((pid_t)pid, wid, &wb)) {
+            copy_cstr(@"target_window_gone", channel_buf, channel_cap);
+            return -1;
+        }
+        if (has_xy && !CGRectContainsPoint(wb, CGPointMake(x, y))) {
+            copy_cstr(@"point_outside_target_window", channel_buf, channel_cap);
+            return -1;
+        }
+        if (!activate_target_app_for_hid((pid_t)pid)) {
+            copy_cstr(@"target_app_unavailable", channel_buf, channel_cap);
+            return -1;
+        }
+        if (has_xy) {
+            if (soteria_macos_hid_click(pid, wid, x, y, 1, 0, 0, channel_buf, channel_cap) != 0) {
+                return -1;
+            }
+            usleep(60000);
+        }
+        if (focused_field_is_secure((pid_t)pid)) {
+            copy_cstr(@"secure_field_excluded", channel_buf, channel_cap);
+            return -1;
+        }
+        CGEventSourceRef src = CGEventSourceCreate(kCGEventSourceStateHIDSystemState);
+        if (!src) {
+            copy_cstr(@"cgevent_source_failed", channel_buf, channel_cap);
+            return -1;
+        }
+        if (overwrite) {
+            post_hid_keycode(src, 0, kCGEventFlagMaskCommand); // Cmd+A
+            usleep(20000);
+            post_hid_keycode(src, 51, 0); // Delete
+            usleep(20000);
+        }
+        NSString *text = [NSString stringWithUTF8String:text_cstr] ?: @"";
+        for (NSUInteger i = 0; i < text.length; i++) {
+            unichar ch = [text characterAtIndex:i];
+            if (ch == '\n' || ch == '\r') {
+                post_hid_keycode(src, 36, 0);
+                continue;
+            }
+            if (ch == '\t') {
+                post_hid_keycode(src, 48, 0);
+                continue;
+            }
+            NSUInteger len = 1;
+            if (CFStringIsSurrogateHighCharacter(ch) && i + 1 < text.length) {
+                len = 2;
+            }
+            UniChar buf[2];
+            buf[0] = ch;
+            if (len == 2) buf[1] = [text characterAtIndex:i + 1];
+            CGEventRef kd = CGEventCreateKeyboardEvent(src, 0, true);
+            CGEventRef ku = CGEventCreateKeyboardEvent(src, 0, false);
+            if (kd) {
+                CGEventKeyboardSetUnicodeString(kd, (UniCharCount)len, buf);
+                CGEventPost(kCGHIDEventTap, kd);
+                CFRelease(kd);
+            }
+            if (ku) {
+                CGEventKeyboardSetUnicodeString(ku, (UniCharCount)len, buf);
+                CGEventPost(kCGHIDEventTap, ku);
+                CFRelease(ku);
+            }
+            usleep(6000);
+            if (len == 2) i++;
+        }
+        if (press_enter) {
+            usleep(25000);
+            post_hid_keycode(src, 36, 0);
+        }
+        CFRelease(src);
+        usleep(40000);
+        copy_cstr(press_enter ? @"HidType+Enter" : @"HidType", channel_buf, channel_cap);
+        return 0;
+    }
+}
+
+int soteria_macos_hid_key_and_scroll(int pid,
+                                     uint32_t wid,
+                                     int is_scroll,
+                                     double x,
+                                     double y,
+                                     int dx,
+                                     int dy,
+                                     int keycode,
+                                     uint64_t cg_flags,
+                                     char *channel_buf,
+                                     int channel_cap) {
+    @autoreleasepool {
+        if (pid <= 0 || pid_is_host_ancestor((pid_t)pid)) {
+            copy_cstr(@"host_app_protected", channel_buf, channel_cap);
+            return -1;
+        }
+        CGRect wb = CGRectZero;
+        if (!get_cg_window_bounds((pid_t)pid, wid, &wb)) {
+            copy_cstr(@"target_window_gone", channel_buf, channel_cap);
+            return -1;
+        }
+        if (is_scroll && !CGRectContainsPoint(wb, CGPointMake(x, y))) {
+            copy_cstr(@"point_outside_target_window", channel_buf, channel_cap);
+            return -1;
+        }
+        // Refuse global OS app/desktop switchers and quit shortcuts.
+        if (!is_scroll && (cg_flags & kCGEventFlagMaskCommand) &&
+            (keycode == 48 || keycode == 49 || keycode == 12)) {
+            copy_cstr(@"global_os_shortcut_blocked", channel_buf, channel_cap);
+            return -1;
+        }
+        if (!activate_target_app_for_hid((pid_t)pid)) {
+            copy_cstr(@"target_app_unavailable", channel_buf, channel_cap);
+            return -1;
+        }
+        if (!is_scroll && focused_field_is_secure((pid_t)pid)) {
+            copy_cstr(@"secure_field_excluded", channel_buf, channel_cap);
+            return -1;
+        }
+        CGEventSourceRef src = CGEventSourceCreate(kCGEventSourceStateHIDSystemState);
+        if (!src) {
+            copy_cstr(@"cgevent_source_failed", channel_buf, channel_cap);
+            return -1;
+        }
+        if (is_scroll) {
+            move_cursor_smooth(src, CGPointMake(x, y));
+            CGEventRef sc = CGEventCreateScrollWheelEvent2(src, kCGScrollEventUnitLine, 2, dy, dx, 0);
+            if (sc) {
+                CGEventPost(kCGHIDEventTap, sc);
+                CFRelease(sc);
+            }
+            CFRelease(src);
+            usleep(30000);
+            copy_cstr(@"HidScroll", channel_buf, channel_cap);
+            return 0;
+        }
+        post_hid_keycode(src, (CGKeyCode)keycode, (CGEventFlags)cg_flags);
+        CFRelease(src);
+        usleep(40000);
+        copy_cstr(@"HidKey", channel_buf, channel_cap);
+        return 0;
+    }
+}
+
 // ── Live Non-Activating HUD + Independent Quintic Ghost Cursor (--cu-hud) ───
 
 @interface SoteriaGhostCursorView : NSView

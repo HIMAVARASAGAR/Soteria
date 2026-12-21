@@ -56,7 +56,18 @@ fn native_input_requires_exact_opt_in_and_a_supported_element() {
     c.control.push("com.example.Test".into());
     let detail = c.approval("type", &args).unwrap().unwrap();
     assert!(detail["control_reason"].as_str().unwrap().contains("Sam"));
+    assert!(c.approval("click", &args).is_ok());
+    assert!(
+        c.approval("click", &json!({"view_id":"one","x":120,"y":80}))
+            .is_ok()
+    );
+    assert!(
+        c.approval("click", &json!({"view_id":"one","x":800,"y":80}))
+            .is_err()
+    );
+    c.view.as_mut().unwrap().elements[0].enabled = false;
     assert!(c.approval("click", &args).is_err());
+    c.view.as_mut().unwrap().elements[0].enabled = true;
     let mut invalid = args;
     for value in ["control\nline".to_owned(), "x".repeat(513)] {
         invalid["text"] = value.into();
@@ -184,7 +195,7 @@ async fn exercise() {
     // identical-looking node. Neither text nor geometry can distinguish it.
     let stale = json!({"element":index(&c,"Save"),"view_id":c.id});
     let replace = json!({"element":index(&c,"Replace")});
-    let (_, request) = check_action(c.view.as_ref().unwrap(), &replace, "click").unwrap();
+    let (_, request) = check_action(c.view.as_ref().unwrap(), &replace, "click", false).unwrap();
     let Some(Surface::Browser(browser)) = &c.surface else {
         unreachable!()
     };

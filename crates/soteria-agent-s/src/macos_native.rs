@@ -94,6 +94,7 @@ unsafe extern "C" {
         out_buf: *mut std::ffi::c_char,
         out_cap: std::ffi::c_int,
     ) -> std::ffi::c_int;
+    #[allow(dead_code)]
     fn soteria_macos_click(
         pid: std::ffi::c_int,
         wid: u32,
@@ -107,6 +108,7 @@ unsafe extern "C" {
         channel_cap: std::ffi::c_int,
         out_restored: *mut std::ffi::c_int,
     ) -> std::ffi::c_int;
+    #[allow(dead_code)]
     fn soteria_macos_type_text(
         pid: std::ffi::c_int,
         wid: u32,
@@ -120,6 +122,7 @@ unsafe extern "C" {
         channel_cap: std::ffi::c_int,
         out_restored: *mut std::ffi::c_int,
     ) -> std::ffi::c_int;
+    #[allow(dead_code)]
     fn soteria_macos_key_and_scroll(
         pid: std::ffi::c_int,
         wid: u32,
@@ -135,6 +138,42 @@ unsafe extern "C" {
         out_restored: *mut std::ffi::c_int,
     ) -> std::ffi::c_int;
     fn soteria_macos_cu_hud_run() -> std::ffi::c_int;
+    fn soteria_macos_hid_click(
+        pid: std::ffi::c_int,
+        wid: u32,
+        x: f64,
+        y: f64,
+        num_clicks: std::ffi::c_int,
+        button_type: std::ffi::c_int,
+        hold_flags: u64,
+        channel_buf: *mut std::ffi::c_char,
+        channel_cap: std::ffi::c_int,
+    ) -> std::ffi::c_int;
+    fn soteria_macos_hid_type_text(
+        pid: std::ffi::c_int,
+        wid: u32,
+        has_xy: std::ffi::c_int,
+        x: f64,
+        y: f64,
+        text_cstr: *const std::ffi::c_char,
+        overwrite: std::ffi::c_int,
+        press_enter: std::ffi::c_int,
+        channel_buf: *mut std::ffi::c_char,
+        channel_cap: std::ffi::c_int,
+    ) -> std::ffi::c_int;
+    fn soteria_macos_hid_key_and_scroll(
+        pid: std::ffi::c_int,
+        wid: u32,
+        is_scroll: std::ffi::c_int,
+        x: f64,
+        y: f64,
+        dx: std::ffi::c_int,
+        dy: std::ffi::c_int,
+        keycode: std::ffi::c_int,
+        cg_flags: u64,
+        channel_buf: *mut std::ffi::c_char,
+        channel_cap: std::ffi::c_int,
+    ) -> std::ffi::c_int;
 }
 
 #[derive(Debug, Deserialize)]
@@ -363,7 +402,7 @@ pub fn read_ax_text(pid: i32, wid: u32, max_chars: usize) -> Option<String> {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(dead_code, clippy::too_many_arguments)]
 pub(crate) fn click(
     pid: i32,
     wid: u32,
@@ -420,7 +459,7 @@ pub(crate) fn click(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(dead_code, clippy::too_many_arguments)]
 pub(crate) fn type_text(
     pid: i32,
     wid: u32,
@@ -470,6 +509,148 @@ pub(crate) fn type_text(
     #[cfg(not(target_os = "macos"))]
     {
         let _ = (pid, wid, xy, text, overwrite, enter);
+        Err("macOS native bridge unavailable".into())
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn hid_click(
+    pid: i32,
+    wid: u32,
+    x: f64,
+    y: f64,
+    num_clicks: i32,
+    button_type: i32,
+    hold_flags: u64,
+) -> Result<MacActionOutcome, String> {
+    #[cfg(target_os = "macos")]
+    {
+        let mut chan = vec![0i8; 64];
+        let rc = unsafe {
+            soteria_macos_hid_click(
+                pid,
+                wid,
+                x,
+                y,
+                num_clicks,
+                button_type,
+                hold_flags,
+                chan.as_mut_ptr(),
+                64,
+            )
+        };
+        let channel = unsafe { CStr::from_ptr(chan.as_ptr()) }
+            .to_string_lossy()
+            .into_owned();
+        if rc != 0 {
+            return Err(format!("Cursor click on wid={wid} failed ({channel})"));
+        }
+        Ok(MacActionOutcome {
+            channel,
+            focus_restored: false,
+        })
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (pid, wid, x, y, num_clicks, button_type, hold_flags);
+        Err("macOS native bridge unavailable".into())
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn hid_type_text(
+    pid: i32,
+    wid: u32,
+    xy: Option<(f64, f64)>,
+    text: &str,
+    overwrite: bool,
+    enter: bool,
+) -> Result<MacActionOutcome, String> {
+    #[cfg(target_os = "macos")]
+    {
+        let c_text =
+            CString::new(text).map_err(|_| "Text contains interior NUL byte".to_string())?;
+        let mut chan = vec![0i8; 64];
+        let (has_xy, x, y) = match xy {
+            Some((px, py)) => (1, px, py),
+            None => (0, 0.0, 0.0),
+        };
+        let rc = unsafe {
+            soteria_macos_hid_type_text(
+                pid,
+                wid,
+                has_xy,
+                x,
+                y,
+                c_text.as_ptr(),
+                i32::from(overwrite),
+                i32::from(enter),
+                chan.as_mut_ptr(),
+                64,
+            )
+        };
+        let channel = unsafe { CStr::from_ptr(chan.as_ptr()) }
+            .to_string_lossy()
+            .into_owned();
+        if rc != 0 {
+            return Err(format!("Keyboard input on wid={wid} failed ({channel})"));
+        }
+        Ok(MacActionOutcome {
+            channel,
+            focus_restored: false,
+        })
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (pid, wid, xy, text, overwrite, enter);
+        Err("macOS native bridge unavailable".into())
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn hid_key_or_scroll(
+    pid: i32,
+    wid: u32,
+    is_scroll: bool,
+    x: f64,
+    y: f64,
+    dx: i32,
+    dy: i32,
+    keycode: i32,
+    cg_flags: u64,
+) -> Result<MacActionOutcome, String> {
+    #[cfg(target_os = "macos")]
+    {
+        let mut chan = vec![0i8; 64];
+        let rc = unsafe {
+            soteria_macos_hid_key_and_scroll(
+                pid,
+                wid,
+                i32::from(is_scroll),
+                x,
+                y,
+                dx,
+                dy,
+                keycode,
+                cg_flags,
+                chan.as_mut_ptr(),
+                64,
+            )
+        };
+        let channel = unsafe { CStr::from_ptr(chan.as_ptr()) }
+            .to_string_lossy()
+            .into_owned();
+        if rc != 0 {
+            return Err(format!("HID key/scroll on wid={wid} failed ({channel})"));
+        }
+        Ok(MacActionOutcome {
+            channel,
+            focus_restored: false,
+        })
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (pid, wid, is_scroll, x, y, dx, dy, keycode, cg_flags);
         Err("macOS native bridge unavailable".into())
     }
 }
@@ -567,7 +748,7 @@ pub fn macos_keycode_and_flags(keys: &[String]) -> Option<(i32, u64)> {
     main_code.map(|kc| (kc, flags))
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(dead_code, clippy::too_many_arguments)]
 pub(crate) fn key_or_scroll(
     pid: i32,
     wid: u32,

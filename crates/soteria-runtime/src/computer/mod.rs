@@ -24,11 +24,11 @@ const TOOLS: &[(&str, &str)] = &[
     ),
     (
         "computer_click",
-        "Activate one enabled control. Inspect the new state before another action.",
+        "Click one control by element index, or (for opted-in native apps) move the visible mouse cursor and click window-relative (x, y) pixels. Inspect the new state before another action.",
     ),
     (
         "computer_type",
-        "Replace one editable field with plain text. Never supply credentials.",
+        "Type plain text into a field (by element index, or window-relative (x, y) cursor click for opted-in native apps). Set enter=true to submit. Never supply credentials.",
     ),
     (
         "computer_scroll",
@@ -36,7 +36,7 @@ const TOOLS: &[(&str, &str)] = &[
     ),
     (
         "computer_press",
-        "Send a supported key to a selected control. No global keystrokes.",
+        "Send a supported key or in-app shortcut (Enter, Escape, Tab, Backspace, Cmd+T, Cmd+L, Cmd+W, Cmd+R, Cmd+A). Element is optional for opted-in native apps.",
     ),
     (
         "computer_wait_for",
@@ -80,11 +80,19 @@ fn tool_spec(name: &str, description: &str) -> ProviderToolSpec {
             required.push("label");
         } else {
             params["element"] = json!({"type":"integer","minimum":0});
-            required.push("element");
+            if matches!(name, "computer_scroll") {
+                required.push("element");
+            }
+            if matches!(name, "computer_click" | "computer_type") {
+                params["x"] = json!({"type":"integer","minimum":0});
+                params["y"] = json!({"type":"integer","minimum":0});
+            }
         }
         match name {
             "computer_type" => {
                 params["text"] = json!({"type":"string"});
+                params["overwrite"] = json!({"type":"boolean"});
+                params["enter"] = json!({"type":"boolean"});
                 required.push("text");
             }
             "computer_scroll" => {
@@ -92,7 +100,10 @@ fn tool_spec(name: &str, description: &str) -> ProviderToolSpec {
                 required.push("direction");
             }
             "computer_press" => {
-                params["key"] = json!({"type":"string","enum":["Enter","Escape"]});
+                params["key"] = json!({
+                    "type":"string",
+                    "enum":["Enter","Escape","Tab","Backspace","Cmd+T","Cmd+L","Cmd+W","Cmd+R","Cmd+A"]
+                });
                 required.push("key");
             }
             "computer_wait_for" => {
@@ -241,12 +252,12 @@ fn mutation(op: &str) -> bool {
     matches!(op, "click" | "type" | "scroll" | "press")
 }
 
-fn check_action(view: &View, args: &Value, op: &str) -> Result<(usize, Value), String> {
-    let index = args["element"].as_u64().ok_or("Missing element index")? as usize;
-    let element = view.elements.get(index).ok_or("Unknown element index")?;
-    if !element.enabled || !element.actions.iter().any(|a| a == op) {
-        return Err("Control is disabled or does not support this action".into());
-    }
+fn check_action(
+    view: &View,
+    args: &Value,
+    op: &str,
+    is_native: bool,
+) -> Result<(Option<usize>, Value), String> {
     if op == "type" {
         let text = args["text"].as_str().ok_or("Supply plain text")?;
         if text.len() > 512
@@ -258,14 +269,71 @@ fn check_action(view: &View, args: &Value, op: &str) -> Result<(usize, Value), S
             );
         }
     }
-    if (op == "press" && !matches!(args["key"].as_str(), Some("Enter" | "Escape")))
+    let allowed_key = matches!(
+        args["key"].as_str(),
+        Some(
+            "Enter"
+                | "Escape"
+                | "Tab"
+                | "Backspace"
+                | "Cmd+T"
+                | "Cmd+L"
+                | "Cmd+W"
+                | "Cmd+R"
+                | "Cmd+A"
+        )
+    );
+    if (op == "press" && !allowed_key)
         || (op == "scroll" && !matches!(args["direction"].as_str(), Some("up" | "down")))
     {
         return Err("Unsupported control parameter".into());
     }
+    if let (Some(x), Some(y)) = (args["x"].as_u64(), args["y"].as_u64())
+        && is_native
+        && matches!(op, "click" | "type")
+    {
+        if view.width <= 0 || view.height <= 0 || x >= view.width as u64 || y >= view.height as u64
+        {
+            return Err("Coordinates are outside the selected window".into());
+        }
+        return Ok((
+            None,
+            json!({
+                "action": op,
+                "hid": true,
+                "x": x,
+                "y": y,
+                "text": args["text"],
+                "overwrite": args["overwrite"].as_bool().unwrap_or(true),
+                "enter": args["enter"].as_bool().unwrap_or(false),
+            }),
+        ));
+    }
+    if is_native && op == "press" && args["element"].is_null() {
+        return Ok((
+            None,
+            json!({"action": "press", "hid": true, "key": args["key"]}),
+        ));
+    }
+    let index = args["element"].as_u64().ok_or("Missing element index")? as usize;
+    let element = view.elements.get(index).ok_or("Unknown element index")?;
+    if !element.enabled || (!is_native && !element.actions.iter().any(|a| a == op)) {
+        return Err("Control is disabled or does not support this action".into());
+    }
+    if op == "press" && !is_native && !matches!(args["key"].as_str(), Some("Enter" | "Escape")) {
+        return Err("Private browser press supports Enter or Escape".into());
+    }
     Ok((
-        index,
-        json!({"action":op,"expected":element,"text":args["text"],"direction":args["direction"],"key":args["key"]}),
+        Some(index),
+        json!({
+            "action": op,
+            "expected": element,
+            "text": args["text"],
+            "overwrite": args["overwrite"].as_bool().unwrap_or(true),
+            "enter": args["enter"].as_bool().unwrap_or(false),
+            "direction": args["direction"],
+            "key": args["key"],
+        }),
     ))
 }
 
@@ -357,22 +425,41 @@ impl Controller {
             return Err("Target changed after interruption. Observe again.".into());
         }
         let view = self.view.as_ref().ok_or("Observe first")?;
-        let (idx, _) = check_action(view, args, op)?;
-        let e = &view.elements[idx];
+        let is_native = self.target != "browser";
+        let (idx_opt, _) = check_action(view, args, op, is_native)?;
         let detail = match op {
-            "type" => format!("Replace text with {}", args["text"]),
+            "type" => format!("Type text {}", args["text"]),
             "scroll" => format!("Scroll {}", args["direction"]),
             "press" => format!("Press {}", args["key"]),
             _ => "Click".into(),
         };
-        let reason = format!(
-            "{} · {detail} on {:?} #{} {:?} · {:?}",
-            self.destination(&self.target),
-            e.role,
-            idx,
-            e.label,
-            view.title
-        );
+        let reason = match idx_opt {
+            Some(idx) => {
+                let e = &view.elements[idx];
+                format!(
+                    "{} · {detail} on {:?} #{} {:?} · {:?}",
+                    self.destination(&self.target),
+                    e.role,
+                    idx,
+                    e.label,
+                    view.title
+                )
+            }
+            None if args["x"].is_u64() && args["y"].is_u64() => {
+                format!(
+                    "{} · {detail} at ({}, {}) · {:?}",
+                    self.destination(&self.target),
+                    args["x"],
+                    args["y"],
+                    view.title
+                )
+            }
+            None => format!(
+                "{} · {detail} · {:?}",
+                self.destination(&self.target),
+                view.title
+            ),
+        };
         Ok(Some(
             json!({"target_app":self.target,"instruction":op,"control_reason":reason}),
         ))
@@ -421,17 +508,25 @@ impl Controller {
         let mut result = json!({"target":self.target,"operation":op});
         if mutation(op) {
             let old = self.view.as_ref().ok_or("Observe again")?;
-            let (idx, request) = check_action(old, args, op)?;
-            let el = &old.elements[idx];
+            let is_native = self.target != "browser";
+            let (idx_opt, request) = check_action(old, args, op, is_native)?;
             if state.width != old.width
                 || state.height != old.height
                 || state.title != old.title
-                || state.elements.get(idx) != Some(el)
                 || self.epoch != preview.epoch()
             {
                 return Err("Target changed. No action sent. Observe again.".into());
             }
-            preview.point(&state, el, op);
+            let el_uid = if let Some(idx) = idx_opt {
+                let el = &old.elements[idx];
+                if state.elements.get(idx) != Some(el) {
+                    return Err("Target changed. No action sent. Observe again.".into());
+                }
+                preview.point(&state, el, op);
+                Some(el.uid.clone())
+            } else {
+                None
+            };
             preview.ensure_active(cancel, self.epoch)?;
             self.pending_outcome = true;
             surface
@@ -450,18 +545,18 @@ impl Controller {
             }
             result["dispatched"] = true.into();
             result["changed"] = (state != before).into();
-            result["verified"] = match op {
-                "type" => state
+            result["verified"] = match (op, el_uid.as_deref()) {
+                ("type", Some(uid)) => state
                     .elements
                     .iter()
-                    .find(|v| v.uid == el.uid)
+                    .find(|v| v.uid == uid)
                     .is_some_and(|v| v.value.as_deref() == args["text"].as_str())
                     .into(),
-                "scroll" => state
+                ("scroll", Some(uid)) => state
                     .elements
                     .iter()
-                    .find(|v| v.uid == el.uid)
-                    .is_some_and(|v| v.scroll != el.scroll)
+                    .find(|v| v.uid == uid)
+                    .is_some_and(|v| v.scroll != old.elements[idx_opt.unwrap()].scroll)
                     .into(),
                 _ => false.into(),
             };

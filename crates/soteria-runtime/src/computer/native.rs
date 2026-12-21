@@ -65,15 +65,121 @@ impl Native {
         // A timed-out future must also invalidate work waiting in the blocking pool.
         let _guard = token.clone().drop_guard();
         let gate = DispatchGate {
-            token,
+            token: token.clone(),
             preview: preview.clone(),
             epoch,
         };
-        self.inspect(request, Some(gate)).await
+        let hid_only = request["hid"] == true;
+        if !hid_only
+            && let Ok(res) = self.inspect(request.clone(), Some(gate)).await
+            && res["dispatched"] == true
+        {
+            return Ok(res);
+        }
+        if token.is_cancelled() || !preview.current(epoch) {
+            return Err("Control interrupted before cursor dispatch.".into());
+        }
+        self.validate()?;
+        let win = self.window.clone();
+        let req = request;
+        tokio::task::spawn_blocking(move || dispatch_hid(&win, &req))
+            .await
+            .map_err(|e| e.to_string())?
     }
     pub async fn wait(&self, ms: u64) -> Result<(), String> {
         self.inspect(json!({"wait":ms}), None).await?;
         Ok(())
+    }
+}
+
+fn target_point_from_request(window: &TargetWindowInfo, request: &Value) -> Option<(f64, f64)> {
+    if let (Some(x), Some(y)) = (request["x"].as_f64(), request["y"].as_f64()) {
+        return Some((window.x + x, window.y + y));
+    }
+    if let Some(arr) = request["expected"]["rect"].as_array()
+        && arr.len() == 4
+        && let (Some(rx), Some(ry), Some(rw), Some(rh)) = (
+            arr[0].as_f64(),
+            arr[1].as_f64(),
+            arr[2].as_f64(),
+            arr[3].as_f64(),
+        )
+    {
+        return Some((window.x + rx + rw / 2.0, window.y + ry + rh / 2.0));
+    }
+    None
+}
+
+fn dispatch_hid(window: &TargetWindowInfo, request: &Value) -> Result<Value, String> {
+    use soteria_agent_s::macos_native;
+    let action = request["action"].as_str().unwrap_or("");
+    match action {
+        "click" => {
+            let (x, y) = target_point_from_request(window, request)
+                .ok_or("Missing coordinates for cursor click")?;
+            let out = macos_native::hid_click(window.pid, window.window_id, x, y, 1, 0, 0)?;
+            Ok(json!({"dispatched": true, "channel": out.channel}))
+        }
+        "type" => {
+            let text = request["text"].as_str().ok_or("Missing text to type")?;
+            let xy = target_point_from_request(window, request);
+            let overwrite = request["overwrite"].as_bool().unwrap_or(true);
+            let enter = request["enter"].as_bool().unwrap_or(false);
+            let out = macos_native::hid_type_text(
+                window.pid,
+                window.window_id,
+                xy,
+                text,
+                overwrite,
+                enter,
+            )?;
+            Ok(json!({"dispatched": true, "channel": out.channel}))
+        }
+        "press" => {
+            let raw_key = request["key"].as_str().ok_or("Missing key")?;
+            let keys: Vec<String> = raw_key
+                .split('+')
+                .map(|part| part.trim().to_ascii_lowercase())
+                .collect();
+            let (kc, flags) = macos_native::macos_keycode_and_flags(&keys)
+                .ok_or_else(|| format!("Unsupported key `{raw_key}`"))?;
+            let out = macos_native::hid_key_or_scroll(
+                window.pid,
+                window.window_id,
+                false,
+                0.0,
+                0.0,
+                0,
+                0,
+                kc,
+                flags,
+            )?;
+            Ok(json!({"dispatched": true, "channel": out.channel}))
+        }
+        "scroll" => {
+            let (x, y) = target_point_from_request(window, request).unwrap_or((
+                window.x + window.width / 2.0,
+                window.y + window.height / 2.0,
+            ));
+            let dy = if request["direction"].as_str() == Some("up") {
+                6
+            } else {
+                -6
+            };
+            let out = macos_native::hid_key_or_scroll(
+                window.pid,
+                window.window_id,
+                true,
+                x,
+                y,
+                0,
+                dy,
+                0,
+                0,
+            )?;
+            Ok(json!({"dispatched": true, "channel": out.channel}))
+        }
+        _ => Err(format!("Unsupported cursor action `{action}`")),
     }
 }
 

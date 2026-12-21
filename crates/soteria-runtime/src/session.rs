@@ -1023,7 +1023,7 @@ impl RuntimeSession {
         });
         specs.push(ProviderToolSpec {
             name: "ComputerUse".into(),
-            description: "Inspect one approved application window with Agent-S3. Window pixels and extracted text may be sent to the configured vision provider. On the host, input, launching apps and scripts are blocked. Use the exact selected app or explicitly select agent-browser for its isolated profile. Use only for an explicit window inspection request.".into(),
+            description: "Inspect or control one approved application window with Agent-S3. Window pixels and extracted text may be sent to the configured vision provider. Host input (visible mouse cursor & real keyboard) is enabled only when the app's bundle ID was opted in via --control-app <bundle_id>; otherwise observation is read-only. Use the exact app name (e.g. 'Brave Browser', 'Google Chrome', 'Safari') or 'agent-browser'.".into(),
             parameters: serde_json::json!({
                 "type": "object",
                 "properties": {
@@ -1401,11 +1401,24 @@ Operational HID: {hid_state} | Overall host readiness: {}",
             )
         };
         let resolved_bg = background.unwrap_or(true);
-        let env = soteria_agent_s::HostDesktopEnvironment::with_options(
+        let control_allowed = self.control_apps.iter().any(|allowed| {
+            let a = allowed.trim();
+            a.eq_ignore_ascii_case(&resolved_target)
+                || (a.eq_ignore_ascii_case("com.brave.Browser")
+                    && resolved_target.to_ascii_lowercase().contains("brave"))
+                || (a.eq_ignore_ascii_case("com.google.Chrome")
+                    && resolved_target.to_ascii_lowercase().contains("chrome"))
+                || (a.eq_ignore_ascii_case("com.apple.Safari")
+                    && resolved_target.eq_ignore_ascii_case("safari"))
+        });
+        let env = soteria_agent_s::HostDesktopEnvironment::with_target_options(
             &self.cwd,
             enable_code_agent,
             Some(resolved_target),
             resolved_bg,
+            !control_allowed,
+            None,
+            None,
         );
         let eff_convention = if cu_cfg.coordinate_convention
             == soteria_storage::CoordinateConvention::Auto

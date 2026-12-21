@@ -631,6 +631,7 @@ pub struct HostDesktopEnvironment {
     pub screen_height: u32,
     pub enable_code_agent: bool,
     pub prefer_background: bool,
+    allow_input: bool,
     target_app: Mutex<Option<String>>,
     window_id_filter: Mutex<Option<u32>>,
     window_title_filter: Mutex<Option<String>>,
@@ -678,7 +679,7 @@ impl HostDesktopEnvironment {
         enable_code_agent: bool,
         target_app: Option<String>,
         prefer_background: bool,
-        _read_only: bool,
+        read_only: bool,
         window_id_filter: Option<u32>,
         window_title_filter: Option<String>,
     ) -> Self {
@@ -696,6 +697,7 @@ impl HostDesktopEnvironment {
             screen_height,
             enable_code_agent,
             prefer_background,
+            allow_input: !read_only,
             target_app: Mutex::new(target_app),
             window_id_filter: Mutex::new(window_id_filter),
             window_title_filter: Mutex::new(window_title_filter),
@@ -882,7 +884,7 @@ impl ComputerEnvironment for HostDesktopEnvironment {
         false
     }
     fn is_read_only(&self) -> bool {
-        true
+        !self.allow_input
     }
     async fn ax_read_page(&self, max_chars: usize) -> Option<String> {
         let win = self.resolve_target_window().ok()?;
@@ -897,7 +899,11 @@ impl ComputerEnvironment for HostDesktopEnvironment {
     fn mode_summary(&self) -> String {
         let app = self.target_app.lock().expect("target app");
         let name = app.as_deref().unwrap_or("No target");
-        format!("{name} · read-only observe")
+        if self.allow_input {
+            format!("{name} · interactive control")
+        } else {
+            format!("{name} · read-only observe")
+        }
     }
     fn notify_hud(
         &self,
@@ -1020,9 +1026,9 @@ impl ComputerEnvironment for HostDesktopEnvironment {
     }
 
     async fn execute_grounded(&self, cmd: &GroundedCommand) -> Result<String, String> {
-        if !cmd.is_read_only() {
+        if !self.allow_input && !cmd.is_read_only() {
             return Err(format!(
-                "Blocked: `{}` is disabled in read-only window observation mode (no clicks, typing, scrolling, or focus changes allowed).",
+                "Blocked: `{}` is disabled in read-only window observation mode (launch with --control-app <bundle_id> to enable cursor and keyboard input).",
                 cmd.summary()
             ));
         }
@@ -1145,7 +1151,7 @@ impl ComputerEnvironment for HostDesktopEnvironment {
                 let flags = crate::macos_native::macos_keycode_and_flags(hold_keys)
                     .map(|(_, f)| f)
                     .unwrap_or(0);
-                let out = crate::macos_native::click(
+                let out = crate::macos_native::hid_click(
                     win.pid,
                     win.window_id,
                     lx as f64,
@@ -1153,7 +1159,6 @@ impl ComputerEnvironment for HostDesktopEnvironment {
                     *num_clicks as i32,
                     btn,
                     flags,
-                    true,
                 )?;
                 Ok(format!(
                     "Click ({lx}, {ly}) [channel={}, restored={}]",
@@ -1183,7 +1188,7 @@ impl ComputerEnvironment for HostDesktopEnvironment {
                     }
                     _ => None,
                 };
-                let out = crate::macos_native::type_text(
+                let out = crate::macos_native::hid_type_text(
                     win.pid,
                     win.window_id,
                     xy,
@@ -1217,7 +1222,7 @@ impl ComputerEnvironment for HostDesktopEnvironment {
                     Some((lx as f64, ly as f64, false)),
                 );
                 let (dx, dy) = if *shift { (*clicks, 0) } else { (0, *clicks) };
-                let out = crate::macos_native::key_or_scroll(
+                let out = crate::macos_native::hid_key_or_scroll(
                     win.pid,
                     win.window_id,
                     true,
@@ -1237,7 +1242,7 @@ impl ComputerEnvironment for HostDesktopEnvironment {
                 let win = self.resolve_target_window()?;
                 let (kc, flags) = crate::macos_native::macos_keycode_and_flags(keys)
                     .ok_or_else(|| format!("Unsupported hotkey sequence: {keys:?}"))?;
-                let out = crate::macos_native::key_or_scroll(
+                let out = crate::macos_native::hid_key_or_scroll(
                     win.pid,
                     win.window_id,
                     false,
@@ -1274,7 +1279,7 @@ impl ComputerEnvironment for HostDesktopEnvironment {
                     let (kc, f) =
                         crate::macos_native::macos_keycode_and_flags(std::slice::from_ref(pk))
                             .ok_or_else(|| format!("Unsupported key `{pk}` in hold_and_press"))?;
-                    crate::macos_native::key_or_scroll(
+                    crate::macos_native::hid_key_or_scroll(
                         win.pid,
                         win.window_id,
                         false,
@@ -1287,7 +1292,7 @@ impl ComputerEnvironment for HostDesktopEnvironment {
                     )?;
                 }
                 Ok(format!(
-                    "HoldAndPress({hold_keys:?}, {press_keys:?}) [channel=PidKey]"
+                    "HoldAndPress({hold_keys:?}, {press_keys:?}) [channel=HidKey]"
                 ))
             }
             other => Err(format!(
@@ -1386,6 +1391,7 @@ mod tests {
             screen_height: 1112,
             enable_code_agent: false,
             prefer_background: false,
+            allow_input: false,
             target_app: Mutex::new(None),
             window_id_filter: Mutex::new(None),
             window_title_filter: Mutex::new(None),
