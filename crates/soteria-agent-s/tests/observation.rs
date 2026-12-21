@@ -196,6 +196,177 @@ async fn snapshot_requires_one_check_and_no_worker_or_action() {
 }
 
 #[tokio::test]
+async fn verifier_retries_transient_503_and_propagates_real_error() {
+    struct FlakyVerifier {
+        png: Vec<u8>,
+        fail_count: AtomicUsize,
+        calls: AtomicUsize,
+        status: u16,
+    }
+    #[async_trait]
+    impl ComputerEnvironment for FlakyVerifier {
+        fn platform_name(&self) -> &str {
+            "darwin"
+        }
+        fn screen_dimensions(&self) -> (u32, u32) {
+            (1280, 800)
+        }
+        fn code_controller_enabled(&self) -> bool {
+            false
+        }
+        fn is_read_only(&self) -> bool {
+            true
+        }
+        async fn ax_read_page(&self, _: usize) -> Option<String> {
+            Some("Fixture panel".into())
+        }
+        async fn capture_observation(&self) -> Result<Observation, String> {
+            Ok(Observation {
+                screenshot_png: self.png.clone(),
+                width: 1280,
+                height: 800,
+            })
+        }
+        async fn execute_grounded(&self, _: &GroundedCommand) -> Result<String, String> {
+            panic!("unexpected action")
+        }
+        async fn run_python(&self, _: &str) -> ScriptExecResult {
+            panic!("unexpected script")
+        }
+        async fn run_bash(&self, _: &str, _: u64) -> ScriptExecResult {
+            panic!("unexpected script")
+        }
+    }
+    #[async_trait]
+    impl ProviderAdapter for FlakyVerifier {
+        fn kind(&self) -> ProviderKind {
+            ProviderKind::OpenAiCompatible
+        }
+        fn model(&self) -> &str {
+            "fixture"
+        }
+        async fn stream_chat(
+            &self,
+            _req: ProviderChatRequest,
+            tx: mpsc::Sender<StreamChunk>,
+            _: CancellationToken,
+        ) -> Result<(), ProviderError> {
+            let n = self.calls.fetch_add(1, Relaxed);
+            if n < self.fail_count.load(Relaxed) {
+                return Err(ProviderError::Http {
+                    status: self.status,
+                    message: "content safety screening is temporarily unavailable".into(),
+                });
+            }
+            tx.send(StreamChunk::TextDelta(
+                "VERIFIED: A blue panel is visible.".into(),
+            ))
+            .await
+            .unwrap();
+            Ok(())
+        }
+    }
+
+    let png = RgbaCanvas::filled(1280, 800, [22, 100, 200, 255]).encode_png();
+    let make_agent = |env: &FlakyVerifier| {
+        AgentS3::new(
+            AgentSConfig {
+                worker_model: "fixture".into(),
+                reflection_model: None,
+                grounding_cfg: GroundingConfig {
+                    width: 1000,
+                    height: 1000,
+                    model: "unused".into(),
+                    convention: CoordinateConvention::Normalized1000,
+                },
+                max_steps: 1,
+                max_trajectory_length: 4,
+                enable_reflection: false,
+                code_agent_budget: 0,
+                verify_outcome_with_llm: true,
+            },
+            env,
+        )
+    };
+    let approver = TrustOnlyApprover {
+        trust_mode: TrustMode::Trusted,
+    };
+
+    // Transient 503 followed by success recovers on the single retry.
+    let recovering = FlakyVerifier {
+        png: png.clone(),
+        fail_count: AtomicUsize::new(1),
+        calls: AtomicUsize::new(0),
+        status: 503,
+    };
+    let report = make_agent(&recovering)
+        .run_task(
+            "What color is the panel?",
+            &recovering,
+            &recovering,
+            &recovering,
+            &approver,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(report.completion_status, "DONE");
+    assert_eq!(recovering.calls.load(Relaxed), 2);
+    assert_eq!(report.telemetry.retries, 1);
+
+    // Persistent 503 surfaces the actual provider error after 1 retry.
+    let failing = FlakyVerifier {
+        png: png.clone(),
+        fail_count: AtomicUsize::new(5),
+        calls: AtomicUsize::new(0),
+        status: 503,
+    };
+    let report = make_agent(&failing)
+        .run_task(
+            "What color is the panel?",
+            &failing,
+            &failing,
+            &failing,
+            &approver,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(report.completion_status, "UNVERIFIED");
+    assert_eq!(failing.calls.load(Relaxed), 2);
+    assert_eq!(report.telemetry.retries, 1);
+    let summary = report.final_observation_summary.unwrap();
+    assert!(summary.contains("503"), "summary={summary}");
+    assert!(
+        summary.contains("content safety screening is temporarily unavailable"),
+        "summary={summary}"
+    );
+
+    // Non-retryable 401 fails immediately without retrying.
+    let auth_fail = FlakyVerifier {
+        png,
+        fail_count: AtomicUsize::new(5),
+        calls: AtomicUsize::new(0),
+        status: 401,
+    };
+    let report = make_agent(&auth_fail)
+        .run_task(
+            "What color is the panel?",
+            &auth_fail,
+            &auth_fail,
+            &auth_fail,
+            &approver,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(report.completion_status, "UNVERIFIED");
+    assert_eq!(auth_fail.calls.load(Relaxed), 1);
+    assert_eq!(report.telemetry.retries, 0);
+    assert!(report.final_observation_summary.unwrap().contains("401"));
+}
+
+#[tokio::test]
 async fn snapshot_never_treats_a_missing_or_conflicting_verdict_as_success() {
     let mut f = Fixture::new();
     for verdict in [

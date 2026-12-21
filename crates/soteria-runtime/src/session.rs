@@ -1019,7 +1019,7 @@ impl RuntimeSession {
                     "instruction": { "type": "string", "description": "Non-empty task goal for the Agent-S3 computer-use agent." },
                     "max_steps": { "type": "integer", "description": "Default 1 for a single verified snapshot. Use 2-25 for repeated observations, waiting or longer page reads." },
                     "enable_code_agent": { "type": "boolean", "description": "Host window inspection does not support code execution." },
-                    "target_app": { "type": "string", "description": "Exact target app name (e.g. 'Google Chrome', 'agent-browser', 'Safari') for read-only window observation." },
+                    "target_app": { "type": "string", "description": "Exact target app name (e.g. 'Google Chrome', 'Brave Browser', 'agent-browser', 'Safari') for read-only window observation. For interactive actions (opening tabs, clicking, typing), use computer_observe with target_app=browser or launch Soteria with --control-app <bundle_id>." },
                     "background": { "type": "boolean", "description": "Prefer non-intrusive background/isolated window mode without hijacking the user's desktop cursor or session (default: true when target_app/browser task)." }
                 },
                 "required": ["instruction", "target_app"]
@@ -2988,7 +2988,8 @@ Active workspace (cwd): {}\n\
                                         .await
                                     {
                                         Ok(rep) => {
-                                            let summary = format!(
+                                            let incomplete = rep.completion_status != "DONE";
+                                            let base_summary = format!(
                                                 "ComputerUse {} ({} step(s), {} ms · capture {} · worker {} · verify {})",
                                                 rep.completion_status,
                                                 rep.telemetry.planning_steps,
@@ -2997,9 +2998,24 @@ Active workspace (cwd): {}\n\
                                                 rep.telemetry.worker_inference_ms,
                                                 rep.telemetry.verify_ms
                                             );
+                                            let summary = if incomplete {
+                                                match rep.final_observation_summary.as_deref() {
+                                                    Some(obs) if !obs.trim().is_empty() => {
+                                                        let one_line = obs
+                                                            .split_whitespace()
+                                                            .collect::<Vec<_>>()
+                                                            .join(" ");
+                                                        let truncated: String =
+                                                            one_line.chars().take(180).collect();
+                                                        format!("{base_summary} — {truncated}")
+                                                    }
+                                                    _ => base_summary,
+                                                }
+                                            } else {
+                                                base_summary
+                                            };
                                             let body = serde_json::to_string_pretty(&rep)
                                                 .unwrap_or_else(|_| summary.clone());
-                                            let incomplete = rep.completion_status != "DONE";
                                             if incomplete {
                                                 self.emit_semantic(SemanticEvent::ToolFailed {
                                                     tool_use_id: tc.id.clone(),
@@ -3019,7 +3035,22 @@ Active workspace (cwd): {}\n\
                                                 tool_use_id: tc.id.clone(),
                                                 error: err.clone(),
                                             });
-                                            (err, true, "ComputerUse error".into())
+                                            let label = if err.starts_with("Blocked:") {
+                                                "ComputerUse BLOCKED".into()
+                                            } else {
+                                                let one_line = err
+                                                    .split_whitespace()
+                                                    .collect::<Vec<_>>()
+                                                    .join(" ");
+                                                let truncated: String =
+                                                    one_line.chars().take(180).collect();
+                                                if truncated.is_empty() {
+                                                    "ComputerUse error".into()
+                                                } else {
+                                                    format!("ComputerUse error — {truncated}")
+                                                }
+                                            };
+                                            (err, true, label)
                                         }
                                     }
                                 }
@@ -3116,7 +3147,6 @@ Active workspace (cwd): {}\n\
                         | "Blocked by PreToolUse hook"
                         | "Sandbox unavailable"
                 ) || summary.starts_with("ComputerUse BLOCKED");
-                let incomplete_observation = tc.name == "ComputerUse" && is_error;
                 let tool_output = soteria_core::redaction::redact_secrets(&tool_output);
                 let detail_output = if tool_output.trim().is_empty() {
                     None
@@ -3171,7 +3201,7 @@ Active workspace (cwd): {}\n\
                         is_error,
                     });
                 }
-                if policy_denied || incomplete_observation {
+                if policy_denied {
                     // Every tool use in the assistant message needs a corresponding result
                     // before a later user turn can be sent to the provider.
                     let mut g = self.inner.lock().expect("session mutex");
@@ -3183,16 +3213,7 @@ Active workspace (cwd): {}\n\
                             is_error: true,
                         });
                     }
-                    let reason = if incomplete_observation {
-                        summary
-                    } else {
-                        tool_output
-                    };
-                    return Err(if policy_denied {
-                        TurnError::Blocked(reason)
-                    } else {
-                        TurnError::Partial(reason)
-                    });
+                    return Err(TurnError::Blocked(tool_output));
                 }
                 step_outcomes.push((tc_name, tc_args, tc_out, is_error));
             }

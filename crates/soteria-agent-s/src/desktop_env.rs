@@ -748,13 +748,15 @@ impl HostDesktopEnvironment {
                 *pinned = Some(win.clone());
                 Ok(win)
             }
-            WindowDiscoveryResult::AppNotRunning { app, agent_browser } => {
+            WindowDiscoveryResult::AppNotRunning {
+                app,
+                agent_browser,
+                running_apps,
+            } => {
                 if agent_browser {
                     Err("Application 'agent-browser' (isolated AgentBrowser Chrome profile) is not running yet. Launch it or target an open browser window.".into())
                 } else {
-                    Err(format!(
-                        "Application `{app}` is not running (no matching regular process found)."
-                    ))
+                    Err(format_app_not_running(&app, &running_apps))
                 }
             }
             WindowDiscoveryResult::NoWindows { app, pids } => Err(format!(
@@ -823,13 +825,47 @@ impl HostDesktopEnvironment {
     }
 }
 
+fn format_app_not_running(app: &str, running_apps: &[String]) -> String {
+    let mut msg =
+        format!("Application `{app}` is not running (no matching regular process found).");
+    if running_apps.is_empty() {
+        return msg;
+    }
+    let needle = app.trim().to_ascii_lowercase();
+    let mut suggestions: Vec<&str> = Vec::new();
+    if !needle.is_empty() {
+        for entry in running_apps {
+            if entry.to_ascii_lowercase().contains(&needle) {
+                suggestions.push(entry.as_str());
+            }
+        }
+    }
+    if !suggestions.is_empty() {
+        msg.push_str(&format!(
+            " Did you mean: {}? Re-call with the exact app name or bundle ID.",
+            suggestions.join(", ")
+        ));
+    } else {
+        let preview: Vec<&str> = running_apps.iter().take(15).map(String::as_str).collect();
+        msg.push_str(&format!(" Running regular apps: {}.", preview.join(", ")));
+    }
+    msg
+}
+
 fn normalize_macos_app_name(target: &str) -> &str {
     let t = target.trim();
     match t.to_ascii_lowercase().as_str() {
         "chrome" | "google-chrome" | "google chrome" | "agent-browser" => "Google Chrome",
+        "brave" | "brave-browser" | "brave browser" => "Brave Browser",
+        "edge" | "microsoft-edge" | "microsoft edge" => "Microsoft Edge",
+        "firefox" | "mozilla-firefox" | "mozilla firefox" => "Firefox",
+        "arc" => "Arc",
+        "vscode" | "vs-code" | "vs code" | "visual studio code" => "Visual Studio Code",
         "safari" => "Safari",
         "terminal" => "Terminal",
         "finder" => "Finder",
+        "calculator" => "Calculator",
+        "notes" => "Notes",
         _ => t,
     }
 }
@@ -1369,6 +1405,32 @@ mod tests {
         assert_eq!(env_win.to_logical_point(100, 50), (300, 150));
         let probe = probe_host_computer_use();
         assert_eq!(probe.os, std::env::consts::OS);
+    }
+
+    #[test]
+    fn normalizes_common_macos_app_aliases() {
+        assert_eq!(normalize_macos_app_name("brave"), "Brave Browser");
+        assert_eq!(normalize_macos_app_name(" Brave-Browser "), "Brave Browser");
+        assert_eq!(normalize_macos_app_name("edge"), "Microsoft Edge");
+        assert_eq!(normalize_macos_app_name("vscode"), "Visual Studio Code");
+        assert_eq!(
+            normalize_macos_app_name("com.brave.Browser"),
+            "com.brave.Browser"
+        );
+    }
+
+    #[test]
+    fn app_not_running_suggests_matching_or_running_apps() {
+        let running = vec![
+            "Brave Browser (com.brave.Browser)".into(),
+            "Finder (com.apple.finder)".into(),
+        ];
+        let matched = format_app_not_running("Brave", &running);
+        assert!(matched.contains("Did you mean: Brave Browser (com.brave.Browser)?"));
+        let unmatched = format_app_not_running("Nonexistent", &running);
+        assert!(unmatched.contains(
+            "Running regular apps: Brave Browser (com.brave.Browser), Finder (com.apple.finder)."
+        ));
     }
 
     #[tokio::test]

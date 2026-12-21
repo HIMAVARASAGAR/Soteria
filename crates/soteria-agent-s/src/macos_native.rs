@@ -37,6 +37,7 @@ pub enum WindowDiscoveryResult {
     AppNotRunning {
         app: String,
         agent_browser: bool,
+        running_apps: Vec<String>,
     },
     NoWindows {
         app: String,
@@ -147,6 +148,8 @@ struct DiscoverWindowsJson {
     pids: Vec<i32>,
     #[serde(default)]
     windows: Vec<TargetWindowInfo>,
+    #[serde(default)]
+    running_apps: Vec<String>,
 }
 
 type CapturePermissions = (Option<bool>, Option<bool>, Option<(u32, u32)>);
@@ -257,6 +260,7 @@ pub fn discover_windows(
             "app_not_running" => WindowDiscoveryResult::AppNotRunning {
                 app: app_label,
                 agent_browser: parsed.agent_browser,
+                running_apps: parsed.running_apps,
             },
             "no_windows" => WindowDiscoveryResult::NoWindows {
                 app: app_label,

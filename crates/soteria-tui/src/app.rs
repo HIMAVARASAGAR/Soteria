@@ -315,7 +315,7 @@ fn finish_transcript_turn(
                 duration_ms,
                 outcome,
                 history_len: end.saturating_sub(start),
-                expanded: false,
+                expanded: outcome != TurnOutcome::Completed,
             },
         );
     }
@@ -3458,5 +3458,56 @@ pub(crate) mod tests {
         text.clear();
         FormInput::Sentence.append(&mut text, " a\r\nb\tc ");
         assert_eq!(text, " a  bc ");
+    }
+
+    #[test]
+    fn non_completed_turns_stay_expanded() {
+        use soteria_core::events::TurnOutcome;
+        for outcome in [
+            TurnOutcome::Partial,
+            TurnOutcome::Failed,
+            TurnOutcome::Blocked,
+            TurnOutcome::Cancelled,
+        ] {
+            let mut items = vec![
+                TranscriptItem::User { text: "hi".into() },
+                TranscriptItem::ToolEvent {
+                    turn_id: None,
+                    tool_use_id: "t1".into(),
+                    tool_name: "ComputerUse".into(),
+                    summary: "ComputerUse error — test".into(),
+                    arguments: None,
+                    progress_lines: Vec::new(),
+                    approval_note: None,
+                    duration_ms: None,
+                    started_at: None,
+                    detail: Some("test detail".into()),
+                    streaming_chars: 0,
+                    status_glyph: '×',
+                    is_error: true,
+                    is_running: false,
+                    expanded: false,
+                },
+            ];
+            finish_transcript_turn(&mut items, 1000, outcome);
+            match &items[1] {
+                TranscriptItem::WorkSummary { expanded, .. } => assert!(*expanded),
+                _ => panic!("expected WorkSummary"),
+            }
+        }
+        let mut ok_items = vec![
+            TranscriptItem::User { text: "hi".into() },
+            TranscriptItem::Assistant {
+                turn_id: None,
+                text: "done".into(),
+                thinking: Some("hmm".into()),
+                thinking_expanded: false,
+            },
+        ];
+        finish_transcript_turn(&mut ok_items, 1000, TurnOutcome::Completed);
+        match &ok_items[1] {
+            TranscriptItem::WorkSummary { expanded, .. } => assert!(!*expanded),
+            _ => panic!("expected WorkSummary"),
+        }
     }
 }

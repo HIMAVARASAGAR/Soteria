@@ -964,6 +964,20 @@ fn reflection_indicates_incomplete(reflection: Option<&str>) -> Option<String> {
     }
 }
 
+fn is_retryable_verifier_error(err: &soteria_providers::ProviderError) -> bool {
+    use soteria_providers::ProviderError;
+    match err {
+        ProviderError::RateLimit { .. } | ProviderError::Transport(_) => true,
+        ProviderError::Http { status, .. } => matches!(status, 429 | 500 | 502 | 503 | 504),
+        ProviderError::Classified { detail, .. } => detail.retryable,
+        ProviderError::Authentication { .. }
+        | ProviderError::ContextOverflow { .. }
+        | ProviderError::Protocol(_)
+        | ProviderError::Unconfigured
+        | ProviderError::Cancelled => false,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn verify_screen_outcome_with_llm(
     instruction: &str,
@@ -1005,26 +1019,49 @@ async fn verify_screen_outcome_with_llm(
         }],
         put_text_last: false,
     };
-    let Ok(out) = crate::formatters::call_llm_once_with_outcome(
-        provider,
-        model,
-        vec![msg],
-        Some(1024),
-        Reasoning::Default,
-        cancel,
-    )
-    .await
-    else {
-        return Err("Outcome verifier unavailable".into());
-    };
-    telemetry.total_payload_bytes += out.payload_bytes;
-    telemetry.max_payload_bytes = telemetry.max_payload_bytes.max(out.payload_bytes);
-    add_usage(&mut telemetry.verifier_tokens, out.usage.as_ref());
     let clean = |text: &str| {
         soteria_core::redaction::redact_secrets(&soteria_core::redaction::sanitize_terminal_text(
             text,
         ))
     };
+    let mut attempt = 0u32;
+    let out = loop {
+        match crate::formatters::call_llm_once_with_outcome(
+            provider,
+            model,
+            vec![msg.clone()],
+            Some(1024),
+            Reasoning::Default,
+            cancel.clone(),
+        )
+        .await
+        {
+            Ok(out) => break out,
+            Err(err) => {
+                if attempt == 0 && !cancel.is_cancelled() && is_retryable_verifier_error(&err) {
+                    attempt += 1;
+                    telemetry.retries += 1;
+                    tokio::select! {
+                        _ = cancel.cancelled() => {
+                            return Err("Outcome verifier cancelled".into());
+                        }
+                        _ = tokio::time::sleep(std::time::Duration::from_millis(500)) => {}
+                    }
+                    continue;
+                }
+                let reason = clean(&err.to_string());
+                let detail = reason.trim();
+                return Err(if detail.is_empty() {
+                    "Outcome verifier unavailable".into()
+                } else {
+                    format!("Outcome verifier unavailable: {detail}")
+                });
+            }
+        }
+    };
+    telemetry.total_payload_bytes += out.payload_bytes;
+    telemetry.max_payload_bytes = telemetry.max_payload_bytes.max(out.payload_bytes);
+    add_usage(&mut telemetry.verifier_tokens, out.usage.as_ref());
     let trimmed = out.text.trim();
     if let Some(rest) = trimmed.strip_prefix("INCOMPLETE:") {
         Err(clean(rest.trim()))

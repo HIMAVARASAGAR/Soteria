@@ -350,11 +350,33 @@ int soteria_macos_discover_windows(const char *app_query,
 
         NSArray<NSRunningApplication *> *pool = regularMatches.count > 0 ? regularMatches : allMatches;
         if (pool.count == 0) {
+            NSMutableArray<NSString *> *runningApps = [NSMutableArray array];
+            NSMutableSet<NSString *> *seenApps = [NSMutableSet set];
+            for (NSRunningApplication *app in [NSWorkspace sharedWorkspace].runningApplications) {
+                if (app.terminated || app.activationPolicy != NSApplicationActivationPolicyRegular) {
+                    continue;
+                }
+                NSString *loc = app.localizedName ?: @"";
+                NSString *bid = app.bundleIdentifier ?: @"";
+                if (loc.length == 0 && bid.length == 0) continue;
+                NSString *entry = (loc.length > 0 && bid.length > 0)
+                    ? [NSString stringWithFormat:@"%@ (%@)", loc, bid]
+                    : (loc.length > 0 ? loc : bid);
+                if (![seenApps containsObject:entry]) {
+                    [seenApps addObject:entry];
+                    [runningApps addObject:entry];
+                }
+            }
+            [runningApps sortUsingSelector:@selector(localizedCaseInsensitiveCompare:)];
+            if (runningApps.count > 20) {
+                [runningApps removeObjectsInRange:NSMakeRange(20, runningApps.count - 20)];
+            }
             NSDictionary *res = @{
                 @"status": @"app_not_running",
                 @"app": queryRaw,
                 @"agent_browser": @(want_agent_browser),
-                @"windows": @[]
+                @"windows": @[],
+                @"running_apps": runningApps
             };
             NSData *jd = [NSJSONSerialization dataWithJSONObject:res options:0 error:nil];
             NSString *js = jd ? [[NSString alloc] initWithData:jd encoding:NSUTF8StringEncoding] : @"{\"status\":\"app_not_running\",\"windows\":[]}";
