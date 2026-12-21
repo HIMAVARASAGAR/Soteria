@@ -163,7 +163,9 @@ impl WorkspaceTrustPolicy {
             PermissionMode::ReadOnly => ToolAuthorization::Deny(
                 "Tool blocked in read-only mode. Trust this workspace and select a mode that permits commands or edits.",
             ),
-            PermissionMode::FullAccess if matches!(tool_name, "Write" | "Edit" | "Bash") => {
+            PermissionMode::FullAccess
+                if matches!(tool_name, "Write" | "Edit" | "Bash" | "ComputerUse") =>
+            {
                 ToolAuthorization::Allow
             }
             PermissionMode::AllowEditsSession if matches!(tool_name, "Write" | "Edit") => {
@@ -178,7 +180,7 @@ impl WorkspaceTrustPolicy {
     }
 
     pub fn granted_tools(&self) -> Vec<&'static str> {
-        ["Write", "Edit", "Bash"]
+        ["Write", "Edit", "Bash", "ComputerUse"]
             .into_iter()
             .filter(|name| self.has_session_grant(&format!("tool:{name}")))
             .collect()

@@ -80,9 +80,9 @@ fn str_field<'a>(obj: &'a Value, key: &str) -> Option<&'a str> {
         .filter(|s| !s.is_empty())
 }
 
-/// Deterministic workspace tools support reusable tool-scoped approvals for the active session.
+/// Deterministic workspace tools and ComputerUse support reusable tool-scoped approvals for the active session.
 pub fn session_grant_key(tool: &str, input: &Value) -> Option<String> {
-    if matches!(tool, "Write" | "Edit") {
+    if matches!(tool, "Write" | "Edit" | "ComputerUse") {
         return Some(format!("tool:{tool}"));
     }
     if tool == "Bash" {
@@ -208,12 +208,13 @@ pub fn build_structured_approval_request(
     };
 
     let mut choices = vec![ApprovalChoice::Deny, ApprovalChoice::AllowOnce];
-    if authority_required != ApprovalAuthority::OutsideWorkspace
-        && authority_required != ApprovalAuthority::Privilege
-        && authority_required != ApprovalAuthority::ExternalSubmission
-        && !destructive
-        && session_grant_key(tool_name, input).is_some()
-    {
+    let allow_session_eligible = session_grant_key(tool_name, input).is_some()
+        && (tool_name == "ComputerUse"
+            || (authority_required != ApprovalAuthority::OutsideWorkspace
+                && authority_required != ApprovalAuthority::Privilege
+                && authority_required != ApprovalAuthority::ExternalSubmission
+                && !destructive));
+    if allow_session_eligible {
         choices.push(ApprovalChoice::AllowSession);
     }
 
@@ -287,6 +288,18 @@ mod tests {
         assert!(!cu.effects.reversible);
         assert!(cu.reason.contains("vision provider"));
         assert!(cu.reason.contains("pixels and extracted text"));
+        assert_eq!(
+            cu.choices,
+            vec![
+                ApprovalChoice::Deny,
+                ApprovalChoice::AllowOnce,
+                ApprovalChoice::AllowSession
+            ]
+        );
+        assert_eq!(
+            session_grant_key("ComputerUse", &json!({})),
+            Some("tool:ComputerUse".into())
+        );
     }
 }
 

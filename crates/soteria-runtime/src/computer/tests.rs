@@ -382,27 +382,33 @@ async fn local_webkit_chat_flow() {
         .create_session(&root, TrustMode::Trusted, Some(chat.clone()))
         .unwrap();
     session
-        .set_permission_mode(PermissionMode::FullAccess, false)
+        .set_permission_mode(PermissionMode::Ask, false)
         .unwrap();
     let mut events = session.subscribe();
     let approvals = async {
-        for reason in ["Inspect http://127.0.0.1", "Click"] {
-            loop {
-                if let RuntimeEvent::PermissionRequested {
-                    request_id,
-                    approval,
-                    ..
-                } = events.recv().await.unwrap()
-                {
-                    assert_eq!(approval.tool_name, "ComputerUse");
-                    assert_eq!(
-                        approval.choices,
-                        vec![ApprovalChoice::Deny, ApprovalChoice::AllowOnce]
-                    );
-                    assert!(approval.reason.contains(reason), "{}", approval.reason);
-                    assert!(session.resolve_permission(&request_id, ApprovalChoice::AllowOnce));
-                    break;
-                }
+        loop {
+            if let RuntimeEvent::PermissionRequested {
+                request_id,
+                approval,
+                ..
+            } = events.recv().await.unwrap()
+            {
+                assert_eq!(approval.tool_name, "ComputerUse");
+                assert_eq!(
+                    approval.choices,
+                    vec![
+                        ApprovalChoice::Deny,
+                        ApprovalChoice::AllowOnce,
+                        ApprovalChoice::AllowSession
+                    ]
+                );
+                assert!(
+                    approval.reason.contains("Inspect http://127.0.0.1"),
+                    "{}",
+                    approval.reason
+                );
+                assert!(session.resolve_permission(&request_id, ApprovalChoice::AllowSession));
+                break;
             }
         }
     };

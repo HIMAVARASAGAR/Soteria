@@ -841,7 +841,7 @@ impl RuntimeSession {
         let policy = &state.trust_policy;
         let grants = policy.granted_tools().join(", ");
         format!(
-            "Trust mode: {:?}\nPermission mode: {}\nWorkspace: {}\nSession tool grants: {}\nChoose a mode again to clear tool grants. Computer control always requires approval.",
+            "Trust mode: {:?}\nPermission mode: {}\nWorkspace: {}\nSession tool grants: {}\nChoose a mode again to clear tool grants.",
             policy.trust_mode,
             policy.effective_permission_mode().label(),
             self.cwd.display(),
@@ -2369,7 +2369,7 @@ Active workspace (cwd): {}\n\
         match section {
             "computer-use" => self.computer_use_status_report(),
             "security" => format!(
-                "Trust: {:?}\nWorkspace: {}\nOutside-workspace boundary: STRICT READ-ONLY (mutations and credential/key reads outside cwd blocked; native input needs app opt-in and separate approval).",
+                "Trust: {:?}\nWorkspace: {}\nOutside-workspace boundary: STRICT READ-ONLY (mutations and credential/key reads outside cwd blocked; native input needs --control-app opt-in).",
                 self.trust_mode(),
                 self.cwd.display()
             ),
@@ -2425,7 +2425,7 @@ Active workspace (cwd): {}\n\
             Err(err) => return Ok(fail(err, "Invalid ComputerUse target")),
         };
         if let Some(detail) = approval {
-            // The ComputerUse policy is non-reusable even in FullAccess.
+            // Respect session grants and FullAccess; ReadOnly and --control-app opt-ins still apply.
             if let Err(msg) = self
                 .authorize_tool_call("ComputerUse", false, None, &tc.id, &detail, cancel)
                 .await?
@@ -3799,8 +3799,7 @@ mod batch_regression {
                     assert!(
                         !session.resolve_permission(&request_id, ApprovalChoice::AllowPersistent)
                     );
-                    if tool == "ComputerUse"
-                        || tool.starts_with("mcp__")
+                    if tool.starts_with("mcp__")
                         || (tool == "Bash" && choice == ApprovalChoice::Deny)
                     {
                         assert_eq!(
@@ -3849,7 +3848,13 @@ mod batch_regression {
         )
         .await;
         check_policy(&session, "Bash", json!({"command":"ls"}), None, true).await;
-        assert!(session.permission_report().contains("Write, Edit, Bash"));
+        check_policy(&session, "ComputerUse", json!({}), Some(AllowSession), true).await;
+        check_policy(&session, "ComputerUse", json!({}), None, true).await;
+        assert!(
+            session
+                .permission_report()
+                .contains("Write, Edit, Bash, ComputerUse")
+        );
         check_policy(
             &session,
             "Bash",
@@ -3907,7 +3912,7 @@ mod batch_regression {
             false,
         )
         .await;
-        check_policy(&session, "ComputerUse", json!({}), Some(Deny), false).await;
+        check_policy(&session, "ComputerUse", json!({}), None, true).await;
         for path in ["../outside", "credentials.json"] {
             check_policy(&session, "Write", json!({"path":path}), None, false).await;
         }
