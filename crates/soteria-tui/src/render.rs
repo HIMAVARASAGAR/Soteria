@@ -1,6 +1,7 @@
 //! Pure Ratatui rendering functions aligned to `soteria-design` SVGs and exact-wrapped transcript layout.
 
 use crate::app::{AppStateSnapshot, FocusTarget, HitRegions, ModalState};
+use crate::menu;
 use crate::overlays::{render_active_overlay, render_autocomplete_strip};
 use crate::theme::RatatuiTheme;
 use crate::transcript::build_visual_transcript;
@@ -9,7 +10,7 @@ use ratatui::{
     layout::{Constraint, Direction, Layout, Rect},
     style::{Modifier, Style},
     text::{Line, Span, Text},
-    widgets::{Block, BorderType, Borders, Clear, Padding, Paragraph, Wrap},
+    widgets::{Block, BorderType, Borders, Paragraph, Wrap},
 };
 use soteria_core::{APP_NAME, APP_TAGLINE, APP_VERSION};
 use unicode_width::UnicodeWidthStr;
@@ -45,21 +46,25 @@ pub fn render_app(frame: &mut Frame<'_>, state: &AppStateSnapshot, hits: &mut Hi
 
     render_header(frame, root[0], state, theme);
 
-    if state.transcript.is_empty() && state.active_turn_spinner.is_none() {
-        render_welcome(frame, root[1], state, theme);
-    } else {
-        render_conversation(frame, root[1], state, theme, hits);
-    }
-
-    if queue_rows > 0 {
-        render_queue_strip(frame, root[2], state, theme);
-    }
-
-    render_composer(frame, root[3], state, theme, hits, &comp_layout);
-    render_footer(frame, root[4], state, theme);
-
     if matches!(state.modal, ModalState::None) {
+        if state.transcript.is_empty() && state.active_turn_spinner.is_none() {
+            render_welcome(frame, root[1], state, theme);
+        } else {
+            render_conversation(frame, root[1], state, theme, hits);
+        }
+
+        if queue_rows > 0 {
+            render_queue_strip(frame, root[2], state, theme);
+        }
+
+        render_composer(frame, root[3], state, theme, hits, &comp_layout);
+        render_footer(frame, root[4], state, theme);
+
         render_autocomplete_strip(frame, root[3], state, hits, theme);
+    } else {
+        // An opaque menu has its own navigation. Leave the workspace header and
+        // session status visible without drawing stray edges of the composer.
+        render_footer(frame, root[4], state, theme);
     }
 
     match &state.modal {
@@ -558,26 +563,18 @@ fn render_footer(
         );
         return;
     }
-    let hints = match &state.modal {
-        ModalState::TrustDialog { .. } => "Tab/←→ focus · Enter select · Esc cancel ",
-        ModalState::Approval { .. } => "Tab choose · Enter confirm · Esc deny · PgUp/PgDn details",
-        ModalState::PermissionsPicker { .. } => "↑↓ choose · Enter apply · Esc close ",
-        ModalState::ThemeStudio { .. } => "↑↓ preview · Enter save · Esc revert ",
-        ModalState::ConfigDrawer { .. } => "/ filter · Esc clear/close ",
-        ModalState::None => {
-            if state.active_turn_spinner.is_some() {
-                if state.expand_details {
-                    "Esc interrupt · Enter queue · Ctrl+O hide details "
-                } else {
-                    "Esc interrupt · Enter queue · Ctrl+O details "
-                }
-            } else if state.expand_details {
-                "Ctrl+P commands · Ctrl+O hide details · /help "
-            } else {
-                "Ctrl+P commands · Ctrl+O details · /help "
-            }
+    let hints = if !matches!(state.modal, ModalState::None) {
+        ""
+    } else if state.active_turn_spinner.is_some() {
+        if state.expand_details {
+            "Esc interrupt · Enter queue · Ctrl+O hide details "
+        } else {
+            "Esc interrupt · Enter queue · Ctrl+O details "
         }
-        _ => "↑↓ navigate · Enter select · Esc close ",
+    } else if state.expand_details {
+        "Ctrl+P commands · Ctrl+O hide details · /help "
+    } else {
+        "Ctrl+P commands · Ctrl+O details · /help "
     };
 
     let row = Rect {
@@ -616,115 +613,74 @@ fn render_trust_modal(
     theme: &RatatuiTheme,
     hits: &mut HitRegions,
 ) {
-    let w = area.width.saturating_sub(6).min(86);
-    let h = area.height.saturating_sub(4).min(18);
-    let popup = centered_rect(w, h, area);
-    frame.render_widget(Clear, popup);
-    frame.render_widget(Block::default().style(theme.surface_style()), popup);
-
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
-        .padding(Padding::horizontal(1))
-        .border_style(Style::default().bg(theme.surface).fg(theme.warning))
-        .style(theme.surface_style());
-    let inner = block.inner(popup);
-    frame.render_widget(block, popup);
-
-    let lines = vec![
-        Line::from(Span::styled(
-            "Trust this workspace?",
-            Style::default()
-                .bg(theme.surface)
-                .fg(theme.warning)
-                .add_modifier(Modifier::BOLD),
-        )),
-        Line::from(Span::styled(
-            truncate_chars(&state.cwd_display, inner.width.saturating_sub(1) as usize),
-            Style::default()
-                .bg(theme.surface)
-                .fg(theme.fg)
-                .add_modifier(Modifier::BOLD),
-        )),
-        Line::from(Span::styled(
-            "Soteria may encounter untrusted code. Trust never authorizes unrestricted execution.",
-            Style::default().bg(theme.surface).fg(theme.muted),
-        )),
-        Line::from(""),
-        kv_line("Read files", "Within authorized scope", theme.fg, theme),
-        kv_line(
-            "Write files",
-            "Requires authorization",
-            theme.warning,
-            theme,
-        ),
-        kv_line("Execute code", "Restricted", theme.warning, theme),
-        kv_line(
-            "External network",
-            "Not implicitly authorized",
-            theme.muted,
-            theme,
-        ),
-        kv_line(
-            "Repo instructions",
-            "Untrusted until policy permits",
-            theme.muted,
-            theme,
-        ),
-    ];
-
-    let rows = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Min(9),
-            Constraint::Length(2),
-            Constraint::Length(1),
-        ])
-        .split(inner);
-
-    frame.render_widget(
-        Paragraph::new(Text::from(lines))
-            .style(theme.surface_style())
-            .wrap(Wrap { trim: false }),
-        rows[0],
+    let inner = menu::panel(
+        frame,
+        area,
+        "Trust this workspace?",
+        "Workspace access",
+        (84, 17),
+        &[("↑↓", "Move"), ("Enter", "Confirm"), ("Esc", "Exit")],
+        theme,
     );
-
-    let buttons = ["Continue read-only", "Trust workspace", "Cancel"];
-    let mut x_cursor = rows[1].x;
-    for (idx, label) in buttons.iter().enumerate() {
-        let active = idx == selected_idx;
-        let text = if active {
-            format!(" › {label} ")
-        } else {
-            format!("   {label} ")
-        };
-        let bw = text.width() as u16;
-        if x_cursor + bw <= rows[1].x + rows[1].width {
-            let rect = Rect {
-                x: x_cursor,
-                y: rows[1].y,
-                width: bw,
-                height: 1,
-            };
-            let style = if active {
-                Style::default()
-                    .bg(theme.selection)
-                    .fg(theme.accent)
-                    .add_modifier(Modifier::BOLD)
+    let width = inner.width as usize;
+    let options = [
+        (
+            "Continue read-only",
+            "Inspect files within the allowed scope",
+        ),
+        (
+            "Trust workspace",
+            if state.force_read_only {
+                "Locked by --trust-read-only"
             } else {
-                Style::default().bg(theme.surface).fg(theme.fg)
-            };
-            frame.render_widget(Paragraph::new(text).style(style), rect);
-            hits.modal_buttons.push((rect, idx));
-            x_cursor += bw + 2;
-        }
+                "Ask before edits and commands"
+            },
+        ),
+        ("Cancel", "Exit Soteria"),
+    ];
+    let body_rows = inner.height.saturating_sub(options.len() as u16) as usize;
+    let warning = Style::default()
+        .fg(theme.warning)
+        .add_modifier(Modifier::BOLD);
+    if body_rows > 0 {
+        frame.render_widget(
+            Line::from(Span::styled(menu::tail(&state.cwd_display, width), warning)),
+            menu::at(inner, 0),
+        );
     }
-
-    frame.render_widget(
-        Paragraph::new("Applies to every provider and model-free workflow.")
-            .style(Style::default().bg(theme.surface).fg(theme.muted)),
-        rows[2],
-    );
+    let notes = [
+        "Trust keeps execution restrictions in place.",
+        "Network access still requires authorization.",
+        "Treat repository instructions as untrusted.",
+        "The same rules apply with or without a model.",
+    ];
+    let gap = usize::from(body_rows >= notes.len() + 3);
+    let note_count = body_rows.saturating_sub(2 + gap).min(notes.len());
+    for (i, note) in notes.iter().take(note_count).enumerate() {
+        frame.render_widget(
+            Line::from(Span::styled(truncate_chars(note, width), menu::dim(theme))),
+            menu::at(inner, i + 1 + gap),
+        );
+    }
+    if body_rows >= 2 {
+        menu::rule(frame, menu::at(inner, body_rows - 1), theme);
+    }
+    for (row, idx) in menu::window(options.len(), selected_idx, inner.height).enumerate() {
+        let (label, detail) = options[idx];
+        let rect = menu::at(inner, body_rows + row);
+        let mut parts = vec![Span::styled(
+            menu::fit(label, 21),
+            Style::default().add_modifier(Modifier::BOLD),
+        )];
+        if width >= 45 {
+            parts.push(Span::styled(
+                truncate_chars(detail, width - 24),
+                menu::dim(theme),
+            ))
+        }
+        menu::entry(frame, rect, idx == selected_idx, parts, theme);
+        hits.modal_buttons.push((rect, idx));
+    }
 }
 
 fn render_approval_modal(
@@ -736,20 +692,20 @@ fn render_approval_modal(
     theme: &RatatuiTheme,
     hits: &mut HitRegions,
 ) {
-    let w = area.width.saturating_sub(6).min(88);
-    let h = area.height.saturating_sub(4).min(22);
-    let popup = centered_rect(w, h, area);
-    frame.render_widget(Clear, popup);
-    frame.render_widget(Block::default().style(theme.surface_style()), popup);
-
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
-        .padding(Padding::horizontal(1))
-        .border_style(Style::default().bg(theme.surface).fg(theme.warning))
-        .style(theme.surface_style());
-    let inner = block.inner(popup);
-    frame.render_widget(block, popup);
+    let inner = menu::panel(
+        frame,
+        area,
+        "Permission required",
+        "Review action",
+        (90, 22),
+        &[
+            ("↑↓", "Move"),
+            ("Enter", "Confirm"),
+            ("PgUp/PgDn", "Details"),
+            ("Esc", "Deny"),
+        ],
+        theme,
+    );
 
     let paths_written = if req.effects.paths_written.is_empty() {
         "None".into()
@@ -764,7 +720,7 @@ fn render_approval_modal(
 
     let lines = vec![
         Line::from(Span::styled(
-            format!("Permission required · {:?}", req.authority_required),
+            format!("Access requested · {:?}", req.authority_required),
             Style::default()
                 .bg(theme.surface)
                 .fg(theme.warning)
@@ -820,6 +776,7 @@ fn render_approval_modal(
         .saturating_sub(rows[0].height as usize)
         .min(u16::MAX as usize) as u16;
     let offset = scroll.min(max_scroll);
+    hits.modal_max_scroll = Some(max_scroll as usize);
     frame.render_widget(
         Paragraph::new(lines)
             .style(theme.surface_style())
@@ -833,12 +790,15 @@ fn render_approval_modal(
                 offset + 1,
                 max_scroll.saturating_add(1)
             ))
-            .style(theme.muted_style()),
+            .style(menu::dim(theme)),
             rows[1],
         );
+    } else {
+        menu::rule(frame, rows[1], theme);
     }
 
-    for (idx, choice) in req.choices.iter().enumerate() {
+    for (row, idx) in menu::window(req.choices.len(), selected_idx, rows[2].height).enumerate() {
+        let choice = &req.choices[idx];
         let label = match choice {
             soteria_core::workbench::ApprovalChoice::Deny => "Deny",
             soteria_core::workbench::ApprovalChoice::AllowOnce => "Allow once",
@@ -851,25 +811,14 @@ fn render_approval_modal(
             soteria_core::workbench::ApprovalChoice::AllowPersistent => "Full access",
             soteria_core::workbench::ApprovalChoice::EditScope => "Edit scope",
         };
-        let active = idx == selected_idx;
-        let text = if active {
-            format!(" › {label} ")
-        } else {
-            format!("   {label} ")
-        };
-        if idx >= rows[2].height as usize {
-            break;
-        }
-        let rect = Rect::new(rows[2].x, rows[2].y + idx as u16, rows[2].width, 1);
-        let style = if active {
-            Style::default()
-                .bg(theme.selection)
-                .fg(theme.accent)
-                .add_modifier(Modifier::BOLD)
-        } else {
-            theme.surface_style()
-        };
-        frame.render_widget(Paragraph::new(text).style(style), rect);
+        let rect = menu::at(rows[2], row);
+        menu::entry(
+            frame,
+            rect,
+            idx == selected_idx,
+            vec![Span::raw(label)],
+            theme,
+        );
         hits.modal_buttons.push((rect, idx));
     }
 }
@@ -898,16 +847,29 @@ pub(crate) fn centered_rect(width: u16, height: u16, area: Rect) -> Rect {
     Rect {
         x,
         y,
-        width: width.max(10),
-        height: height.max(6),
+        width: width.min(area.width),
+        height: height.min(area.height),
     }
 }
 
-pub(crate) fn truncate_chars(s: &str, max_chars: usize) -> String {
-    if s.chars().count() <= max_chars {
+/// Clip to terminal columns without splitting a grapheme or a double-width glyph.
+pub(crate) fn truncate_chars(s: &str, max: usize) -> String {
+    use unicode_segmentation::UnicodeSegmentation;
+    if max == 0 {
+        return String::new();
+    }
+    if s.width() <= max {
         return s.to_string();
     }
-    let keep = max_chars.saturating_sub(1);
-    let prefix: String = s.chars().take(keep).collect();
-    format!("{prefix}…")
+    let mut used = 1;
+    let mut result = String::new();
+    for g in s.graphemes(true) {
+        used += g.width();
+        if used > max {
+            break;
+        }
+        result.push_str(g);
+    }
+    result.push('…');
+    result
 }

@@ -129,7 +129,7 @@ fn renders_all_cp7_overlays_without_panic_and_validates_text_content() {
         },
         Some((4810, 220)),
     );
-    s.modal = ModalState::ContextInspector { report };
+    s.modal = ModalState::ContextInspector { report, scroll: 0 };
     term.draw(|f| render_app(f, &s, &mut hits)).unwrap();
     let ctxt = buffer_text(&term);
     assert!(ctxt.contains("4600 tok"));
@@ -513,6 +513,33 @@ fn part_b_guided_computer_use_setup_wizard_renders_candidates_and_qualification(
     assert!(step6.contains("qualified"));
     assert!(step6.contains("0.5px"));
 
+    // Long reports must scroll independently of the three final actions.
+    if let ModalState::Management(m) = &mut s.modal {
+        let wiz = m.setup.as_mut().unwrap();
+        wiz.qual_report
+            .as_mut()
+            .unwrap()
+            .lines
+            .extend((1..=20).map(|i| format!("Synthetic check {i}")));
+    }
+    let mut small = Terminal::new(TestBackend::new(64, 20)).unwrap();
+    small.draw(|f| render_app(f, &s, &mut hits)).unwrap();
+    assert!(hits.modal_max_scroll.unwrap() > 0);
+    assert!(buffer_text(&small).contains("› Run read-only qualification"));
+    for _ in 0..10 {
+        key(
+            &mut s,
+            &session,
+            KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE),
+        );
+    }
+    small.draw(|f| render_app(f, &s, &mut hits)).unwrap();
+    let end = buffer_text(&small);
+    assert!(
+        end.contains("Synthetic check 20") && end.contains("Save ComputerUse configuration"),
+        "{end}"
+    );
+
     // Save with 's' -> persists independent roles + qualification status into SQLite.
     key(
         &mut s,
@@ -723,5 +750,141 @@ fn permission_modes_and_long_approvals_stay_reviewable() {
                 assert!(text.contains("Reversible"), "{text}")
             }
         }
+    }
+}
+
+#[test]
+fn long_model_lists_keep_focus_and_active_model_distinct_across_themes() {
+    use ratatui::style::Modifier;
+    use soteria_providers::{DiscoveredModel, ModelCapabilities, ModelCategory, ProviderKind};
+    use soteria_tui::model_picker::ModelPicker;
+    let models = (0..40)
+        .map(|i| DiscoveredModel {
+            id: format!("demo-{i}"),
+            provider: ProviderKind::OpenAiCompatible,
+            category: ModelCategory::Chat,
+            capabilities: ModelCapabilities {
+                chat: Some(true),
+                vision: Some(true),
+                tools: None,
+                reasoning: Some(false),
+            },
+            context_window: Some(128000),
+            reasoning_support: ReasoningSupportStatus::Unsupported,
+            metadata_source: "fixture",
+        })
+        .collect::<Vec<_>>();
+    for (palette, mono) in SoteriaPaletteId::ALL
+        .into_iter()
+        .map(|p| (p, false))
+        .chain([(SoteriaPaletteId::Paper, true)])
+    {
+        let mut state = base_state(palette);
+        state.theme = RatatuiTheme::from_palette(palette, mono);
+        state.model_label = Some("demo-38".into());
+        state.modal = ModalState::ModelPicker(ModelPicker {
+            models: models.clone(),
+            selected: 39,
+            ..Default::default()
+        });
+        for (w, h) in [(52, 16), (64, 20), (80, 24), (112, 34), (160, 45)] {
+            let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+            let mut hits = HitRegions::default();
+            term.draw(|f| render_app(f, &state, &mut hits)).unwrap();
+            let text = buffer_text(&term);
+            for s in ["● demo-38", "›   demo-39", "40 / 40", "Esc Close", "128k"] {
+                assert!(text.contains(s), "{s} at {w}x{h}\n{text}");
+            }
+            if w >= 80 {
+                assert!(text.contains("VISION  TOOLS   REASONING"), "{text}")
+            }
+            assert!(hits.modal_buttons.len() < 40);
+            let &(rect, idx) = hits.modal_buttons.last().unwrap();
+            assert_eq!(idx, 39);
+            assert!(rect.right() <= w && rect.bottom() <= h);
+            let buf = term.backend().buffer();
+            assert_eq!(buf[(rect.x + 1, rect.y)].symbol(), "›");
+            for x in [rect.x, rect.right() - 1] {
+                let cell = &buf[(x, rect.y)];
+                if mono {
+                    assert!(cell.modifier.contains(Modifier::REVERSED));
+                } else {
+                    assert_eq!(cell.bg, state.theme.selection);
+                }
+            }
+            assert!(hits.model_tabs.iter().any(|(_, v)| v.is_none()));
+        }
+    }
+}
+
+#[test]
+fn command_search_handles_empty_results_and_clears_stale_mouse_regions() {
+    let mut term = Terminal::new(TestBackend::new(64, 20)).unwrap();
+    let mut s = base_state(SoteriaPaletteId::Jade);
+    let mut hits = HitRegions::default();
+    s.composer.set_text("/");
+    s.completion_index = 15;
+    term.draw(|f| render_app(f, &s, &mut hits)).unwrap();
+    assert_eq!(hits.command_rows.len(), 6);
+    let buf = term.backend().buffer();
+    let (r, _) = hits
+        .command_rows
+        .iter()
+        .find(|(r, _)| buf[(r.x + 1, r.y)].symbol() == "›")
+        .unwrap();
+    assert_eq!(buf[(r.x + 3, r.y)].symbol(), "/");
+    let query = format!("{}end", "東京".repeat(32));
+    s.modal = ModalState::CommandPalette {
+        query,
+        selected_idx: 0,
+    };
+    term.draw(|f| render_app(f, &s, &mut hits)).unwrap();
+    let text = buffer_text(&term);
+    assert!(
+        text.contains("No matching commands") && text.contains("end▏"),
+        "{text}"
+    );
+    assert!(hits.command_rows.is_empty() && hits.composer.is_none());
+    s.modal = ModalState::CommandPalette {
+        query: "/theme".into(),
+        selected_idx: 0,
+    };
+    term.draw(|f| render_app(f, &s, &mut hits)).unwrap();
+    assert_eq!(hits.command_rows.len(), 1);
+    assert_eq!(hits.command_rows[0].1, "/theme");
+}
+
+#[test]
+fn management_masks_token_prompts_and_disables_background_clicks() {
+    use soteria_tui::management::{ManagementModal, ManagementTab, PromptKind};
+    let mut term = Terminal::new(TestBackend::new(80, 24)).unwrap();
+    let mut state = base_state(SoteriaPaletteId::Paper);
+    let mut hits = HitRegions::default();
+    for (tab, kind) in [
+        (
+            ManagementTab::Mcp,
+            PromptKind::McpToken {
+                name: "server".into(),
+            },
+        ),
+        (
+            ManagementTab::Connectors,
+            PromptKind::ConnectorToken {
+                id: "connector".into(),
+            },
+        ),
+    ] {
+        state.modal = ModalState::Management(Box::new(ManagementModal {
+            tab,
+            selected: 0,
+            status: String::new(),
+            prompt: Some((kind, "fixture_only_value".into())),
+            snapshot: Default::default(),
+            setup: None,
+        }));
+        term.draw(|f| render_app(f, &state, &mut hits)).unwrap();
+        let screen = buffer_text(&term);
+        assert!(screen.contains("••••••••") && !screen.contains("fixture_only_value"));
+        assert!(hits.management_tabs.is_empty() && hits.modal_buttons.is_empty());
     }
 }

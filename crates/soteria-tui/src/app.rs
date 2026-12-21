@@ -16,7 +16,7 @@ use soteria_core::theme::SoteriaPaletteId;
 use soteria_core::workbench::{ApprovalChoice, StructuredApprovalRequest};
 use soteria_providers::{DiscoveredModel, ReasoningSupportStatus};
 use soteria_runtime::RuntimeSession;
-use soteria_runtime::commands::{COMMANDS, CommandId, completions, parse_command};
+use soteria_runtime::commands::{CommandId, completions, parse_command};
 use soteria_security::trust::{PermissionMode, TrustMode};
 use std::collections::HashSet;
 use std::time::{Duration, Instant};
@@ -107,6 +107,7 @@ pub enum ModalState {
     },
     ContextInspector {
         report: soteria_workbench::ContextAccountingReport,
+        scroll: usize,
     },
     FindingsDrawer {
         scan: soteria_workbench::UnifiedScanResult,
@@ -191,8 +192,11 @@ pub struct HitRegions {
     pub composer_scroll_row: usize,
     pub transcript_area: Option<Rect>,
     pub transcript_max_scroll: u16,
+    pub modal_max_scroll: Option<usize>,
     pub command_rows: Vec<(Rect, &'static str)>,
     pub modal_buttons: Vec<(Rect, usize)>,
+    pub management_tabs: Vec<(Rect, crate::management::ManagementTab)>,
+    pub model_tabs: Vec<(Rect, Option<crate::model_picker::CatalogFilter>)>,
     pub transcript_hits: Vec<(Rect, TranscriptHit)>,
 }
 
@@ -203,7 +207,10 @@ impl HitRegions {
         self.composer_scroll_row = 0;
         self.transcript_area = None;
         self.transcript_max_scroll = 0;
+        self.modal_max_scroll = None;
         self.modal_buttons.clear();
+        self.management_tabs.clear();
+        self.model_tabs.clear();
         self.command_rows.clear();
         self.transcript_hits.clear();
     }
@@ -570,18 +577,39 @@ pub async fn run_interactive_tui(
 
     let mut should_quit = false;
 
+    // A modal does not render the transcript. Only measure growth between
+    // frames that actually drew it, including a resize while a menu was open.
+    let mut prev_max_scroll = 0;
     while !should_quit {
-        let prev_max_scroll = hits.transcript_max_scroll;
         let was_pinned_away = state.scroll_from_bottom > 0;
 
         guard.terminal.draw(|f| render_app(f, &state, &mut hits))?;
 
-        // Keep reading viewport stable when user scrolled away from bottom and new output arrived.
-        if was_pinned_away && hits.transcript_max_scroll > prev_max_scroll {
-            let growth = hits.transcript_max_scroll - prev_max_scroll;
-            state.scroll_from_bottom = state.scroll_from_bottom.saturating_add(growth);
+        if let Some(max) = hits.modal_max_scroll {
+            match &mut state.modal {
+                ModalState::HelpDrawer { scroll }
+                | ModalState::ContextInspector { scroll, .. }
+                | ModalState::RequestSize { scroll, .. }
+                | ModalState::CapabilitiesView { scroll, .. }
+                | ModalState::DiffReview { scroll, .. } => *scroll = (*scroll).min(max),
+                ModalState::Approval { scroll, .. } => *scroll = (*scroll).min(max as u16),
+                ModalState::Management(m) => {
+                    if let Some(wiz) = m.setup.as_mut() {
+                        wiz.report_scroll = wiz.report_scroll.min(max);
+                    }
+                }
+                _ => {}
+            }
         }
-        state.scroll_from_bottom = state.scroll_from_bottom.min(hits.transcript_max_scroll);
+        // Keep reading viewport stable when user scrolled away from bottom and new output arrived.
+        if matches!(state.modal, ModalState::None) {
+            if was_pinned_away && hits.transcript_max_scroll > prev_max_scroll {
+                let growth = hits.transcript_max_scroll - prev_max_scroll;
+                state.scroll_from_bottom = state.scroll_from_bottom.saturating_add(growth);
+            }
+            state.scroll_from_bottom = state.scroll_from_bottom.min(hits.transcript_max_scroll);
+            prev_max_scroll = hits.transcript_max_scroll;
+        }
 
         tokio::select! {
             _ = tick.tick(), if state.active_turn_spinner.is_some() || state.exit_hint.is_some() => {
@@ -636,9 +664,7 @@ pub async fn run_interactive_tui(
                         if let ModalState::ModelPicker(picker) = &mut state.modal {
                             match res {
                                 Ok(models) => {
-                                    picker.status = format!("{} models returned by provider", models.len());
-                                    picker.models = models;
-                                    picker.selected = 0;
+                                    picker.load_catalog(models, state.model_label.as_deref());
                                 }
                                 Err(err) => picker.status = err,
                             }
@@ -1153,6 +1179,11 @@ fn handle_key_event(
         return false;
     }
 
+    let settings_count = if let ModalState::ConfigDrawer { filter, .. } = &state.modal {
+        crate::overlays::config_entries(state, filter).len().max(1)
+    } else {
+        1
+    };
     match &mut state.modal {
         ModalState::TrustDialog { selected_idx } => {
             match key.code {
@@ -1278,6 +1309,18 @@ fn handle_key_event(
             let items = soteria_runtime::commands::filter_palette_commands(query, state.reasoning);
             match key.code {
                 KeyCode::Esc => state.modal = ModalState::None,
+                KeyCode::Home => *selected_idx = 0,
+                KeyCode::End => *selected_idx = items.len().saturating_sub(1),
+                KeyCode::PageDown => {
+                    *selected_idx = selected_idx
+                        .saturating_add(8)
+                        .min(items.len().saturating_sub(1))
+                }
+                KeyCode::PageUp => *selected_idx = selected_idx.saturating_sub(8),
+                KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    query.clear();
+                    *selected_idx = 0;
+                }
                 KeyCode::Up if !items.is_empty() => {
                     *selected_idx = (*selected_idx + items.len() - 1) % items.len();
                 }
@@ -1372,17 +1415,17 @@ fn handle_key_event(
                     *selected_idx = 0;
                 }
                 KeyCode::Up => {
-                    *selected_idx = (*selected_idx + 5) % 6;
+                    *selected_idx = (*selected_idx + settings_count - 1) % settings_count;
                 }
                 KeyCode::Down => {
-                    *selected_idx = (*selected_idx + 1) % 6;
+                    *selected_idx = (*selected_idx + 1) % settings_count;
                 }
                 _ => {}
             }
             return false;
         }
         ModalState::FindingsDrawer { scan, selected_idx } => {
-            let len = scan.findings.len().clamp(1, 14);
+            let len = scan.findings.len().max(1);
             match key.code {
                 KeyCode::Esc => state.modal = ModalState::None,
                 KeyCode::Up => *selected_idx = (*selected_idx + len - 1) % len,
@@ -1411,7 +1454,10 @@ fn handle_key_event(
             }
             return false;
         }
-        ModalState::RequestSize { scroll, .. } | ModalState::CapabilitiesView { scroll, .. } => {
+        ModalState::HelpDrawer { scroll }
+        | ModalState::ContextInspector { scroll, .. }
+        | ModalState::RequestSize { scroll, .. }
+        | ModalState::CapabilitiesView { scroll, .. } => {
             match key.code {
                 KeyCode::Down => *scroll = scroll.saturating_add(1),
                 KeyCode::Up => *scroll = scroll.saturating_sub(1),
@@ -1438,23 +1484,6 @@ fn handle_key_event(
                     *scroll = 0;
                 }
                 KeyCode::PageDown => *scroll = scroll.saturating_add(8),
-                KeyCode::PageUp => *scroll = scroll.saturating_sub(8),
-                KeyCode::Esc | KeyCode::Enter => state.modal = ModalState::None,
-                _ => {}
-            }
-            return false;
-        }
-        ModalState::ContextInspector { .. } => {
-            if matches!(key.code, KeyCode::Esc | KeyCode::Enter) {
-                state.modal = ModalState::None;
-            }
-            return false;
-        }
-        ModalState::HelpDrawer { scroll } => {
-            match key.code {
-                KeyCode::Down => *scroll = (*scroll + 1).min(COMMANDS.len() + 6),
-                KeyCode::Up => *scroll = scroll.saturating_sub(1),
-                KeyCode::PageDown => *scroll = (*scroll + 8).min(COMMANDS.len() + 6),
                 KeyCode::PageUp => *scroll = scroll.saturating_sub(8),
                 KeyCode::Esc | KeyCode::Enter => state.modal = ModalState::None,
                 _ => {}
@@ -1637,29 +1666,66 @@ fn handle_mouse_event(
     let x = mouse.column;
     let y = mouse.row;
     match mouse.kind {
-        MouseEventKind::ScrollUp => {
-            if matches!(state.modal, ModalState::None) {
-                state.scroll_from_bottom = state
-                    .scroll_from_bottom
-                    .saturating_add(3)
-                    .min(hits.transcript_max_scroll);
-            } else if let ModalState::RequestSize { scroll, .. }
-            | ModalState::CapabilitiesView { scroll, .. }
-            | ModalState::DiffReview { scroll, .. }
-            | ModalState::HelpDrawer { scroll } = &mut state.modal
-            {
-                *scroll = scroll.saturating_sub(3);
-            }
-        }
-        MouseEventKind::ScrollDown => {
-            if matches!(state.modal, ModalState::None) {
-                state.scroll_from_bottom = state.scroll_from_bottom.saturating_sub(3);
-            } else if let ModalState::RequestSize { scroll, .. }
-            | ModalState::CapabilitiesView { scroll, .. }
-            | ModalState::DiffReview { scroll, .. }
-            | ModalState::HelpDrawer { scroll } = &mut state.modal
-            {
-                *scroll = scroll.saturating_add(3);
+        MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
+            let down = mouse.kind == MouseEventKind::ScrollDown;
+            let step = |n: usize| {
+                if down {
+                    n.saturating_add(3)
+                } else {
+                    n.saturating_sub(3)
+                }
+            };
+            use crate::menu::scroll as move_by;
+            match &mut state.modal {
+                ModalState::None => {
+                    let total = completions(state.composer.text(), state.reasoning).len();
+                    if total > 0 {
+                        state.completion_index = move_by(state.completion_index, total, down)
+                    } else if down {
+                        state.scroll_from_bottom = state.scroll_from_bottom.saturating_sub(3)
+                    } else {
+                        state.scroll_from_bottom = state
+                            .scroll_from_bottom
+                            .saturating_add(3)
+                            .min(hits.transcript_max_scroll)
+                    }
+                }
+                ModalState::CommandPalette {
+                    query,
+                    selected_idx,
+                } => {
+                    *selected_idx = move_by(
+                        *selected_idx,
+                        soteria_runtime::commands::filter_palette_commands(query, state.reasoning)
+                            .len(),
+                        down,
+                    )
+                }
+                ModalState::ModelPicker(p) => p.scroll(down),
+                ModalState::Providers(p) => p.scroll(down),
+                ModalState::SessionPicker {
+                    sessions,
+                    selected_idx,
+                } => *selected_idx = move_by(*selected_idx, sessions.len(), down),
+                ModalState::FindingsDrawer { scan, selected_idx } => {
+                    *selected_idx = move_by(*selected_idx, scan.findings.len(), down)
+                }
+                ModalState::RequestSize { scroll, .. }
+                | ModalState::CapabilitiesView { scroll, .. }
+                | ModalState::ContextInspector { scroll, .. }
+                | ModalState::DiffReview { scroll, .. }
+                | ModalState::HelpDrawer { scroll } => {
+                    *scroll = step(*scroll).min(hits.modal_max_scroll.unwrap_or(usize::MAX))
+                }
+                ModalState::Approval { scroll, .. } => {
+                    *scroll = step(*scroll as usize)
+                        .min(hits.modal_max_scroll.unwrap_or(u16::MAX as usize))
+                        as u16
+                }
+                ModalState::Management(m) if m.prompt.is_none() && m.setup.is_none() => {
+                    m.scroll(down)
+                }
+                _ => {}
             }
         }
         MouseEventKind::Down(MouseButton::Left) => {
@@ -1676,11 +1742,34 @@ fn handle_mouse_event(
                     *should_quit = handle_composer_submit(state, session, (*command).into(), false);
                     return;
                 }
+                if let ModalState::ModelPicker(picker) = &mut state.modal
+                    && let Some((_, filter)) = hits
+                        .model_tabs
+                        .iter()
+                        .find(|(rect, _)| rect.contains((x, y).into()))
+                {
+                    picker.category_filter = *filter;
+                    picker.selected = 0;
+                    return;
+                }
+                if let ModalState::Management(m) = &mut state.modal
+                    && m.prompt.is_none()
+                    && m.setup.is_none()
+                    && let Some((_, tab)) = hits
+                        .management_tabs
+                        .iter()
+                        .find(|(rect, _)| rect.contains((x, y).into()))
+                {
+                    m.tab = *tab;
+                    m.selected = 0;
+                    m.status.clear();
+                    return;
+                }
                 for (rect, idx) in &hits.modal_buttons {
                     if rect.contains((x, y).into()) {
-                        match state.modal.clone() {
+                        match &mut state.modal {
                             ModalState::EffortPicker { choices, .. } => {
-                                if let Some(value) = choices.get(*idx) {
+                                if let Some(&value) = choices.get(*idx) {
                                     state.modal = ModalState::None;
                                     handle_composer_submit(
                                         state,
@@ -1694,10 +1783,8 @@ fn handle_mouse_event(
                                 crate::provider_manager::click(state, session, *idx)
                             }
                             ModalState::Management(_) => crate::management::click(state, *idx),
-                            ModalState::ModelPicker(_) => {
-                                if let ModalState::ModelPicker(picker) = &mut state.modal {
-                                    picker.selected = *idx;
-                                }
+                            ModalState::ModelPicker(picker) => {
+                                picker.selected = *idx;
                                 crate::model_picker::key(
                                     state,
                                     session,
@@ -1732,7 +1819,37 @@ fn handle_mouse_event(
                                 apply_permission_mode(state, session, mode);
                                 state.modal = ModalState::None;
                             }
-                            _ => state.modal = ModalState::None,
+                            ModalState::ConfigDrawer { selected_idx, .. }
+                            | ModalState::FindingsDrawer { selected_idx, .. } => {
+                                *selected_idx = *idx
+                            }
+                            ModalState::DiffReview {
+                                selected_idx,
+                                scroll,
+                                ..
+                            } => {
+                                *selected_idx = *idx;
+                                *scroll = 0;
+                            }
+                            ModalState::ThemeStudio {
+                                selected_idx,
+                                palettes,
+                                ..
+                            } => {
+                                if let Some(pid) = palettes.get(*idx) {
+                                    *selected_idx = *idx;
+                                    state.theme =
+                                        RatatuiTheme::from_palette(*pid, state.theme.no_color)
+                                }
+                            }
+                            ModalState::SessionPicker { sessions, .. } => {
+                                if let Some(rec) = sessions.get(*idx) {
+                                    state.conversation_change =
+                                        Some(ConversationChange::Resume(rec.id.clone()));
+                                    state.modal = ModalState::None;
+                                }
+                            }
+                            _ => {}
                         }
                         return;
                     }
@@ -2154,6 +2271,7 @@ fn handle_composer_submit(
             CommandId::Context => {
                 state.modal = ModalState::ContextInspector {
                     report: session.context_usage(),
+                    scroll: 0,
                 };
             }
             CommandId::Capabilities => {
@@ -3125,6 +3243,129 @@ pub(crate) mod tests {
             modal_tx: None,
             notice_tx: None,
         }
+    }
+
+    #[test]
+    fn menu_navigation_uses_visible_results_and_tab_hitboxes() {
+        use crate::model_picker::{CatalogFilter, ModelPicker};
+        use crossterm::event::{KeyEvent, MouseEvent};
+        use ratatui::{Terminal, backend::TestBackend};
+        let runtime = soteria_runtime::AgentSessionRuntime::new(
+            soteria_storage::StorageDb::open_in_memory().unwrap(),
+        );
+        let session = runtime
+            .create_session(
+                std::env::temp_dir().join("soteria-menu-test"),
+                TrustMode::ReadOnly,
+                None,
+            )
+            .unwrap();
+        let mut state = test_state(ModalState::None);
+        let key = |state: &mut AppStateSnapshot, code, modifiers| {
+            assert!(!handle_key_event(
+                state,
+                &session,
+                KeyEvent::new(code, modifiers)
+            ));
+        };
+        let press = |state: &mut AppStateSnapshot, code| key(state, code, KeyModifiers::NONE);
+        key(&mut state, KeyCode::Char('p'), KeyModifiers::CONTROL);
+        press(&mut state, KeyCode::PageDown);
+        assert!(matches!(
+            state.modal,
+            ModalState::CommandPalette {
+                selected_idx: 8,
+                ..
+            }
+        ));
+        press(&mut state, KeyCode::Char('x'));
+        key(&mut state, KeyCode::Char('u'), KeyModifiers::CONTROL);
+        assert!(
+            matches!(&state.modal,ModalState::CommandPalette{selected_idx:0,query} if query.is_empty())
+        );
+        state.modal = ModalState::ConfigDrawer {
+            filter: "provider".into(),
+            searching: true,
+            selected_idx: 0,
+        };
+        press(&mut state, KeyCode::Up);
+        assert!(matches!(
+            state.modal,
+            ModalState::ConfigDrawer {
+                selected_idx: 0,
+                ..
+            }
+        ));
+        press(&mut state, KeyCode::Esc);
+        press(&mut state, KeyCode::Up);
+        assert!(matches!(
+            state.modal,
+            ModalState::ConfigDrawer {
+                selected_idx: 6,
+                ..
+            }
+        ));
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        let mut hits = HitRegions::default();
+        let click = |state: &mut AppStateSnapshot, hits: &HitRegions, rect: Rect| {
+            let mut quit = false;
+            handle_mouse_event(
+                state,
+                &session,
+                MouseEvent {
+                    kind: MouseEventKind::Down(MouseButton::Left),
+                    row: rect.y,
+                    column: rect.x,
+                    modifiers: KeyModifiers::NONE,
+                },
+                hits,
+                &mut quit,
+            );
+            assert!(!quit);
+        };
+        state.modal = ModalState::ModelPicker(ModelPicker::default());
+        press(&mut state, KeyCode::Char('m'));
+        terminal
+            .draw(|f| crate::render_app(f, &state, &mut hits))
+            .unwrap();
+        let rect = hits
+            .model_tabs
+            .iter()
+            .find(|(_, tab)| *tab == Some(CatalogFilter::Vision))
+            .unwrap()
+            .0;
+        click(&mut state, &hits, rect);
+        assert!(
+            matches!(&state.modal,ModalState::ModelPicker(p) if p.category_filter==Some(CatalogFilter::Vision))
+        );
+        press(&mut state, KeyCode::BackTab);
+        assert!(
+            matches!(&state.modal,ModalState::ModelPicker(p) if p.category_filter==Some(CatalogFilter::Reasoning)&&p.query=="m")
+        );
+        key(&mut state, KeyCode::Char('u'), KeyModifiers::CONTROL);
+        assert!(matches!(&state.modal,ModalState::ModelPicker(p) if p.query.is_empty()));
+        state.modal = ModalState::Management(Box::new(ManagementModal {
+            tab: ManagementTab::Mcp,
+            selected: 0,
+            status: String::new(),
+            prompt: None,
+            snapshot: Default::default(),
+            setup: None,
+        }));
+        terminal
+            .draw(|f| crate::render_app(f, &state, &mut hits))
+            .unwrap();
+        assert!(hits.model_tabs.is_empty());
+        let rect = hits
+            .management_tabs
+            .iter()
+            .find(|(_, tab)| *tab == ManagementTab::ComputerUse)
+            .unwrap()
+            .0;
+        click(&mut state, &hits, rect);
+        assert!(
+            matches!(&state.modal,ModalState::Management(m) if m.tab==ManagementTab::ComputerUse)
+        );
     }
 
     #[test]

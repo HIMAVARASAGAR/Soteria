@@ -1,15 +1,15 @@
 //! Interactive management UI for MCP servers, plugins, connectors, hooks, ComputerUse, and agents.
 
 use crate::app::{AppStateSnapshot, HitRegions, ModalState, ModelDiscoveryOutcome, TranscriptItem};
-use crate::overlays::overlay_frame;
+use crate::menu;
 use crate::render::truncate_chars;
 use crate::theme::RatatuiTheme;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::{
     Frame,
-    layout::{Constraint, Direction, Layout, Rect},
+    layout::{Constraint, Layout, Rect},
     style::{Modifier, Style},
-    text::{Line, Span, Text},
+    text::{Line, Span},
     widgets::{Paragraph, Wrap},
 };
 use soteria_runtime::{
@@ -109,6 +109,7 @@ pub struct ComputerUseSetupWizard {
     pub option_idx: usize,
     pub loading: bool,
     pub qual_report: Option<ComputerUseQualificationReport>,
+    pub report_scroll: usize,
     pub status: String,
 }
 
@@ -136,6 +137,7 @@ impl ComputerUseSetupWizard {
             option_idx: 0,
             loading: false,
             qual_report: None,
+            report_scroll:0,
             status: "Step 1/6: Choose Worker planner/vision source (profile, session, or local endpoint).".into(),
         }
     }
@@ -310,6 +312,7 @@ impl ManagementModal {
             return;
         }
         wiz.loading = false;
+        wiz.report_scroll = 0;
         wiz.draft.qualification = Some(report.record.clone());
         wiz.status = format!(
             "Qualification status: {} (coords={}, px_err={}). Review and press [s] or Enter on Save.",
@@ -366,8 +369,14 @@ impl ManagementModal {
             ManagementTab::Connectors => self.snapshot.connectors.len(),
             ManagementTab::Hooks => self.snapshot.hooks.len(),
             ManagementTab::ComputerUse => self.snapshot.computer_use_lines.len().max(1),
-            ManagementTab::Agents => self.snapshot.plugin_agents.len() + 1,
+            ManagementTab::Agents => {
+                self.snapshot.plugin_agents.len() + 1 + self.snapshot.agent_telemetry_lines.len()
+            }
         }
+    }
+
+    pub(crate) fn scroll(&mut self, down: bool) {
+        self.selected = crate::menu::scroll(self.selected, self.item_count(), down);
     }
 
     fn clamp_selected(&mut self) {
@@ -901,6 +910,9 @@ pub fn key(state: &mut AppStateSnapshot, session: &RuntimeSession, event: KeyEve
                 _ => {}
             },
             SetupStep::QualifyAndSave => match event.code {
+                KeyCode::PageUp => wiz.report_scroll = wiz.report_scroll.saturating_sub(3),
+                KeyCode::PageDown => wiz.report_scroll = wiz.report_scroll.saturating_add(3),
+                KeyCode::Home => wiz.report_scroll = 0,
                 KeyCode::Esc => exit_wizard = true,
                 KeyCode::Char('b') | KeyCode::Left => {
                     wiz.loading = false;
@@ -977,7 +989,7 @@ pub fn key(state: &mut AppStateSnapshot, session: &RuntimeSession, event: KeyEve
             state.modal = ModalState::None;
             return;
         }
-        KeyCode::Left => {
+        KeyCode::BackTab | KeyCode::Left => {
             let idx = ManagementTab::ALL
                 .iter()
                 .position(|&t| t == modal.tab)
@@ -1222,414 +1234,494 @@ pub fn key(state: &mut AppStateSnapshot, session: &RuntimeSession, event: KeyEve
     }
 }
 
+fn shortcuts(modal: &ManagementModal) -> menu::Keys<'static> {
+    if modal.prompt.is_some() {
+        return &[("Enter", "Submit"), ("Esc", "Cancel")];
+    }
+    if let Some(wiz) = &modal.setup {
+        return match wiz.step {
+            SetupStep::WorkerSource => &[
+                ("↑↓", "Move"),
+                ("Enter", "Choose"),
+                ("PgUp/PgDn", "Page"),
+                ("Esc", "Exit"),
+            ],
+            SetupStep::GroundingSource => &[
+                ("↑↓", "Move"),
+                ("Enter", "Choose"),
+                ("b", "Back"),
+                ("Esc", "Exit"),
+            ],
+            SetupStep::WorkerModel | SetupStep::GroundingModel => &[
+                ("↑↓", "Move"),
+                ("Enter", "Choose"),
+                ("c", "Custom"),
+                ("b", "Back"),
+                ("Esc", "Exit"),
+            ],
+            SetupStep::ReflectionAndCoords if wiz.option_idx == 3 => &[
+                ("↑↓", "Move"),
+                ("Enter", "Steps"),
+                ("← →", "Length"),
+                ("Esc", "Exit"),
+            ],
+            SetupStep::ReflectionAndCoords if wiz.option_idx == 1 => &[
+                ("↑↓", "Move"),
+                ("Enter", "Change"),
+                ("c", "Custom"),
+                ("b", "Back"),
+                ("Esc", "Exit"),
+            ],
+            SetupStep::ReflectionAndCoords => &[
+                ("↑↓", "Move"),
+                ("Enter", "Choose"),
+                ("b", "Back"),
+                ("Esc", "Exit"),
+            ],
+            SetupStep::QualifyAndSave => &[
+                ("↑↓", "Move"),
+                ("Enter", "Choose"),
+                ("PgUp/PgDn", "Report"),
+                ("q", "Check"),
+                ("s", "Save"),
+                ("b", "Back"),
+                ("Esc", "Exit"),
+            ],
+        };
+    }
+    match modal.tab {
+        ManagementTab::Mcp => &[
+            ("a", "Add"),
+            ("Enter", "Connect"),
+            ("e", "Toggle"),
+            ("d", "Revoke"),
+            ("x", "Remove"),
+            ("r", "Reload"),
+            ("Esc", "Close"),
+        ],
+        ManagementTab::Plugins => &[
+            ("a", "Install"),
+            ("Enter", "Toggle"),
+            ("x", "Remove"),
+            ("r", "Reload"),
+            ("Esc", "Close"),
+        ],
+        ManagementTab::Connectors => &[
+            ("Enter", "Connect"),
+            ("d", "Disconnect"),
+            ("r", "Reload"),
+            ("Esc", "Close"),
+        ],
+        ManagementTab::Hooks => &[("Enter", "Toggle"), ("r", "Reload"), ("Esc", "Close")],
+        ManagementTab::ComputerUse => &[
+            ("s", "Setup"),
+            ("Enter", "Inspect"),
+            ("p", "Trust"),
+            ("r", "Refresh"),
+            ("Esc", "Close"),
+        ],
+        ManagementTab::Agents => &[("a", "New task"), ("r", "Refresh"), ("Esc", "Close")],
+    }
+}
+
+fn input_lines(kind: &PromptKind, buf: &str, width: usize, t: &RatatuiTheme) -> Vec<Line<'static>> {
+    let label = match kind {
+        PromptKind::McpToken { name } => format!("Bearer token for {name}"),
+        PromptKind::ConnectorToken { id } => format!("Token for {id} (optional)"),
+        PromptKind::McpAdd => "New server   <name> <url-or-command> [args]".into(),
+        PromptKind::PluginInstall => "Plugin   <local path or Git URL>".into(),
+        PromptKind::ComputerUseInspect => "Inspect locally   <exact app name>".into(),
+        PromptKind::TaskCreate => "New task   <subject>".into(),
+        PromptKind::SetupCustomEndpoint { role } => format!("{role:?} endpoint URL"),
+        PromptKind::SetupCustomModel { role } => format!("{role:?} model ID"),
+        PromptKind::SetupReflectionModel => {
+            "Reflection model ID   Leave blank to share the worker".into()
+        }
+    };
+    let value = if !buf.is_empty()
+        && matches!(
+            kind,
+            PromptKind::McpToken { .. } | PromptKind::ConnectorToken { .. }
+        ) {
+        "••••••••".to_owned()
+    } else {
+        menu::tail(buf, width.saturating_sub(4))
+    };
+    vec![
+        Line::from(Span::styled(truncate_chars(&label, width), menu::accent(t))),
+        Line::from(vec![
+            Span::styled(" › ", menu::accent(t)),
+            Span::raw(value),
+            Span::styled("▏", menu::accent(t)),
+        ]),
+    ]
+}
+
+fn tabs(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    modal: &ManagementModal,
+    t: &RatatuiTheme,
+    hits: &mut HitRegions,
+) {
+    let small = area.width < 62;
+    let mut left = area.x;
+    for (index, tab) in ManagementTab::ALL.iter().enumerate() {
+        let title = if area.width < 42 {
+            if *tab == modal.tab {
+                tab.title()
+            } else {
+                continue;
+            }
+        } else if small {
+            ["MCP", "Plug", "Apps", "Hooks", "CU", "Agents"][index]
+        } else {
+            tab.title()
+        };
+        let label = format!(" {title} ");
+        let w = label.len() as u16;
+        if left + w > area.right() {
+            break;
+        }
+        let rect = Rect::new(left, area.y, w, area.height.min(1));
+        let style = if *tab == modal.tab {
+            t.selection_style()
+                .add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
+        } else {
+            menu::dim(t)
+        };
+        frame.render_widget(Line::from(label).style(style), rect);
+        if modal.prompt.is_none() && modal.setup.is_none() {
+            hits.management_tabs.push((rect, *tab))
+        }
+        left += w + u16::from(area.width >= 72);
+    }
+}
+
+/// Render a name, state and flexible summary. Keep the same layout for every
+/// service type so a status change never moves the name or the cursor.
+fn service(
+    name: &str,
+    status: &str,
+    summary: String,
+    w: usize,
+    t: &RatatuiTheme,
+) -> Vec<Span<'static>> {
+    let a = (w / 3).clamp(12, 27);
+    let b = if w < 40 { w.saturating_sub(a) } else { 17 };
+    let color = match status.to_lowercase().as_str() {
+        "connected" | "enabled" => t.success,
+        "failed" | "needs-auth" | "error" => t.warning,
+        _ => t.muted,
+    };
+    vec![
+        Span::raw(menu::fit(name, a)),
+        Span::styled(menu::fit(status, b), Style::default().fg(color)),
+        Span::styled(
+            truncate_chars(&summary, w.saturating_sub(a + b)),
+            menu::dim(t),
+        ),
+    ]
+}
+
 pub fn render(
     frame: &mut Frame<'_>,
     area: Rect,
     modal: &ManagementModal,
     state: &AppStateSnapshot,
-    theme: &RatatuiTheme,
+    t: &RatatuiTheme,
     hits: &mut HitRegions,
 ) {
-    let inner = overlay_frame(
+    let total = modal.item_count();
+    let wizard = modal.setup.as_ref();
+    let info = if wizard.is_some() {
+        "ComputerUse setup"
+    } else if modal.prompt.is_some() {
+        "Input"
+    } else {
+        "← →  Sections"
+    };
+    let height = if wizard.is_some() {
+        36
+    } else {
+        (total.clamp(5, 18) + 12) as u16
+    };
+    let inner = menu::panel(
         frame,
         area,
-        "Soteria Control Center · ←→/Tab switch section · Esc close",
-        104,
-        30,
-        theme,
+        "Control Center",
+        info,
+        (112, height),
+        shortcuts(modal),
+        t,
     );
-    let sections = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(2),
-            Constraint::Min(6),
-            Constraint::Length(5),
-            Constraint::Length(1),
-        ])
-        .split(inner);
-
-    // Tab strip
-    let mut tab_spans = Vec::new();
-    for tab in ManagementTab::ALL {
-        let active = *tab == modal.tab;
-        tab_spans.push(Span::styled(
-            format!(" {} ", tab.title()),
-            if active {
-                Style::default()
-                    .bg(theme.selection)
-                    .fg(theme.accent)
-                    .add_modifier(Modifier::BOLD)
+    let [tabs_area, divider, body, rule, detail] = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Min(2),
+        Constraint::Length(1),
+        Constraint::Length(
+            if inner.height < 11 || (wizard.is_some() && inner.height < 15) {
+                2
             } else {
-                Style::default().bg(theme.surface).fg(theme.muted)
+                4
             },
-        ));
-        tab_spans.push(Span::styled(" ", theme.surface_style()));
-    }
-    let header_lines = vec![
-        Line::from(tab_spans),
-        Line::from(Span::styled(
-            "─".repeat(sections[0].width as usize),
-            Style::default().bg(theme.surface).fg(theme.border),
-        )),
-    ];
-    frame.render_widget(
-        Paragraph::new(Text::from(header_lines)).style(theme.surface_style()),
-        sections[0],
-    );
-
-    // Body list
-    let mut rows = Vec::new();
-    let mut detail_lines = Vec::new();
-    let max_w = sections[1].width.saturating_sub(2) as usize;
-    let body_h = (sections[1].height as usize).max(1);
-
-    match modal.tab {
-        ManagementTab::Mcp => {
-            let entries = &modal.snapshot.mcp_servers;
-            if entries.is_empty() {
-                rows.push(Line::from(Span::styled(
-                    "No MCP servers configured. Press `a` to add one.",
-                    theme.muted_style(),
-                )));
-            } else {
-                let (start, end) = viewport_window(entries.len(), modal.selected, body_h);
-                for (vis_idx, (i, e)) in entries
-                    .iter()
-                    .enumerate()
-                    .skip(start)
-                    .take(end - start)
-                    .enumerate()
-                {
-                    let sel = i == modal.selected;
-                    let status_str = match e.status {
-                        McpConnectionStatus::Connected => "connected",
-                        McpConnectionStatus::Configured => "configured",
-                        McpConnectionStatus::NeedsAuth => "needs-auth",
-                        McpConnectionStatus::Disabled => "disabled",
-                        McpConnectionStatus::Failed => "failed",
+        ),
+    ])
+    .areas(inner);
+    tabs(frame, tabs_area, modal, t, hits);
+    menu::rule(frame, divider, t);
+    menu::rule(frame, rule, t);
+    let snap = &modal.snapshot;
+    let w = body.width.saturating_sub(3) as usize;
+    let mut notes = Vec::new();
+    if let Some(wiz) = wizard {
+        let mut rows = Vec::new();
+        render_setup_wizard(
+            wiz,
+            body.width as usize,
+            body.height as usize,
+            &mut rows,
+            &mut notes,
+            t,
+        );
+        if wiz.step == SetupStep::QualifyAndSave {
+            let [report, actions] =
+                Layout::vertical([Constraint::Min(1), Constraint::Length(3)]).areas(body);
+            menu::document(frame, report, rows, wiz.report_scroll, t, hits);
+            let labels = [
+                "Run read-only qualification",
+                "Save ComputerUse configuration",
+                "Back to reflection and coordinates",
+            ];
+            for (row, idx) in menu::window(labels.len(), wiz.option_idx, actions.height).enumerate()
+            {
+                menu::entry(
+                    frame,
+                    menu::at(actions, row),
+                    idx == wiz.option_idx,
+                    vec![Span::raw(labels[idx])],
+                    t,
+                );
+            }
+        } else {
+            frame.render_widget(Paragraph::new(rows).style(t.surface_style()), body);
+        }
+    } else if total == 0 {
+        let (title, tip) = match modal.tab {
+            ManagementTab::Mcp => (
+                "No MCP servers",
+                "Press a to add a local command or a server URL.",
+            ),
+            ManagementTab::Plugins => (
+                "No installed plugins",
+                "Press a to install a trusted plugin.",
+            ),
+            ManagementTab::Connectors => {
+                ("No connectors available", "Press r to reload the catalog.")
+            }
+            ManagementTab::Hooks => (
+                "No workspace hooks",
+                "Press r to reload the workspace configuration.",
+            ),
+            _ => ("No entries", "Press r to refresh."),
+        };
+        menu::empty(frame, body, title, tip, t);
+        notes.push(Line::from(Span::styled(
+            "Use Tab or the arrow keys to switch sections.",
+            menu::dim(t),
+        )));
+    } else {
+        let range = menu::window(total, modal.selected, body.height);
+        for (row, i) in range.enumerate() {
+            let rect = menu::at(body, row);
+            let sel = i == modal.selected;
+            let parts = match modal.tab {
+                ManagementTab::Mcp => {
+                    let e = &snap.mcp_servers[i];
+                    let status = match e.status {
+                        McpConnectionStatus::Connected => "Connected",
+                        McpConnectionStatus::Configured => "Configured",
+                        McpConnectionStatus::NeedsAuth => "Needs-auth",
+                        McpConnectionStatus::Failed => "Failed",
+                        McpConnectionStatus::Disabled => "Disabled",
                     };
-                    let row_y = sections[1].y + vis_idx as u16;
-                    if row_y < sections[1].y + sections[1].height {
-                        hits.modal_buttons
-                            .push((Rect::new(sections[1].x, row_y, sections[1].width, 1), i));
-                    }
-                    let txt = pad_truncated_row(
-                        &format!(
-                            "{} {} [{}] ({}) · {} tools · {}",
-                            if sel { "›" } else { " " },
+                    if sel {
+                        notes.push(Line::from(format!(
+                            "{}   ·   {}",
                             e.name,
-                            status_str,
-                            e.source,
-                            e.tools.len(),
                             e.config.summary_label()
-                        ),
-                        max_w,
-                        sel,
-                    );
-                    rows.push(Line::from(txt).style(if sel {
-                        Style::default().bg(theme.selection).fg(theme.fg)
-                    } else {
-                        theme.surface_style()
-                    }));
-                }
-                if entries.len() > (end - start) {
-                    rows.push(scroll_footer_line(start, end, entries.len(), theme));
-                }
-                if let Some(sel_srv) = entries.get(modal.selected) {
-                    detail_lines.push(Line::from(format!(
-                        "Selected: {} · Tools: {}",
-                        sel_srv.name,
-                        if sel_srv.tools.is_empty() {
-                            "(none connected)".into()
-                        } else {
-                            sel_srv
-                                .tools
-                                .iter()
-                                .map(|t| t.name.as_str())
-                                .collect::<Vec<_>>()
-                                .join(", ")
+                        )));
+                        if let Some(err) = &e.last_error {
+                            notes.push(Line::from(Span::styled(
+                                err.clone(),
+                                Style::default().fg(t.error),
+                            )))
                         }
-                    )));
-                    if let Some(err) = &sel_srv.last_error {
-                        detail_lines.push(Line::from(Span::styled(
-                            format!("Last error: {err}"),
-                            Style::default().bg(theme.surface).fg(theme.error),
+                        notes.push(Line::from(Span::styled(
+                            if e.tools.is_empty() {
+                                "No tools connected".into()
+                            } else {
+                                e.tools
+                                    .iter()
+                                    .map(|tool| tool.name.as_str())
+                                    .collect::<Vec<_>>()
+                                    .join(", ")
+                            },
+                            menu::dim(t),
                         )));
                     }
+                    service(
+                        &e.name,
+                        status,
+                        format!("{} tools   ·   {}", e.tools.len(), e.source),
+                        w,
+                        t,
+                    )
                 }
-            }
-        }
-        ManagementTab::Plugins => {
-            let plugins = &modal.snapshot.plugins;
-            if plugins.is_empty() {
-                rows.push(Line::from(Span::styled(
-                    "No plugins installed. Press `a` to install local path or git URL.",
-                    theme.muted_style(),
-                )));
-            } else {
-                let (start, end) = viewport_window(plugins.len(), modal.selected, body_h);
-                for (vis_idx, (i, p)) in plugins
-                    .iter()
-                    .enumerate()
-                    .skip(start)
-                    .take(end - start)
-                    .enumerate()
-                {
-                    let sel = i == modal.selected;
-                    let row_y = sections[1].y + vis_idx as u16;
-                    if row_y < sections[1].y + sections[1].height {
-                        hits.modal_buttons
-                            .push((Rect::new(sections[1].x, row_y, sections[1].width, 1), i));
-                    }
-                    let txt = pad_truncated_row(
-                        &format!(
-                            "{} {} [{}] ({:?}, trusted={}) · {} cmds, {} skills, {} agents, {} hooks, {} MCP",
-                            if sel { "›" } else { " " },
+                ManagementTab::Plugins => {
+                    let p = &snap.plugins[i];
+                    if sel {
+                        notes.push(Line::from(format!(
+                            "{}   ·   {:?} scope   ·   {}",
                             p.name,
-                            if p.enabled { "enabled" } else { "disabled" },
                             p.scope,
-                            p.trusted,
+                            if p.trusted { "Trusted" } else { "Untrusted" }
+                        )));
+                        notes.push(Line::from(format!(
+                            "{} commands   {} skills   {} agents   {} hooks   {} MCP",
                             p.commands.len(),
                             p.skills.len(),
                             p.agents.len(),
                             p.hooks.len(),
-                            p.mcp_servers.len(),
-                        ),
-                        max_w,
-                        sel,
-                    );
-                    rows.push(Line::from(txt).style(if sel {
-                        Style::default().bg(theme.selection).fg(theme.fg)
-                    } else {
-                        theme.surface_style()
-                    }));
-                }
-                if plugins.len() > (end - start) {
-                    rows.push(scroll_footer_line(start, end, plugins.len(), theme));
-                }
-            }
-        }
-        ManagementTab::Connectors => {
-            let conns = &modal.snapshot.connectors;
-            let (start, end) = viewport_window(conns.len(), modal.selected, body_h);
-            for (vis_idx, (i, c)) in conns
-                .iter()
-                .enumerate()
-                .skip(start)
-                .take(end - start)
-                .enumerate()
-            {
-                let sel = i == modal.selected;
-                let row_y = sections[1].y + vis_idx as u16;
-                if row_y < sections[1].y + sections[1].height {
-                    hits.modal_buttons
-                        .push((Rect::new(sections[1].x, row_y, sections[1].width, 1), i));
-                }
-                let txt = pad_truncated_row(
-                    &format!(
-                        "{} {} (`{}`) [{:?}, auth={:?}] · {}",
-                        if sel { "›" } else { " " },
-                        c.display_name,
-                        c.id,
-                        c.status,
-                        c.auth_state,
-                        c.endpoint_or_command
-                    ),
-                    max_w,
-                    sel,
-                );
-                rows.push(Line::from(txt).style(if sel {
-                    Style::default().bg(theme.selection).fg(theme.fg)
-                } else {
-                    theme.surface_style()
-                }));
-            }
-            if conns.len() > (end - start) {
-                rows.push(scroll_footer_line(start, end, conns.len(), theme));
-            }
-            if let Some(c) = conns.get(modal.selected) {
-                detail_lines.push(Line::from(format!(
-                    "Read tools: [{}] | Write tools: [{}]",
-                    c.read_tools.join(", "),
-                    c.write_tools.join(", ")
-                )));
-            }
-        }
-        ManagementTab::Hooks => {
-            let rules = &modal.snapshot.hooks;
-            if rules.is_empty() {
-                rows.push(Line::from(Span::styled(
-                    "No hooks loaded. Configure ~/.config/soteria/hooks.json, .soteria/hooks.json, or plugins.",
-                    theme.muted_style(),
-                )));
-            } else {
-                let (start, end) = viewport_window(rules.len(), modal.selected, body_h);
-                for (vis_idx, (i, r)) in rules
-                    .iter()
-                    .enumerate()
-                    .skip(start)
-                    .take(end - start)
-                    .enumerate()
-                {
-                    let sel = i == modal.selected;
-                    let row_y = sections[1].y + vis_idx as u16;
-                    if row_y < sections[1].y + sections[1].height {
-                        hits.modal_buttons
-                            .push((Rect::new(sections[1].x, row_y, sections[1].width, 1), i));
+                            p.mcp_servers.len()
+                        )));
                     }
-                    let txt = pad_truncated_row(
-                        &format!(
-                            "{} [{}] {} [{}] ({}) -> {} ({}s)",
-                            if sel { "›" } else { " " },
-                            if r.enabled { "on" } else { "off" },
-                            r.event.as_str(),
+                    service(
+                        &p.name,
+                        if p.enabled { "Enabled" } else { "Disabled" },
+                        format!("{:?}   ·   {} commands", p.scope, p.commands.len()),
+                        w,
+                        t,
+                    )
+                }
+                ManagementTab::Connectors => {
+                    let c = &snap.connectors[i];
+                    if sel {
+                        notes.push(Line::from(format!(
+                            "{}   ·   {}   ·   {:?}",
+                            c.id, c.endpoint_or_command, c.auth_state
+                        )));
+                        notes.push(Line::from(format!(
+                            "Read tools   {}",
+                            c.read_tools.join(", ")
+                        )));
+                        notes.push(Line::from(format!(
+                            "Write tools  {}",
+                            c.write_tools.join(", ")
+                        )));
+                    }
+                    service(
+                        &c.display_name,
+                        &format!("{:?}", c.status),
+                        format!("{:?}   ·   {}", c.auth_state, c.endpoint_or_command),
+                        w,
+                        t,
+                    )
+                }
+                ManagementTab::Hooks => {
+                    let r = &snap.hooks[i];
+                    if sel {
+                        notes.push(Line::from(format!(
+                            "{}   ·   {}s   ·   Workspace access {:?}",
+                            r.source, r.timeout_secs, state.trust_mode
+                        )));
+                        notes.push(Line::from(r.command.clone()));
+                    }
+                    service(
+                        r.event.as_str(),
+                        if r.enabled { "Enabled" } else { "Disabled" },
+                        format!(
+                            "{}   ·   {}",
                             r.matcher.as_deref().unwrap_or("*"),
-                            r.source,
-                            r.command,
-                            r.timeout_secs
+                            r.command
                         ),
-                        max_w,
-                        sel,
-                    );
-                    rows.push(Line::from(txt).style(if sel {
-                        Style::default().bg(theme.selection).fg(theme.fg)
-                    } else {
-                        theme.surface_style()
-                    }));
+                        w,
+                        t,
+                    )
                 }
-                if rules.len() > (end - start) {
-                    rows.push(scroll_footer_line(start, end, rules.len(), theme));
+                ManagementTab::ComputerUse => {
+                    let line = snap
+                        .computer_use_lines
+                        .get(i)
+                        .map(String::as_str)
+                        .unwrap_or("No status available");
+                    if sel {
+                        notes.push(Line::from(line.to_owned()))
+                    }
+                    vec![Span::raw(truncate_chars(line, w))]
                 }
+                ManagementTab::Agents if i == 0 => {
+                    if sel {
+                        notes.push(Line::from(
+                            "Press a to create a task or r to refresh activity.",
+                        ));
+                    }
+                    vec![
+                        Span::styled("Session activity", menu::accent(t)),
+                        Span::raw(format!(
+                            "    {} tasks   ·   {} plugin agents",
+                            snap.task_count,
+                            snap.plugin_agents.len()
+                        )),
+                    ]
+                }
+                ManagementTab::Agents if i <= snap.agent_telemetry_lines.len() => {
+                    let line = &snap.agent_telemetry_lines[i - 1];
+                    if sel {
+                        notes.push(Line::from(line.clone()))
+                    }
+                    vec![Span::styled(truncate_chars(line, w), menu::dim(t))]
+                }
+                ManagementTab::Agents => {
+                    let a = &snap.plugin_agents[i - 1 - snap.agent_telemetry_lines.len()];
+                    if sel {
+                        notes.push(Line::from(a.description.clone()))
+                    }
+                    service(&a.agent_name, &a.plugin_name, a.description.clone(), w, t)
+                }
+            };
+            menu::entry(frame, rect, sel, parts, t);
+            if modal.prompt.is_none() {
+                hits.modal_buttons.push((rect, i))
             }
-            detail_lines.push(Line::from(format!(
-                "Workspace hooks execute only in Trusted mode (current: {:?}).",
-                state.trust_mode
-            )));
         }
-        ManagementTab::ComputerUse => {
-            if let Some(wiz) = &modal.setup {
-                render_setup_wizard(wiz, max_w, body_h, &mut rows, &mut detail_lines, theme);
-            } else {
-                let cu_lines = &modal.snapshot.computer_use_lines;
-                let (start, end) = viewport_window(cu_lines.len(), modal.selected, body_h);
-                for (i, line) in cu_lines.iter().enumerate().skip(start).take(end - start) {
-                    let sel = i == modal.selected;
-                    let txt = pad_truncated_row(line, max_w, sel);
-                    rows.push(Line::from(txt).style(if sel {
-                        Style::default().bg(theme.selection).fg(theme.fg)
-                    } else {
-                        theme.surface_style()
-                    }));
-                }
-                if cu_lines.len() > (end - start) {
-                    rows.push(scroll_footer_line(start, end, cu_lines.len(), theme));
-                }
-            }
-        }
-        ManagementTab::Agents => {
-            for line in &modal.snapshot.agent_telemetry_lines {
-                rows.push(Line::from(truncate_chars(line, max_w)));
-            }
-            rows.push(Line::from(""));
-            if modal.snapshot.plugin_agents.is_empty() {
-                rows.push(Line::from(Span::styled(
-                    "No plugin-defined agents installed. Built-in depth-capped subagent runtime active.",
-                    theme.muted_style(),
-                )));
-            } else {
-                for a in &modal.snapshot.plugin_agents {
-                    rows.push(Line::from(format!(
-                        "  {}:{} — {}",
-                        a.plugin_name, a.agent_name, a.description
-                    )));
-                }
-            }
-            detail_lines.push(Line::from(format!(
-                "Session DAG tasks: {}",
-                modal.snapshot.task_count
-            )));
+        if total > body.height as usize {
+            notes.insert(
+                0,
+                Line::from(Span::styled(
+                    menu::position(modal.selected, total),
+                    menu::dim(t),
+                )),
+            );
         }
     }
-
-    frame.render_widget(
-        Paragraph::new(Text::from(rows))
-            .style(theme.surface_style())
-            .wrap(Wrap { trim: false }),
-        sections[1],
-    );
-
     if let Some((kind, buf)) = &modal.prompt {
-        let label = match kind {
-            PromptKind::McpToken { name } => {
-                format!("Bearer token for `{name}` (Enter to submit): ")
-            }
-            PromptKind::ConnectorToken { id } => {
-                format!("Token for `{id}` (optional, Enter to connect): ")
-            }
-            PromptKind::McpAdd => "Add MCP (`<name> <url-or-cmd> [args]`): ".into(),
-            PromptKind::PluginInstall => "Install plugin (`<local-path-or-git-url>`): ".into(),
-            PromptKind::ComputerUseInspect => "Read locally · exact app name: ".into(),
-            PromptKind::TaskCreate => "New DAG task subject: ".into(),
-            PromptKind::SetupCustomEndpoint { role } => {
-                format!("Custom {:?} endpoint URL: ", role)
-            }
-            PromptKind::SetupCustomModel { role } => {
-                format!("Custom {:?} model ID: ", role)
-            }
-            PromptKind::SetupReflectionModel => {
-                "Custom Reflection model ID (empty = share Worker): ".into()
-            }
-        };
-        detail_lines.insert(
-            0,
-            Line::from(vec![
-                Span::styled(label, Style::default().bg(theme.surface).fg(theme.accent)),
-                Span::styled(
-                    format!("{buf}_"),
-                    Style::default()
-                        .bg(theme.surface)
-                        .fg(theme.fg)
-                        .add_modifier(Modifier::BOLD),
-                ),
-            ]),
-        );
+        notes = input_lines(kind, buf, detail.width as usize, t);
     } else if !modal.status.is_empty() {
-        detail_lines.insert(
+        notes.insert(
             0,
             Line::from(Span::styled(
                 modal.status.clone(),
-                Style::default().bg(theme.surface).fg(theme.warning),
+                Style::default().fg(t.warning),
             )),
         );
     }
-
     frame.render_widget(
-        Paragraph::new(Text::from(detail_lines))
-            .style(theme.surface_style())
+        Paragraph::new(notes)
+            .style(t.surface_style())
             .wrap(Wrap { trim: false }),
-        sections[2],
-    );
-
-    let hint = match modal.tab {
-        ManagementTab::Mcp => {
-            "Enter/c connect · e enable/disable · a add · d revoke · x remove · r reload"
-        }
-        ManagementTab::Plugins => "Enter/e enable/disable · a install · x remove · r reload",
-        ManagementTab::Connectors => "Enter/c connect · d disconnect · r reload",
-        ManagementTab::Hooks => "Enter/e toggle enabled · r reload",
-        ManagementTab::ComputerUse => {
-            if modal.setup.is_some() {
-                "↑↓ navigate · Enter select/next · c custom input · b back · q re-qualify · s save · Esc exit setup"
-            } else {
-                "s guided setup wizard · Enter/a read window locally · p toggle Trust · r refresh probes"
-            }
-        }
-        ManagementTab::Agents => "a create DAG task · r refresh telemetry",
-    };
-    frame.render_widget(
-        Paragraph::new(truncate_chars(hint, sections[3].width as usize))
-            .style(Style::default().bg(theme.surface).fg(theme.muted)),
-        sections[3],
+        detail,
     );
 }
 
@@ -1709,7 +1801,7 @@ fn scroll_footer_line(
             above,
             below
         ),
-        theme.muted_style(),
+        menu::dim(theme),
     ))
 }
 
@@ -1756,51 +1848,53 @@ fn render_setup_wizard(
         .unwrap_or_else(|| "unset".into());
 
     let steps = [
-        (SetupStep::WorkerSource, "1 Src"),
-        (SetupStep::WorkerModel, "2 Worker"),
-        (SetupStep::GroundingSource, "3 GroundSrc"),
-        (SetupStep::GroundingModel, "4 Grounder"),
-        (SetupStep::ReflectionAndCoords, "5 Tune"),
-        (SetupStep::QualifyAndSave, "6 Qualify"),
+        (SetupStep::WorkerSource, "Source"),
+        (SetupStep::WorkerModel, "Worker"),
+        (SetupStep::GroundingSource, "Source"),
+        (SetupStep::GroundingModel, "Grounder"),
+        (SetupStep::ReflectionAndCoords, "Tune"),
+        (SetupStep::QualifyAndSave, "Check"),
     ];
     let mut breadcrumb_spans = Vec::new();
-    for (idx, (step, label)) in steps.iter().enumerate() {
-        if idx > 0 {
-            breadcrumb_spans.push(Span::styled(" › ", theme.muted_style()));
-        }
+    for (index, (step, name)) in steps.iter().enumerate() {
         let active = *step == wiz.step;
+        let label = if !active && max_w < 72 {
+            format!(" {} ", index + 1)
+        } else {
+            format!(" {} {name} ", index + 1)
+        };
         breadcrumb_spans.push(Span::styled(
-            format!("[{label}]"),
+            label,
             if active {
-                Style::default()
-                    .bg(theme.selection)
-                    .fg(theme.accent)
-                    .add_modifier(Modifier::BOLD)
+                theme
+                    .selection_style()
+                    .add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
             } else {
-                theme.muted_style()
+                menu::dim(theme)
             },
         ));
     }
-    rows.push(Line::from(breadcrumb_spans));
+    if body_h >= 8 {
+        rows.push(Line::from(breadcrumb_spans));
 
-    rows.push(Line::from(Span::styled(
-        truncate_chars(
-            &format!(
-                "Agent-S3 Setup · Worker=[{}] · Grounder=[{}] · Coords=[{}]",
-                worker_desc,
-                grounder_desc,
-                wiz.draft.coordinate_convention.label(),
+        rows.push(Line::from(Span::styled(
+            truncate_chars(
+                &format!(
+                    "Agent-S3 Setup · Worker=[{}] · Grounder=[{}] · Coords=[{}]",
+                    worker_desc,
+                    grounder_desc,
+                    wiz.draft.coordinate_convention.label(),
+                ),
+                max_w,
             ),
-            max_w,
-        ),
-        Style::default()
-            .bg(theme.surface)
-            .fg(theme.accent)
-            .add_modifier(Modifier::BOLD),
-    )));
-
-    // Remaining viewport height after breadcrumb + summary + heading lines.
-    let list_body_h = body_h.saturating_sub(3).max(2);
+            Style::default()
+                .bg(theme.surface)
+                .fg(theme.accent)
+                .add_modifier(Modifier::BOLD),
+        )));
+    }
+    // Reserve one heading row below the optional breadcrumb and summary.
+    let list_body_h = body_h.saturating_sub(rows.len() + 1).max(1);
 
     match wiz.step {
         SetupStep::WorkerSource | SetupStep::GroundingSource => {
@@ -1809,7 +1903,7 @@ fn render_setup_wizard(
             } else {
                 "Step 1/6 — Choose Worker Provider Source:"
             };
-            rows.push(Line::from(Span::styled(heading, theme.muted_style())));
+            rows.push(Line::from(Span::styled(heading, menu::dim(theme))));
             let (start, end) = viewport_window(wiz.sources.len(), wiz.source_idx, list_body_h);
             for (i, opt) in wiz.sources.iter().enumerate().skip(start).take(end - start) {
                 let sel = i == wiz.source_idx;
@@ -1819,7 +1913,7 @@ fn render_setup_wizard(
                     sel,
                 );
                 rows.push(Line::from(line).style(if sel {
-                    Style::default().bg(theme.selection).fg(theme.fg)
+                    theme.selection_style()
                 } else {
                     theme.surface_style()
                 }));
@@ -1841,7 +1935,7 @@ fn render_setup_wizard(
                 } else {
                     "Step 2/6 — Ranked Worker Candidates (Enter select · [c] custom model ID):"
                 },
-                theme.muted_style(),
+                menu::dim(theme),
             )));
             if wiz.loading {
                 rows.push(Line::from(Span::styled(
@@ -1851,7 +1945,7 @@ fn render_setup_wizard(
             } else if list.is_empty() {
                 rows.push(Line::from(Span::styled(
                     "  No discovered models. Press [c] or Enter to enter a custom model ID.",
-                    theme.muted_style(),
+                    menu::dim(theme),
                 )));
             } else {
                 let (start, end) = viewport_window(list.len(), wiz.model_idx, list_body_h);
@@ -1878,7 +1972,7 @@ fn render_setup_wizard(
                         _ => theme.fg,
                     };
                     rows.push(Line::from(line).style(if sel {
-                        Style::default().bg(theme.selection).fg(theme.fg)
+                        theme.selection_style()
                     } else {
                         Style::default().bg(theme.surface).fg(fg)
                     }));
@@ -1891,7 +1985,7 @@ fn render_setup_wizard(
         SetupStep::ReflectionAndCoords => {
             rows.push(Line::from(Span::styled(
                 "Step 5/6 — Reflection, Coordinate Calibration & Step Limits:",
-                theme.muted_style(),
+                menu::dim(theme),
             )));
             let items = [
                 format!(
@@ -1928,7 +2022,7 @@ fn render_setup_wizard(
                         max_w,
                     ))
                     .style(if sel {
-                        Style::default().bg(theme.selection).fg(theme.fg)
+                        theme.selection_style()
                     } else {
                         theme.surface_style()
                     }),
@@ -1956,27 +2050,8 @@ fn render_setup_wizard(
                 )));
             } else if let Some(rep) = &wiz.qual_report {
                 for l in &rep.lines {
-                    rows.push(Line::from(truncate_chars(&format!("  {l}"), max_w)));
+                    rows.push(Line::from(format!("  {l}")));
                 }
-            }
-            let actions = [
-                "[Run / Re-run Read-Only Qualification (safe synthetic probe)]",
-                "[Save ComputerUse Configuration]",
-                "[Back to Reflection & Coordinates]",
-            ];
-            for (i, label) in actions.iter().enumerate() {
-                let sel = i == wiz.option_idx;
-                rows.push(
-                    Line::from(truncate_chars(
-                        &format!("{} {}", if sel { "›" } else { " " }, label),
-                        max_w,
-                    ))
-                    .style(if sel {
-                        Style::default().bg(theme.selection).fg(theme.fg)
-                    } else {
-                        theme.surface_style()
-                    }),
-                );
             }
         }
     }

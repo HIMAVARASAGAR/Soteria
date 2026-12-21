@@ -5,82 +5,103 @@
 
 use crate::app::{AppStateSnapshot, HitRegions, ModalState};
 use crate::markdown::render_diff_lines;
-use crate::render::{centered_rect, truncate_chars};
+use crate::menu;
+use crate::render::truncate_chars;
 use crate::theme::RatatuiTheme;
 use ratatui::{
     Frame,
-    layout::{Constraint, Direction, Layout, Rect},
+    layout::{Constraint, Layout, Rect},
     style::{Modifier, Style},
-    text::{Line, Span, Text},
+    text::{Line, Span},
     widgets::{Block, BorderType, Borders, Clear, Padding, Paragraph, Wrap},
 };
-use similar::{ChangeTag, TextDiff};
+use soteria_runtime::commands::CommandSpec;
+use unicode_width::UnicodeWidthStr;
+
 use soteria_core::theme::SoteriaPaletteId;
 use soteria_core::workbench::FindingSeverity;
 use soteria_security::trust::PermissionMode;
 
 use soteria_runtime::commands::{COMMANDS, completions, filter_palette_commands};
 
+fn command_row(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    cmd: &CommandSpec,
+    query: &str,
+    selected: bool,
+    t: &RatatuiTheme,
+) {
+    let w = usize::from(area.width.saturating_sub(3));
+    let category = if w >= 79 { 15 } else { 0 };
+    let mut parts = menu::matched(cmd.slash, query.trim_start_matches('/'), 16.min(w), t);
+    if selected && query.trim_matches('/').is_empty() {
+        parts[0].style = menu::accent(t);
+    }
+    let description = w.saturating_sub(16 + category);
+    parts.push(Span::styled(
+        menu::fit(cmd.label, description),
+        if selected {
+            Style::default().fg(t.fg)
+        } else {
+            menu::dim(t)
+        },
+    ));
+    if category != 0 {
+        parts.push(Span::styled(format!("{:>14} ", cmd.category), menu::dim(t)))
+    }
+    menu::entry(frame, area, selected, parts, t);
+}
+
 pub fn render_autocomplete_strip(
     frame: &mut Frame<'_>,
     composer_area: Rect,
     state: &AppStateSnapshot,
     hits: &mut HitRegions,
-    theme: &RatatuiTheme,
+    t: &RatatuiTheme,
 ) {
-    let matches = completions(state.composer.text(), state.reasoning);
-    if matches.is_empty() {
+    let items = completions(state.composer.text(), state.reasoning);
+    let slots = (items.len().min(6) as u16).min(composer_area.y.saturating_sub(3));
+    if slots == 0 || composer_area.width < 14 {
         return;
     }
-    let rows = matches.len().min(5) as u16;
-    if composer_area.y < rows + 2 {
-        return;
-    }
-    let popup = Rect {
-        x: composer_area.x + 1,
-        y: composer_area.y - (rows + 2),
-        width: composer_area.width.saturating_sub(2).min(78),
-        height: rows + 2,
-    };
+    let selected = state.completion_index.min(items.len() - 1);
+    let popup = Rect::new(
+        composer_area.x + 1,
+        composer_area.y - (slots + 2),
+        composer_area.width.saturating_sub(2).min(98),
+        slots + 2,
+    );
     frame.render_widget(Clear, popup);
-    let block = Block::default()
+    let mut block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
         .padding(Padding::horizontal(1))
-        .border_style(Style::default().bg(theme.surface).fg(theme.border))
-        .style(theme.surface_style());
-    let inner = block.inner(popup);
+        .border_style(Style::default().fg(t.border))
+        .style(t.surface_style())
+        .title(Span::styled(
+            format!(" Commands  {} ", menu::position(selected, items.len())),
+            menu::accent(t),
+        ));
+    if popup.width >= 58 {
+        block = block.title(
+            Line::from(Span::styled(" Tab complete   Enter run ", menu::dim(t))).right_aligned(),
+        );
+    }
+    let body = block.inner(popup);
     frame.render_widget(block, popup);
-
-    let start = state.completion_index.saturating_sub(rows as usize - 1);
-    let lines: Vec<_> = matches
-        .iter()
-        .skip(start)
-        .take(rows.into())
-        .enumerate()
-        .map(|(row, cmd)| {
-            let selected = row + start == state.completion_index;
-            hits.command_rows.push((
-                Rect::new(inner.x, inner.y + row as u16, inner.width, 1),
-                cmd.slash,
-            ));
-            Line::from(format!(
-                "{} {:<15} {}",
-                if selected { "›" } else { " " },
-                cmd.slash,
-                cmd.label
-            ))
-            .style(if selected {
-                Style::default().bg(theme.selection).fg(theme.fg)
-            } else {
-                theme.surface_style()
-            })
-        })
-        .collect();
-    frame.render_widget(
-        Paragraph::new(Text::from(lines)).style(theme.surface_style()),
-        inner,
-    );
+    for (row, i) in menu::window(items.len(), selected, slots).enumerate() {
+        let rect = menu::at(body, row);
+        hits.command_rows.push((rect, items[i].slash));
+        command_row(
+            frame,
+            rect,
+            items[i],
+            state.composer.text(),
+            selected == i,
+            t,
+        );
+    }
 }
 
 pub fn render_active_overlay(
@@ -96,86 +117,76 @@ pub fn render_active_overlay(
             selected,
             is_custom_unknown,
         } => {
-            let inner = overlay_frame(
+            let t = theme;
+            let body = menu::panel(
                 frame,
                 area,
-                "Reasoning Effort (/effort) · Up/Down select · Enter apply · Esc close",
-                76,
-                19,
-                theme,
+                "Reasoning effort",
+                "/effort",
+                (78, choices.len().min(10) as u16 + 9),
+                PICK,
+                t,
             );
-            let mut lines = vec![
-                Line::from(vec![
-                    Span::styled("Model: ", theme.muted_style()),
-                    Span::styled(
-                        state.model_label.as_deref().unwrap_or("none").to_string(),
-                        Style::default().bg(theme.surface).fg(theme.accent),
-                    ),
-                    Span::styled("   Active: ", theme.muted_style()),
-                    Span::styled(
-                        state.effort_label.clone(),
-                        Style::default()
-                            .bg(theme.surface)
-                            .fg(theme.fg)
-                            .add_modifier(Modifier::BOLD),
-                    ),
-                ]),
-                Line::from(vec![
-                    Span::styled("Support status: ", theme.muted_style()),
-                    Span::styled(
-                        state.reasoning_status.label().to_string(),
-                        theme.muted_style(),
-                    ),
-                ]),
-                Line::from(""),
-            ];
-
-            if *is_custom_unknown {
-                lines.push(Line::from(Span::styled(
-                    "Capabilities unverified for this route. Choose an explicit level (custom):",
-                    Style::default().bg(theme.surface).fg(theme.warning),
-                )));
-            } else {
-                lines.push(Line::from(Span::styled(
-                    "Supported reasoning levels / token budgets:",
-                    Style::default().bg(theme.surface).fg(theme.accent),
-                )));
-            }
-            for (i, v) in choices.iter().enumerate() {
-                let row_y = inner.y + lines.len() as u16;
-                if row_y < inner.y + inner.height {
-                    hits.modal_buttons
-                        .push((Rect::new(inner.x, row_y, inner.width, 1), i));
-                }
-                let sel = i == *selected;
-                let suffix = if *is_custom_unknown && *v != "default" {
-                    "  (custom)"
-                } else {
-                    let note = state.reasoning.display_for(v);
-                    if note == *v { "" } else { "  (effective)" }
-                };
-                let raw_row = format!("{} {v}{suffix}", if sel { "›" } else { " " });
-                let row_txt = if sel {
-                    format!("{raw_row:<width$}", width = inner.width as usize)
-                } else {
-                    raw_row
-                };
-                lines.push(Line::from(row_txt).style(if sel {
-                    Style::default().bg(theme.selection).fg(theme.fg)
-                } else {
-                    theme.surface_style()
-                }));
-            }
-            lines.push(Line::from(""));
-            lines.push(Line::from(Span::styled(
-                "Tip: numeric budget via `/effort <tokens>` · protocol override via `/effort protocol <mode>`",
-                theme.muted_style(),
-            )));
+            let [top, list, hint] = Layout::vertical([
+                Constraint::Length(2),
+                Constraint::Min(1),
+                Constraint::Length(1),
+            ])
+            .areas(body);
             frame.render_widget(
-                Paragraph::new(Text::from(lines))
-                    .style(theme.surface_style())
-                    .wrap(Wrap { trim: false }),
-                inner,
+                Line::from(vec![
+                    Span::styled("Model   ", menu::dim(t)),
+                    Span::styled(
+                        state.model_label.as_deref().unwrap_or("None"),
+                        menu::accent(t),
+                    ),
+                    Span::styled(format!("   ·   {}", state.effort_label), menu::dim(t)),
+                ]),
+                menu::at(top, 0),
+            );
+            let status = if *is_custom_unknown {
+                "Unverified route. Custom settings may be ignored."
+            } else {
+                state.reasoning_status.label()
+            };
+            frame.render_widget(
+                Line::from(status).style(Style::default().fg(if *is_custom_unknown {
+                    t.warning
+                } else {
+                    t.muted
+                })),
+                menu::at(top, 1),
+            );
+            for (row, i) in menu::window(choices.len(), *selected, list.height).enumerate() {
+                let v = choices[i];
+                let rect = menu::at(list, row);
+                let note = if v == "default" {
+                    "Use the provider default".into()
+                } else if *is_custom_unknown {
+                    "Custom level".into()
+                } else {
+                    let effective = state.reasoning.display_for(v);
+                    if effective == v {
+                        String::new()
+                    } else {
+                        effective
+                    }
+                };
+                menu::entry(
+                    frame,
+                    rect,
+                    i == *selected,
+                    vec![
+                        Span::raw(format!("{v:14}")),
+                        Span::styled(note, menu::dim(t)),
+                    ],
+                    t,
+                );
+                hits.modal_buttons.push((rect, i));
+            }
+            frame.render_widget(
+                Line::from("/effort <tokens>   ·   /effort protocol <mode>").style(menu::dim(t)),
+                hint,
             );
         }
         ModalState::PermissionsPicker { selected, grants } => {
@@ -196,37 +207,40 @@ pub fn render_active_overlay(
             saved_id,
             selected_idx,
             palettes,
-        } => render_theme_studio(frame, area, *saved_id, *selected_idx, palettes, theme),
+        } => render_theme_studio(frame, area, *saved_id, *selected_idx, palettes, theme, hits),
         ModalState::RequestSize { report, scroll } => {
-            render_request_size_modal(frame, area, report, *scroll, theme)
+            render_request_size_modal(frame, area, report, *scroll, theme, hits)
         }
-        ModalState::ContextInspector { report } => {
-            render_context_inspector(frame, area, report, theme)
+        ModalState::ContextInspector { report, scroll } => {
+            render_context_inspector(frame, area, report, *scroll, theme, hits)
         }
         ModalState::FindingsDrawer { scan, selected_idx } => {
-            render_findings_drawer(frame, area, scan, *selected_idx, theme)
+            render_findings_drawer(frame, area, scan, *selected_idx, theme, hits)
         }
         ModalState::CapabilitiesView { report, scroll } => {
-            render_capabilities_modal(frame, area, report, *scroll, theme)
+            render_capabilities_modal(frame, area, report, *scroll, theme, hits)
         }
         ModalState::SessionPicker {
             sessions,
             selected_idx,
-        } => render_session_picker(frame, area, sessions, *selected_idx, theme),
+        } => render_session_picker(frame, area, sessions, *selected_idx, theme, hits),
         ModalState::ConfigDrawer {
             filter,
             searching,
             selected_idx,
-        } => render_config_drawer(frame, area, state, filter, *searching, *selected_idx, theme),
+        } => render_config_drawer(frame, area, state, filter, *searching, *selected_idx, hits),
         ModalState::DiffReview {
             changes,
             selected_idx,
             scroll,
-        } => render_diff_review(frame, area, changes, *selected_idx, *scroll, theme),
-        ModalState::HelpDrawer { scroll } => render_help_drawer(frame, area, state, *scroll),
+        } => render_diff_review(frame, area, changes, *selected_idx, *scroll, theme, hits),
+        ModalState::HelpDrawer { scroll } => render_help_drawer(frame, area, state, *scroll, hits),
         ModalState::None | ModalState::TrustDialog { .. } | ModalState::Approval { .. } => {}
     }
 }
+
+const PICK: menu::Keys = &[("↑↓", "Move"), ("Enter", "Apply"), ("Esc", "Close")];
+const SCROLL: menu::Keys = &[("↑↓", "Scroll"), ("PgUp/PgDn", "Page"), ("Esc", "Close")];
 
 fn render_permissions_picker(
     frame: &mut Frame<'_>,
@@ -234,124 +248,109 @@ fn render_permissions_picker(
     selected: usize,
     grants: &[&str],
     state: &AppStateSnapshot,
-    theme: &RatatuiTheme,
+    t: &RatatuiTheme,
     hits: &mut HitRegions,
 ) {
-    let inner = overlay_frame(frame, area, "Session permissions", 82, 16, theme);
-    let current = state.permission_mode;
     let modes = [
         PermissionMode::ReadOnly,
         PermissionMode::Ask,
         PermissionMode::AllowEditsSession,
         PermissionMode::FullAccess,
     ];
-    let mut lines = vec![
-        Line::from(vec![
-            Span::styled("Active mode: ", theme.muted_style()),
-            Span::styled(
-                current.label(),
-                Style::default()
-                    .bg(theme.surface)
-                    .fg(theme.accent)
-                    .add_modifier(Modifier::BOLD),
-            ),
-        ]),
-        Line::from(Span::styled(
-            if grants.is_empty() {
-                "Tool grants · none".to_owned()
-            } else {
-                format!("Tool grants · {}", grants.join(", "))
-            },
-            theme.muted_style(),
-        )),
-        Line::from(""),
-    ];
-    for (i, mode) in modes.iter().enumerate() {
-        let row_y = inner.y + lines.len() as u16;
-        if row_y < inner.y + inner.height {
-            hits.modal_buttons
-                .push((Rect::new(inner.x, row_y, inner.width, 1), i));
-        }
-        let sel = i == selected;
-        let mark = if *mode == current { "* " } else { "  " };
-        let locked = state.force_read_only && *mode != PermissionMode::ReadOnly;
-
-        let raw_row = format!(
-            "{} {}{}{}  {}",
-            if sel { "›" } else { " " },
-            mark,
-            if locked { "[locked] " } else { "" },
-            mode.label(),
-            mode.description()
-        );
-        let row_txt = if sel {
-            format!(
-                "{:<width$}",
-                truncate_chars(&raw_row, inner.width as usize),
-                width = inner.width as usize
-            )
-        } else {
-            truncate_chars(&raw_row, inner.width as usize)
-        };
-        lines.push(Line::from(row_txt).style(if sel {
-            Style::default().bg(theme.selection).fg(theme.fg)
-        } else if locked {
-            theme.muted_style()
-        } else {
-            theme.surface_style()
-        }));
-    }
-    lines.push(Line::from(""));
-    lines.push(Line::from(Span::styled(
-        "Selecting a mode clears tool grants. Computer actions still ask.",
-        theme.muted_style(),
-    )));
-    if state.force_read_only {
-        lines.push(Line::from(Span::styled(
-            "--trust-read-only locks this session to Read-only.",
-            Style::default().bg(theme.surface).fg(theme.warning),
-        )));
-    }
-    frame.render_widget(
-        Paragraph::new(Text::from(lines))
-            .style(theme.surface_style())
-            .wrap(Wrap { trim: false }),
-        inner,
+    let body = menu::panel(
+        frame,
+        area,
+        "Session permissions",
+        "/permissions",
+        (82, 15),
+        PICK,
+        t,
     );
-}
-
-pub(crate) fn overlay_frame(
-    frame: &mut Frame<'_>,
-    area: Rect,
-    title: &str,
-    min_pref_w: u16,
-    min_pref_h: u16,
-    theme: &RatatuiTheme,
-) -> Rect {
-    // Scale proportionally to terminal dimensions instead of staying tiny on large screens.
-    let target_w = (area.width * 86 / 100).max(min_pref_w).min(168);
-    let target_h = (area.height * 82 / 100).max(min_pref_h).min(48);
-    let w = area.width.saturating_sub(4).min(target_w);
-    let h = area.height.saturating_sub(4).min(target_h);
-    let popup = centered_rect(w, h, area);
-    frame.render_widget(Clear, popup);
-    frame.render_widget(Block::default().style(theme.surface_style()), popup);
-    let block = Block::default()
-        .title(Span::styled(
-            format!(" {title} "),
-            Style::default()
-                .bg(theme.surface)
-                .fg(theme.accent)
-                .add_modifier(Modifier::BOLD),
-        ))
-        .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
-        .padding(Padding::horizontal(1))
-        .border_style(Style::default().bg(theme.surface).fg(theme.accent))
-        .style(theme.surface_style());
-    let inner = block.inner(popup);
-    frame.render_widget(block, popup);
-    inner
+    let [top, list, notes] = Layout::vertical([
+        Constraint::Length(2),
+        Constraint::Min(1),
+        Constraint::Length(3),
+    ])
+    .areas(body);
+    let active = state.permission_mode;
+    let grants = if grants.is_empty() {
+        "none".to_owned()
+    } else {
+        grants.join(", ")
+    };
+    frame.render_widget(
+        Line::from(vec![
+            Span::styled("Active  ", menu::dim(t)),
+            Span::styled(active.label(), menu::accent(t)),
+        ]),
+        menu::at(top, 0),
+    );
+    frame.render_widget(
+        Line::from(format!("Tool grants · {grants}")).style(menu::dim(t)),
+        menu::at(top, 1),
+    );
+    let y = usize::from(list.height > 4);
+    for (row, i) in menu::window(4, selected, list.height).enumerate() {
+        let m = modes[i];
+        let locked = state.force_read_only && m != PermissionMode::ReadOnly;
+        let rect = menu::at(list, y + row);
+        let marker = if m == active { "● " } else { "  " };
+        let label = if locked {
+            format!("[locked] {}", m.label())
+        } else {
+            m.label().to_owned()
+        };
+        let mut parts = vec![
+            Span::styled(marker, Style::default().fg(t.success)),
+            Span::styled(
+                if locked || body.width < 72 {
+                    label
+                } else {
+                    menu::fit(&label, 26)
+                },
+                if locked {
+                    menu::dim(t)
+                } else {
+                    Style::default().fg(t.fg)
+                },
+            ),
+        ];
+        if !locked && body.width >= 72 {
+            parts.push(Span::styled(m.description(), menu::dim(t)))
+        }
+        menu::entry(frame, rect, i == selected, parts, t);
+        hits.modal_buttons.push((rect, i));
+    }
+    menu::rule(frame, menu::at(notes, 0), t);
+    let note = if state.force_read_only {
+        "--trust-read-only locks this session to Read-only."
+    } else if body.width < 72 {
+        modes[selected.min(3)].description()
+    } else {
+        [
+            "Inspects the workspace and disables ComputerUse.",
+            "You can grant one tool at a time for this session.",
+            "Write and Edit stay within the workspace.",
+            "Shell commands can delete project files.",
+        ][selected.min(3)]
+    };
+    frame.render_widget(
+        Line::from(note).style(Style::default().fg(if state.force_read_only {
+            t.warning
+        } else {
+            t.fg
+        })),
+        menu::at(notes, 1),
+    );
+    frame.render_widget(
+        Line::from(if state.force_read_only || selected == 0 {
+            "No edits, shell commands or ComputerUse."
+        } else {
+            "Resets tool grants. Computer actions still ask."
+        })
+        .style(menu::dim(t)),
+        menu::at(notes, 2),
+    );
 }
 
 fn render_command_palette(
@@ -362,168 +361,139 @@ fn render_command_palette(
     state: &AppStateSnapshot,
     hits: &mut HitRegions,
 ) {
-    let theme = &state.theme;
-    let inner = overlay_frame(frame, area, "Command Palette (Ctrl+P)", 76, 20, theme);
-    let rows = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(2),
-            Constraint::Min(4),
-            Constraint::Length(1),
-        ])
-        .split(inner);
-
-    frame.render_widget(
-        Paragraph::new(Line::from(vec![
-            Span::styled(
-                "Filter: ",
-                Style::default().bg(theme.surface).fg(theme.muted),
-            ),
-            Span::styled(
-                if query.is_empty() {
-                    "(type to search commands…)"
-                } else {
-                    query
-                },
-                Style::default().bg(theme.surface).fg(if query.is_empty() {
-                    theme.muted
-                } else {
-                    theme.fg
-                }),
-            ),
-        ]))
-        .style(theme.surface_style()),
-        rows[0],
-    );
-
+    let t = &state.theme;
     let items = filter_palette_commands(query, state.reasoning);
-    let height = usize::from(rows[1].height);
-    let start = (selected_idx + 1).saturating_sub(height);
-    let lines: Vec<Line<'static>> = items
-        .iter()
-        .enumerate()
-        .skip(start)
-        .take(height)
-        .map(|(i, item)| {
-            hits.command_rows.push((
-                Rect::new(rows[1].x, rows[1].y + (i - start) as u16, rows[1].width, 1),
-                item.slash,
-            ));
-            let sel = i == selected_idx;
-            let bg = if sel { theme.selection } else { theme.surface };
+    let selected = selected_idx.min(items.len().saturating_sub(1));
+    let body = menu::panel(
+        frame,
+        area,
+        "Command Palette",
+        &menu::position(selected, items.len()),
+        (106, 25),
+        &[
+            ("↑↓", "Move"),
+            ("Enter", "Run"),
+            ("PgUp/PgDn", "Page"),
+            ("Esc", "Close"),
+        ],
+        t,
+    );
+    let [search, line, list, preview] = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Min(1),
+        Constraint::Length(if body.height > 7 { 3 } else { 0 }),
+    ])
+    .areas(body);
+    menu::search(
+        frame,
+        search,
+        query,
+        "Search commands, aliases or groups",
+        if query.is_empty() {
+            "Ctrl+P"
+        } else {
+            "Ctrl+U clear"
+        },
+        t,
+    );
+    menu::rule(frame, line, t);
+    for (row, i) in menu::window(items.len(), selected, list.height).enumerate() {
+        let rect = menu::at(list, row);
+        hits.command_rows.push((rect, items[i].slash));
+        command_row(frame, rect, items[i], query, i == selected, t);
+    }
+    if let Some(cmd) = items.get(selected) {
+        menu::rule(frame, menu::at(preview, 0), t);
+        let usage = format!("{} {}", cmd.slash, cmd.arguments);
+        let category = cmd.category;
+        let available = (preview.width as usize).saturating_sub(category.width() + 1);
+        frame.render_widget(
             Line::from(vec![
-                Span::styled(
-                    if sel { " › " } else { "   " },
-                    Style::default().bg(bg).fg(theme.accent),
-                ),
-                Span::styled(
-                    format!("{:<14}", item.slash),
-                    Style::default()
-                        .bg(bg)
-                        .fg(theme.accent)
-                        .add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(
-                    format!("{:<11}", item.category),
-                    Style::default().bg(bg).fg(theme.muted),
-                ),
-                Span::styled(
-                    truncate_chars(item.label, inner.width.saturating_sub(30) as usize),
-                    Style::default().bg(bg).fg(theme.fg),
-                ),
-            ])
-        })
-        .collect();
-
-    frame.render_widget(
-        Paragraph::new(Text::from(lines)).style(theme.surface_style()),
-        rows[1],
-    );
-    frame.render_widget(
-        Paragraph::new("↑↓ navigate · Enter run · Esc close")
-            .style(Style::default().bg(theme.surface).fg(theme.muted)),
-        rows[2],
-    );
+                Span::styled(menu::fit(&usage, available), menu::accent(t)),
+                Span::styled(format!(" {category}"), menu::dim(t)),
+            ]),
+            menu::at(preview, 1),
+        );
+        frame.render_widget(
+            Line::from(if cmd.aliases.is_empty() {
+                truncate_chars(cmd.label, body.width as usize)
+            } else {
+                truncate_chars(
+                    &format!("Aliases   {}", cmd.aliases.join("   ")),
+                    body.width as usize,
+                )
+            }),
+            menu::at(preview, 2),
+        );
+    } else {
+        menu::empty(
+            frame,
+            list,
+            "No matching commands",
+            "Try another word or press Ctrl+U to clear.",
+            t,
+        );
+    }
 }
 
 fn render_theme_studio(
     frame: &mut Frame<'_>,
     area: Rect,
-    saved_id: SoteriaPaletteId,
-    selected_idx: usize,
+    saved: SoteriaPaletteId,
+    selected: usize,
     palettes: &[SoteriaPaletteId],
-    theme: &RatatuiTheme,
+    t: &RatatuiTheme,
+    hits: &mut HitRegions,
 ) {
-    let inner = overlay_frame(
+    let body = menu::panel(
         frame,
         area,
-        "Theme Studio — Live Full-Canvas Preview",
-        74,
-        18,
-        theme,
+        "Theme Studio",
+        "Live preview",
+        (68, 15),
+        &[("↑↓", "Preview"), ("Enter", "Save"), ("Esc", "Revert")],
+        t,
     );
-    let mut lines = vec![
-        Line::from(Span::styled(
-            "Select a palette (preview updates live behind dialog):",
-            Style::default().bg(theme.surface).fg(theme.muted),
-        )),
-        Line::from(""),
-    ];
-
-    for (i, id) in palettes.iter().enumerate() {
-        let sel = i == selected_idx;
-        let saved_mark = if *id == saved_id { " (saved)" } else { "" };
-        let bg = if sel { theme.selection } else { theme.surface };
-        let preview_theme = RatatuiTheme::from_palette(*id, theme.no_color);
-        lines.push(Line::from(vec![
-            Span::styled(
-                if sel { " › " } else { "   " },
-                Style::default().bg(bg).fg(theme.accent),
-            ),
-            Span::styled(
-                "■■ ",
-                Style::default()
-                    .bg(preview_theme.bg)
-                    .fg(preview_theme.accent),
-            ),
-            Span::styled(
-                format!("{:<12}", preview_theme.name),
-                Style::default().bg(bg).fg(theme.fg).add_modifier(if sel {
-                    Modifier::BOLD
-                } else {
-                    Modifier::empty()
-                }),
-            ),
-            Span::styled(
-                format!("{saved_mark:<12}"),
-                Style::default().bg(bg).fg(theme.success),
-            ),
-        ]));
-    }
-    lines.push(Line::from(""));
-    lines.push(Line::from(Span::styled(
-        "↑↓ live preview · Enter save to preferences.json · Esc revert",
-        Style::default().bg(theme.surface).fg(theme.muted),
-    )));
-
+    let [head, list] = Layout::vertical([Constraint::Length(2), Constraint::Min(1)]).areas(body);
     frame.render_widget(
-        Paragraph::new(Text::from(lines)).style(theme.surface_style()),
-        inner,
+        Line::from("Preview a palette across the terminal.").style(menu::dim(t)),
+        menu::at(head, 0),
     );
+    for (row, i) in menu::window(palettes.len(), selected, list.height).enumerate() {
+        let id = palettes[i];
+        let p = RatatuiTheme::from_palette(id, t.no_color);
+        let mut parts = vec![Span::raw(menu::fit(&p.name, 16))];
+        if list.width >= 44 && !t.no_color {
+            for color in [p.bg, p.selection, p.accent, p.success, p.warning, p.error] {
+                parts.push(Span::styled("██", Style::default().fg(color)));
+                parts.push(Span::raw(" "));
+            }
+        }
+        if id == saved {
+            parts.push(Span::styled("  ● Saved", Style::default().fg(t.success)))
+        }
+        let rect = menu::at(list, row);
+        menu::entry(frame, rect, i == selected, parts, t);
+        hits.modal_buttons.push((rect, i));
+    }
 }
 
 fn render_context_inspector(
     frame: &mut Frame<'_>,
     area: Rect,
     report: &soteria_workbench::ContextAccountingReport,
+    scroll: usize,
     theme: &RatatuiTheme,
+    hits: &mut HitRegions,
 ) {
-    let inner = overlay_frame(
+    let inner = menu::panel(
         frame,
         area,
-        "Context Governor & Token Accounting",
-        84,
-        22,
+        "Context usage",
+        "/context",
+        (102, 26),
+        SCROLL,
         theme,
     );
     let pct = ((report.estimated_total_tokens as f64) / (report.budget.input_budget.max(1) as f64)
@@ -640,154 +610,129 @@ fn render_context_inspector(
     }
     lines.push(Line::from(""));
     lines.push(Line::from(Span::styled(
-        "Esc close · /compact to archive older messages into FTS5",
+        "Use /compact to archive older messages.",
         Style::default().bg(theme.surface).fg(theme.muted),
     )));
 
-    frame.render_widget(
-        Paragraph::new(Text::from(lines)).style(theme.surface_style()),
-        inner,
-    );
+    menu::document(frame, inner, lines, scroll, theme, hits);
 }
 
 fn render_findings_drawer(
     frame: &mut Frame<'_>,
     area: Rect,
     scan: &soteria_workbench::UnifiedScanResult,
-    selected_idx: usize,
-    theme: &RatatuiTheme,
+    selected: usize,
+    t: &RatatuiTheme,
+    hits: &mut HitRegions,
 ) {
-    let inner = overlay_frame(
+    let n = scan.findings.len();
+    let body = menu::panel(
         frame,
         area,
-        "Security Workbench — Deterministic Findings (/audit)",
-        92,
-        24,
-        theme,
+        "Security findings",
+        &menu::position(selected, n),
+        (108, if n == 0 { 12 } else { 28 }),
+        &[("↑↓", "Inspect"), ("Esc", "Close")],
+        t,
     );
-    let crit = scan
-        .counts_by_severity
-        .get("CRITICAL")
-        .copied()
-        .unwrap_or(0);
-    let high = scan.counts_by_severity.get("HIGH").copied().unwrap_or(0);
-    let med = scan.counts_by_severity.get("MEDIUM").copied().unwrap_or(0);
-    let low = scan.counts_by_severity.get("LOW").copied().unwrap_or(0);
-
-    let mut lines = vec![
+    let [summary, list, detail] = Layout::vertical([
+        Constraint::Length(2),
+        Constraint::Min(1),
+        Constraint::Length(if n == 0 { 0 } else { 6 }),
+    ])
+    .areas(body);
+    let total = |name: &str| scan.counts_by_severity.get(name).copied().unwrap_or(0);
+    frame.render_widget(
         Line::from(vec![
             Span::styled(
                 format!(
-                    "Scanned {} files ({} SBOM pkgs): ",
+                    "{} files   {} packages    ",
                     scan.files_scanned, scan.components_tracked
                 ),
-                Style::default().bg(theme.surface).fg(theme.fg),
+                menu::dim(t),
             ),
             Span::styled(
-                format!("CRITICAL {crit} "),
-                Style::default().bg(theme.surface).fg(theme.error),
+                format!("{} critical   ", total("CRITICAL")),
+                Style::default().fg(t.error),
             ),
             Span::styled(
-                format!("HIGH {high} "),
-                Style::default().bg(theme.surface).fg(theme.warning),
+                format!("{} high   ", total("HIGH")),
+                Style::default().fg(t.warning),
             ),
-            Span::styled(
-                format!("MED {med} LOW {low}"),
-                Style::default().bg(theme.surface).fg(theme.muted),
-            ),
+            Span::raw(format!("{} medium   {} low", total("MEDIUM"), total("LOW"))),
         ]),
-        Line::from(""),
-    ];
-
-    if scan.findings.is_empty() {
-        lines.push(Line::from(Span::styled(
-            "✓ Zero findings detected in zero-LLM deterministic scan.",
-            Style::default().bg(theme.surface).fg(theme.success),
-        )));
-    } else {
-        for (i, f) in scan.findings.iter().take(10).enumerate() {
-            let sel = i == selected_idx;
-            let bg = if sel { theme.selection } else { theme.surface };
-            let sev_col = match f.severity {
-                FindingSeverity::Critical | FindingSeverity::High => theme.error,
-                FindingSeverity::Medium => theme.warning,
-                _ => theme.muted,
-            };
-            let loc = match (&f.file, f.line) {
-                (Some(file), Some(l)) => format!("{file}:{l}"),
-                (Some(file), None) => file.clone(),
-                _ => f.target.clone(),
-            };
-            lines.push(Line::from(vec![
-                Span::styled(
-                    format!(" {:<9}", format!("{:?}", f.severity)),
-                    Style::default()
-                        .bg(bg)
-                        .fg(sev_col)
-                        .add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(
-                    format!("{:<24} ", truncate_chars(&loc, 23)),
-                    Style::default().bg(bg).fg(theme.accent),
-                ),
-                Span::styled(
-                    truncate_chars(&f.title, inner.width.saturating_sub(36) as usize),
-                    Style::default().bg(bg).fg(theme.fg),
-                ),
-            ]));
-        }
-        if let Some(active) = scan.findings.get(selected_idx) {
-            lines.push(Line::from(""));
-            lines.push(Line::from(Span::styled(
-                "─".repeat(inner.width.min(86) as usize),
-                Style::default().bg(theme.surface).fg(theme.border),
-            )));
-            lines.push(Line::from(vec![
-                Span::styled("Rule: ", Style::default().bg(theme.surface).fg(theme.muted)),
-                Span::styled(
-                    format!(
-                        "{} ({}) · {:?}",
-                        active.rule, active.scanner, active.confidence
-                    ),
-                    Style::default().bg(theme.surface).fg(theme.fg),
-                ),
-            ]));
-            if let Some(masked) = &active.masked_value {
-                lines.push(Line::from(vec![
-                    Span::styled(
-                        "Match: ",
-                        Style::default().bg(theme.surface).fg(theme.muted),
-                    ),
-                    Span::styled(
-                        truncate_chars(masked, inner.width.saturating_sub(9) as usize),
-                        Style::default().bg(theme.surface).fg(theme.warning),
-                    ),
-                ]));
-            }
-            if let Some(rem) = &active.remediation {
-                lines.push(Line::from(vec![
-                    Span::styled(
-                        "Fix:   ",
-                        Style::default().bg(theme.surface).fg(theme.muted),
-                    ),
-                    Span::styled(
-                        truncate_chars(rem, inner.width.saturating_sub(9) as usize),
-                        Style::default().bg(theme.surface).fg(theme.success),
-                    ),
-                ]));
-            }
-        }
-    }
-    lines.push(Line::from(""));
-    lines.push(Line::from(Span::styled(
-        "↑↓ inspect · Esc close",
-        Style::default().bg(theme.surface).fg(theme.muted),
-    )));
-
-    frame.render_widget(
-        Paragraph::new(Text::from(lines)).style(theme.surface_style()),
-        inner,
+        menu::at(summary, 0),
     );
+    menu::rule(frame, menu::at(summary, 1), t);
+    if n == 0 {
+        menu::empty(
+            frame,
+            list,
+            "No findings",
+            "The selected checks returned no matches.",
+            t,
+        );
+        return;
+    }
+    let location = |f: &soteria_core::workbench::Finding| match (&f.file, f.line) {
+        (Some(file), Some(line)) => format!("{file}:{line}"),
+        (Some(path), None) => path.clone(),
+        _ => f.target.clone(),
+    };
+    for (row, i) in menu::window(n, selected, list.height).enumerate() {
+        let f = &scan.findings[i];
+        let color = match f.severity {
+            FindingSeverity::Critical | FindingSeverity::High => t.error,
+            FindingSeverity::Medium => t.warning,
+            _ => t.muted,
+        };
+        let rect = menu::at(list, row);
+        let w = list.width as usize;
+        let file = if w >= 62 { w / 3 } else { 0 };
+        menu::entry(
+            frame,
+            rect,
+            selected == i,
+            vec![
+                Span::styled(
+                    format!("{:10}", format!("{:?}", f.severity)),
+                    Style::default().fg(color),
+                ),
+                Span::raw(menu::fit(&f.title, w.saturating_sub(file + 14))),
+                Span::styled(format!(" {}", menu::tail(&location(f), file)), menu::dim(t)),
+            ],
+            t,
+        );
+        hits.modal_buttons.push((rect, i));
+    }
+    if let Some(f) = scan.findings.get(selected) {
+        menu::rule(frame, menu::at(detail, 0), t);
+        let mut lines = vec![
+            Line::from(Span::styled(location(f), menu::accent(t))),
+            Line::from(format!(
+                "{}   ·   {}   ·   {:?}",
+                f.rule, f.scanner, f.confidence
+            )),
+        ];
+        if let Some(value) = &f.masked_value {
+            lines.push(Line::from(Span::styled(
+                format!("Match  {value}"),
+                Style::default().fg(t.warning),
+            )))
+        }
+        if let Some(rem) = &f.remediation {
+            lines.push(Line::from(Span::styled(
+                format!("Fix  {rem}"),
+                Style::default().fg(t.success),
+            )))
+        }
+        frame.render_widget(
+            Paragraph::new(lines).wrap(Wrap { trim: false }),
+            detail
+                .offset(ratatui::layout::Offset { x: 0, y: 1 })
+                .intersection(detail),
+        );
+    }
 }
 
 fn render_request_size_modal(
@@ -796,13 +741,15 @@ fn render_request_size_modal(
     report: &soteria_workbench::RequestSizeReport,
     scroll: usize,
     theme: &RatatuiTheme,
+    hits: &mut HitRegions,
 ) {
-    let inner = overlay_frame(
+    let inner = menu::panel(
         frame,
         area,
-        "Request Size & Context Composition (/request-size)",
-        92,
-        24,
+        "Request size",
+        "/request-size",
+        (104, 31),
+        SCROLL,
         theme,
     );
     let mut lines = vec![
@@ -933,25 +880,11 @@ fn render_request_size_modal(
         }
     }
 
-    let body_h = inner.height.saturating_sub(2) as usize;
-    let max_off = lines.len().saturating_sub(body_h);
-    let offset = scroll.min(max_off);
-    let rows = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([Constraint::Min(3), Constraint::Length(1)])
-        .split(inner);
-    frame.render_widget(
-        Paragraph::new(Text::from(lines))
-            .style(theme.surface_style())
-            .scroll((offset as u16, 0))
-            .wrap(Wrap { trim: false }),
-        rows[0],
-    );
-    frame.render_widget(
-        Paragraph::new("↑↓/PgUp/PgDn scroll · /compact archive older tool outputs · Esc close")
-            .style(Style::default().bg(theme.surface).fg(theme.muted)),
-        rows[1],
-    );
+    lines.push(Line::from(Span::styled(
+        "Use /compact to archive older tool outputs.",
+        menu::dim(theme),
+    )));
+    menu::document(frame, inner, lines, scroll, theme, hits);
 }
 
 fn render_capabilities_modal(
@@ -960,13 +893,15 @@ fn render_capabilities_modal(
     report: &soteria_workbench::HostCapabilityReport,
     scroll: usize,
     theme: &RatatuiTheme,
+    hits: &mut HitRegions,
 ) {
-    let inner = overlay_frame(
+    let inner = menu::panel(
         frame,
         area,
-        "Capabilities, Dependencies & Verification (/capabilities)",
-        96,
-        28,
+        "Capabilities",
+        "/capabilities",
+        (106, 32),
+        SCROLL,
         theme,
     );
     let mut lines = vec![
@@ -1035,7 +970,7 @@ fn render_capabilities_modal(
     }
     lines.push(Line::from(""));
     lines.push(Line::from(Span::styled(
-        "External Dependencies (PATH detection only — does not prove operational guarantees):",
+        "Dependencies found on PATH · availability untested",
         Style::default()
             .bg(theme.surface)
             .fg(theme.accent)
@@ -1060,7 +995,7 @@ fn render_capabilities_modal(
     if !report.limitations.is_empty() {
         lines.push(Line::from(""));
         lines.push(Line::from(Span::styled(
-            "Platform & Verification Limitations:",
+            "Platform limitations",
             Style::default()
                 .bg(theme.surface)
                 .fg(theme.warning)
@@ -1074,81 +1009,128 @@ fn render_capabilities_modal(
         }
     }
 
-    let rows = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([Constraint::Min(3), Constraint::Length(1)])
-        .split(inner);
-    let offset = scroll.min(lines.len().saturating_sub(rows[0].height as usize));
-    frame.render_widget(
-        Paragraph::new(Text::from(lines))
-            .style(theme.surface_style())
-            .scroll((offset as u16, 0))
-            .wrap(Wrap { trim: false }),
-        rows[0],
-    );
-    frame.render_widget(
-        Paragraph::new("↑↓/PgUp/PgDn scroll · Esc close")
-            .style(Style::default().bg(theme.surface).fg(theme.muted)),
-        rows[1],
-    );
+    menu::document(frame, inner, lines, scroll, theme, hits);
 }
 
 fn render_session_picker(
     frame: &mut Frame<'_>,
     area: Rect,
     sessions: &[soteria_storage::SessionRecord],
-    selected_idx: usize,
-    theme: &RatatuiTheme,
+    selected: usize,
+    t: &RatatuiTheme,
+    hits: &mut HitRegions,
 ) {
-    let inner = overlay_frame(
+    let n = sessions.len();
+    let inner = menu::panel(
         frame,
         area,
-        "Persisted SQLite Sessions (/resume)",
-        86,
-        20,
-        theme,
+        "Resume session",
+        &menu::position(selected, n),
+        (100, n.clamp(4, 14) as u16 + 9),
+        &[("↑↓", "Move"), ("Enter", "Resume"), ("Esc", "Close")],
+        t,
     );
-    let mut lines = Vec::new();
-    if sessions.is_empty() {
-        lines.push(Line::from(Span::styled(
-            "No prior saved sessions in config directory.",
-            Style::default().bg(theme.surface).fg(theme.muted),
-        )));
-    } else {
-        let height = usize::from(inner.height.saturating_sub(2));
-        let start = (selected_idx + 1).saturating_sub(height);
-        for (i, s) in sessions.iter().enumerate().skip(start).take(height) {
-            let sel = i == selected_idx;
-            let bg = if sel { theme.selection } else { theme.surface };
-            lines.push(Line::from(vec![
-                Span::styled(
-                    if sel { " › " } else { "   " },
-                    Style::default().bg(bg).fg(theme.accent),
-                ),
-                Span::styled(
-                    format!("{} ", &s.id[..8.min(s.id.len())]),
-                    Style::default().bg(bg).fg(theme.accent),
-                ),
-                Span::styled(
-                    format!("{} ", s.updated_at.get(..16).unwrap_or(&s.updated_at)),
-                    Style::default().bg(bg).fg(theme.warning),
-                ),
-                Span::styled(
-                    truncate_chars(&s.cwd, inner.width.saturating_sub(28) as usize),
-                    Style::default().bg(bg).fg(theme.fg),
-                ),
-            ]));
-        }
+    if n == 0 {
+        menu::empty(
+            frame,
+            inner,
+            "No saved sessions",
+            "Start a conversation to see it here.",
+            t,
+        );
+        return;
     }
-    lines.push(Line::from(""));
-    lines.push(Line::from(Span::styled(
-        "↑↓ select · Enter resume · Esc close",
-        Style::default().bg(theme.surface).fg(theme.muted),
-    )));
+    let [head, list, detail] = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Min(1),
+        Constraint::Length(3),
+    ])
+    .areas(inner);
+    let name_w = (list.width as usize).saturating_sub(22);
     frame.render_widget(
-        Paragraph::new(Text::from(lines)).style(theme.surface_style()),
-        inner,
+        Line::from(format!(
+            "   {}   Updated",
+            menu::fit("Conversation", name_w)
+        ))
+        .style(menu::dim(t)),
+        head,
     );
+    for (row, i) in menu::window(n, selected, list.height).enumerate() {
+        let s = &sessions[i];
+        let short = s.id.chars().take(8).collect::<String>();
+        let mut title = s
+            .title
+            .as_deref()
+            .filter(|v| !v.is_empty())
+            .unwrap_or(&short)
+            .to_owned();
+        if let Some(tag) = &s.tag {
+            title.push_str(&format!("  ·  {tag}"))
+        }
+        let date = s
+            .updated_at
+            .chars()
+            .take(16)
+            .collect::<String>()
+            .replace('T', " ");
+        let rect = menu::at(list, row);
+        menu::entry(
+            frame,
+            rect,
+            i == selected,
+            vec![
+                Span::raw(menu::fit(&title, name_w)),
+                Span::styled(format!("   {date}"), menu::dim(t)),
+            ],
+            t,
+        );
+        hits.modal_buttons.push((rect, i));
+    }
+    if let Some(s) = sessions.get(selected) {
+        menu::rule(frame, menu::at(detail, 0), t);
+        frame.render_widget(
+            Line::from(menu::tail(&s.cwd, inner.width as usize)).style(menu::accent(t)),
+            menu::at(detail, 1),
+        );
+        frame.render_widget(
+            Line::from(format!(
+                "{}   ·   {}   ·   {}",
+                s.model.as_deref().unwrap_or("Local"),
+                s.trust_mode,
+                s.id
+            ))
+            .style(menu::dim(t)),
+            menu::at(detail, 2),
+        );
+    }
+}
+
+pub(crate) fn config_entries(
+    state: &AppStateSnapshot,
+    filter: &str,
+) -> Vec<(&'static str, String)> {
+    let q = filter.to_lowercase();
+    [
+        ("theme", state.theme.name.clone()),
+        (
+            "provider",
+            state
+                .provider_label
+                .clone()
+                .unwrap_or_else(|| "None".into()),
+        ),
+        (
+            "model",
+            state.model_label.clone().unwrap_or_else(|| "Local".into()),
+        ),
+        ("effort", state.effort_label.clone()),
+        ("permissions", state.permission_mode.label().into()),
+        ("expand_details", state.expand_details.to_string()),
+        ("workspace", state.cwd_display.clone()),
+    ]
+    .into_iter()
+    .filter(|(k, v)| k.contains(&q) || v.to_lowercase().contains(&q))
+    .collect()
 }
 
 fn render_config_drawer(
@@ -1157,87 +1139,64 @@ fn render_config_drawer(
     state: &AppStateSnapshot,
     filter: &str,
     searching: bool,
-    selected_idx: usize,
-    theme: &RatatuiTheme,
+    selected: usize,
+    hits: &mut HitRegions,
 ) {
-    let inner = overlay_frame(
+    let t = &state.theme;
+    let entries = config_entries(state, filter);
+    let inner = menu::panel(
         frame,
         area,
-        "Configuration (/ filter · Esc close)",
-        82,
-        20,
-        theme,
+        "Configuration",
+        "/config",
+        (84, 14),
+        &[
+            ("↑↓", "Move"),
+            ("/", "Filter"),
+            ("Esc", if searching { "Clear" } else { "Close" }),
+        ],
+        t,
     );
-    let entries = [
-        ("theme", state.theme.name.clone()),
-        (
-            "provider",
-            state
-                .provider_label
-                .clone()
-                .unwrap_or_else(|| "none".into()),
-        ),
-        (
-            "model",
-            state
-                .model_label
-                .clone()
-                .unwrap_or_else(|| "deterministic".into()),
-        ),
-        ("expand_details", state.expand_details.to_string()),
-        ("workspace", state.cwd_display.clone()),
-    ];
-    let q = filter.to_ascii_lowercase();
-    let filtered: Vec<_> = entries
-        .into_iter()
-        .filter(|(k, v)| q.is_empty() || k.contains(&q) || v.to_ascii_lowercase().contains(&q))
-        .collect();
-
-    let mut lines = vec![
-        Line::from(vec![
-            Span::styled(
-                if searching {
-                    "Search (/): "
-                } else {
-                    "Filter: "
-                },
-                Style::default().bg(theme.surface).fg(theme.accent),
-            ),
-            Span::styled(
-                if filter.is_empty() {
-                    "(press / to filter; Esc clears/closes)"
-                } else {
-                    filter
-                },
-                Style::default().bg(theme.surface).fg(theme.fg),
-            ),
-        ]),
-        Line::from(""),
-    ];
-    for (i, (k, v)) in filtered.iter().enumerate() {
-        let sel = i == selected_idx;
-        let bg = if sel { theme.selection } else { theme.surface };
-        let val_w = inner.width.saturating_sub(24) as usize;
-        let clipped_val = truncate_chars(v, val_w);
-        let padded_val = if sel {
-            format!("{clipped_val:<val_w$}")
-        } else {
-            clipped_val
-        };
-        lines.push(Line::from(vec![
-            Span::styled(
-                format!("{} {:<20}", if sel { "›" } else { " " }, k),
-                Style::default()
-                    .bg(bg)
-                    .fg(if sel { theme.accent } else { theme.muted }),
-            ),
-            Span::styled(padded_val, Style::default().bg(bg).fg(theme.fg)),
-        ]));
+    let [search, rule, list] = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Min(1),
+    ])
+    .areas(inner);
+    if searching {
+        menu::search(frame, search, filter, "Filter settings", "", t)
+    } else {
+        frame.render_widget(
+            Line::from("Current session   ·   Press / to filter settings").style(menu::dim(t)),
+            search,
+        );
     }
-    frame.render_widget(
-        Paragraph::new(Text::from(lines)).style(theme.surface_style()),
-        inner,
-    );
+    menu::rule(frame, rule, t);
+    if entries.is_empty() {
+        menu::empty(
+            frame,
+            list,
+            "No matching settings",
+            "Press Esc to clear the filter.",
+            t,
+        );
+    }
+    for (row, i) in menu::window(entries.len(), selected, list.height).enumerate() {
+        let (k, v) = &entries[i];
+        let rect = menu::at(list, row);
+        let w = list.width.saturating_sub(22) as usize;
+        let mut parts = menu::matched(k, filter, 19, t);
+        parts.push(Span::styled(
+            menu::tail(v, w),
+            if i == selected {
+                menu::accent(t)
+            } else {
+                menu::dim(t)
+            },
+        ));
+        menu::entry(frame, rect, selected == i, parts, t);
+        hits.modal_buttons.push((rect, i));
+    }
 }
 
 fn render_diff_review(
@@ -1247,76 +1206,63 @@ fn render_diff_review(
     selected_idx: usize,
     scroll: usize,
     theme: &RatatuiTheme,
+    hits: &mut HitRegions,
 ) {
-    let inner = overlay_frame(frame, area, "Diff Review (/diff)", 100, 28, theme);
+    let inner = menu::panel(
+        frame,
+        area,
+        "Diff Review",
+        &menu::position(selected_idx, changes.len()),
+        (116, if changes.is_empty() { 11 } else { 35 }),
+        &[
+            ("↑↓", "File"),
+            ("PgUp/PgDn", "Scroll diff"),
+            ("Esc", "Close"),
+        ],
+        theme,
+    );
     if changes.is_empty() {
-        let lines = vec![
-            Line::from(Span::styled(
-                "No file modifications recorded in this session yet.",
-                Style::default().bg(theme.surface).fg(theme.muted),
-            )),
-            Line::from(""),
-            Line::from(Span::styled(
-                "Esc close",
-                Style::default().bg(theme.surface).fg(theme.muted),
-            )),
-        ];
-        frame.render_widget(
-            Paragraph::new(Text::from(lines))
-                .style(theme.surface_style())
-                .wrap(Wrap { trim: false }),
+        menu::empty(
+            frame,
             inner,
+            "No changes recorded",
+            "File edits from this session appear here.",
+            theme,
         );
         return;
     }
-
-    let chunks = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length((changes.len() as u16).clamp(3, 8)),
-            Constraint::Length(1),
-            Constraint::Min(4),
-            Constraint::Length(1),
-        ])
-        .split(inner);
-
-    let mut list_lines = Vec::new();
-    for (i, ch) in changes.iter().enumerate() {
-        let sel = i == selected_idx;
-        let bg = if sel { theme.selection } else { theme.surface };
-        list_lines.push(Line::from(vec![
-            Span::styled(
-                if sel { " › " } else { "   " },
-                Style::default().bg(bg).fg(theme.accent),
-            ),
-            Span::styled(
-                format!("{:<7} ", format!("{:?}", ch.operation)),
-                Style::default().bg(bg).fg(theme.accent),
-            ),
-            Span::styled(
-                format!("{} ", ch.path),
-                Style::default().bg(bg).fg(theme.fg),
-            ),
-            Span::styled(
-                format!("+{} ", ch.insertions.unwrap_or(0)),
-                Style::default().bg(bg).fg(theme.success),
-            ),
-            Span::styled(
-                format!("-{}", ch.deletions.unwrap_or(0)),
-                Style::default().bg(bg).fg(theme.error),
-            ),
-        ]));
+    let cap = (inner.height / 3).clamp(1, 8);
+    let chunks = Layout::vertical([
+        Constraint::Length((changes.len().min(cap as usize)) as u16),
+        Constraint::Length(1),
+        Constraint::Min(1),
+    ])
+    .split(inner);
+    for (row, i) in menu::window(changes.len(), selected_idx, chunks[0].height).enumerate() {
+        let ch = &changes[i];
+        let rect = menu::at(chunks[0], row);
+        let plus = format!("  +{}", ch.insertions.unwrap_or(0));
+        let minus = format!("  -{}", ch.deletions.unwrap_or(0));
+        let w = (rect.width as usize).saturating_sub(13 + plus.len() + minus.len());
+        let name = menu::tail(&ch.path, w);
+        menu::entry(
+            frame,
+            rect,
+            i == selected_idx,
+            vec![
+                Span::styled(
+                    menu::fit(&format!("{:?}", ch.operation), 10),
+                    menu::dim(theme),
+                ),
+                Span::raw(menu::fit(&name, w)),
+                Span::styled(plus, Style::default().fg(theme.success)),
+                Span::styled(minus, Style::default().fg(theme.error)),
+            ],
+            theme,
+        );
+        hits.modal_buttons.push((rect, i));
     }
-    frame.render_widget(
-        Paragraph::new(Text::from(list_lines)).style(theme.surface_style()),
-        chunks[0],
-    );
-    frame.render_widget(
-        Paragraph::new("─".repeat(chunks[1].width as usize))
-            .style(Style::default().bg(theme.surface).fg(theme.border)),
-        chunks[1],
-    );
-
+    menu::rule(frame, chunks[1], theme);
     let active = changes.get(selected_idx).or_else(|| changes.first());
     let mut diff_lines = Vec::new();
     if let Some(ch) = active {
@@ -1334,60 +1280,65 @@ fn render_diff_review(
             )));
         }
     }
-    let offset = scroll.min(diff_lines.len().saturating_sub(chunks[2].height as usize));
-    frame.render_widget(
-        Paragraph::new(Text::from(diff_lines))
-            .style(theme.surface_style())
-            .scroll((offset as u16, 0))
-            .wrap(Wrap { trim: false }),
-        chunks[2],
-    );
-    frame.render_widget(
-        Paragraph::new("↑↓ select file · PgUp/PgDn scroll diff · Esc close")
-            .style(Style::default().bg(theme.surface).fg(theme.muted)),
-        chunks[3],
-    );
-    let _ = (ChangeTag::Equal, TextDiff::from_lines("", ""));
+    menu::document(frame, chunks[2], diff_lines, scroll, theme, hits);
 }
 
-fn render_help_drawer(frame: &mut Frame<'_>, area: Rect, state: &AppStateSnapshot, scroll: usize) {
-    let theme = &state.theme;
-    let inner = overlay_frame(
-        frame,
-        area,
-        "Soteria Help · ↑↓ scroll · Esc close",
-        78,
-        20,
-        theme,
-    );
-    let lines = [
-        Line::from("Ctrl+P         Search commands"),
-        Line::from("Ctrl+O         Toggle tool & reasoning details"),
-        Line::from("Shift+Enter    Insert newline in composer (also Ctrl+J)"),
-        Line::from("Alt+←/→        Move by word (Ctrl+W delete word left)"),
-        Line::from("Enter (busy)   Queue follow-up prompt (Ctrl+Enter steer, Ctrl+X drop)"),
-        Line::from("Esc            Close overlay or interrupt active turn"),
-        Line::from(""),
-    ]
-    .into_iter()
-    .chain(
-        COMMANDS
+fn render_help_drawer(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    state: &AppStateSnapshot,
+    scroll: usize,
+    hits: &mut HitRegions,
+) {
+    let t = &state.theme;
+    let body = menu::panel(frame, area, "Soteria Help", "/help", (102, 31), SCROLL, t);
+    let mut lines = vec![Line::from(Span::styled(
+        "Keyboard shortcuts",
+        menu::accent(t),
+    ))];
+    for (binding, action) in [
+        ("Ctrl+P", "Search commands"),
+        ("Ctrl+O", "Toggle tool and reasoning views"),
+        ("Shift+Enter / Ctrl+J", "Insert a new line"),
+        ("Alt+← / →", "Move by word"),
+        ("Ctrl+W", "Delete a word"),
+        ("Enter during a turn", "Queue another prompt"),
+        ("Ctrl+Enter", "Steer the active turn"),
+        ("Ctrl+X", "Clear queued prompts"),
+        ("Esc", "Close a menu or interrupt a turn"),
+    ] {
+        lines.push(Line::from(vec![
+            Span::styled(format!("  {binding:<23}"), menu::dim(t)),
+            Span::raw(action),
+        ]));
+    }
+    let mut groups = Vec::new();
+    for cmd in COMMANDS.iter().filter(|c| c.available(state.reasoning)) {
+        if !groups.contains(&cmd.category) {
+            groups.push(cmd.category)
+        }
+    }
+    for group in groups {
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(group, menu::accent(t))));
+        for c in COMMANDS
             .iter()
-            .filter(|cmd| cmd.available(state.reasoning))
-            .map(|cmd| {
-                Line::from(format!(
-                    "{:<24} {}",
-                    format!("{} {}", cmd.slash, cmd.arguments),
-                    cmd.label
-                ))
-            }),
-    )
-    .collect::<Vec<_>>();
-    let offset = scroll.min(lines.len().saturating_sub(inner.height.into()));
-    frame.render_widget(
-        Paragraph::new(lines)
-            .style(theme.surface_style())
-            .scroll((offset as u16, 0)),
-        inner,
-    );
+            .filter(|c| c.available(state.reasoning) && c.category == group)
+        {
+            lines.push(Line::from(vec![
+                Span::styled(
+                    format!("  {:17}", c.slash),
+                    Style::default().fg(t.fg).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(c.label, menu::dim(t)),
+            ]));
+            if !c.arguments.is_empty() {
+                lines.push(Line::from(Span::styled(
+                    format!("                   {}", c.arguments),
+                    menu::dim(t),
+                )));
+            }
+        }
+    }
+    menu::document(frame, body, lines, scroll, t, hits);
 }

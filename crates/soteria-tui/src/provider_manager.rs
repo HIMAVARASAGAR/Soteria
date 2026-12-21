@@ -1,7 +1,13 @@
 use crate::app::{AppStateSnapshot, HitRegions, ModalState, ModelDiscoveryOutcome, TranscriptItem};
-use crate::{RatatuiTheme, overlays::overlay_frame};
+use crate::{RatatuiTheme, menu};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use ratatui::{Frame, layout::Rect, text::Line, widgets::Paragraph};
+use ratatui::{
+    Frame,
+    layout::{Constraint, Layout, Rect},
+    style::Style,
+    text::{Line, Span},
+    widgets::{Paragraph, Wrap},
+};
 use soteria_runtime::{RuntimeSession, profiles};
 use soteria_storage::ProviderProfile;
 
@@ -35,6 +41,17 @@ pub struct Manager {
     pub probing: bool,
 }
 
+fn credential_label<'a>(key: &Secret, source: &'a str) -> &'a str {
+    if !key.0.is_empty() {
+        return "••••••••";
+    }
+    match source {
+        "environment" => "From provider environment",
+        "none" => "No key",
+        _ => "Saved in Keychain",
+    }
+}
+
 impl Manager {
     fn load(session: &RuntimeSession) -> Result<Self, String> {
         let db = session.storage();
@@ -61,107 +78,216 @@ impl Manager {
         }
     }
 
-    fn labels(&self) -> Vec<String> {
-        match &self.page {
-            Page::List => self
-                .profiles
-                .iter()
-                .map(|p| {
-                    format!(
-                        "{}{} · {} · {}",
-                        if Some(&p.id) == self.active.as_ref() {
-                            "* "
-                        } else {
-                            ""
-                        },
-                        p.name,
-                        p.provider,
-                        p.model
-                    )
-                })
-                .chain(std::iter::once("Add provider…".into()))
-                .collect(),
-            Page::Routes => profiles::ROUTES.iter().map(|r| r.id.to_owned()).collect(),
-            Page::Form { draft, key, .. } => vec![
-                format!("Name       {}", draft.name),
-                format!("Endpoint   {}", draft.endpoint),
-                format!("Model      {}", draft.model),
-                format!(
-                    "API key    {}",
-                    if !key.0.is_empty() {
-                        "••••••••"
-                    } else if draft.credential == "environment" {
-                        "(from provider environment)"
-                    } else if draft.credential == "none" {
-                        "(none)"
-                    } else {
-                        "(saved in Keychain)"
-                    }
-                ),
-            ],
-            Page::ConfirmRemove(p) => vec![
-                format!("Remove provider profile {}?", p.name),
-                "Cancel".into(),
-                "Remove".into(),
-            ],
+    pub(crate) fn scroll(&mut self, down: bool) {
+        if self.probing {
+            return;
         }
+        let count = match self.page {
+            Page::List => self.profiles.len() + 1,
+            Page::Routes => profiles::ROUTES.len(),
+            _ => return,
+        };
+        self.selected = menu::scroll(self.selected, count, down);
     }
 
     pub fn render(
         &self,
         frame: &mut Frame<'_>,
         area: Rect,
-        theme: &RatatuiTheme,
+        t: &RatatuiTheme,
         hits: &mut HitRegions,
     ) {
-        let (title, hint, selected) = match &self.page {
+        let (title, info, selected, count, keys): (_, _, _, _, menu::Keys) = match &self.page {
             Page::List => (
                 "Provider profiles",
-                "Enter activate · A add · E edit · T test · D remove · Esc close",
+                "/provider",
                 self.selected,
+                self.profiles.len() + 1,
+                &[
+                    ("Enter", "Use"),
+                    ("a", "Add"),
+                    ("e", "Edit"),
+                    ("t", "Test"),
+                    ("d", "Remove"),
+                    ("Esc", "Close"),
+                ],
             ),
             Page::Routes => (
                 "Add provider",
-                "↑↓ choose provider · Enter configure · Esc back",
+                "Choose a route",
                 self.selected,
+                profiles::ROUTES.len(),
+                &[("↑↓", "Move"), ("Enter", "Configure"), ("Esc", "Back")],
             ),
-            Page::Form { field, .. } => (
+            Page::Form { draft, field, .. } => (
                 "Configure provider",
-                "Tab or Enter next · Ctrl+U clear field · Enter on API key saves · Esc back",
+                draft.provider.as_str(),
                 *field,
+                4,
+                &[
+                    ("Tab", "Next field"),
+                    ("Ctrl+U", "Clear"),
+                    ("Enter", if *field == 3 { "Save" } else { "Next" }),
+                    ("Esc", "Back"),
+                ],
             ),
             Page::ConfirmRemove(_) => (
                 "Remove provider",
-                "↑↓ choose · Enter confirm · Esc back",
-                self.selected + 1,
+                "Confirm",
+                self.selected,
+                2,
+                &[("↑↓", "Move"), ("Enter", "Confirm"), ("Esc", "Back")],
             ),
         };
-        let inner = overlay_frame(frame, area, title, 90, 18, theme);
-        let height = usize::from(inner.height.saturating_sub(3));
-        let start = (selected + 1).saturating_sub(height);
-        let mut lines = Vec::new();
-        for (i, label) in self.labels().iter().enumerate().skip(start).take(height) {
+        let keys = if self.probing {
+            &[("Esc", "Cancel test")][..]
+        } else {
+            keys
+        };
+        let height = if matches!(self.page, Page::Form { .. }) {
+            16
+        } else {
+            count.clamp(4, 16) as u16 + 9
+        };
+        let body = menu::panel(frame, area, title, info, (92, height), keys, t);
+        let [head, list, foot] = Layout::vertical([
+            Constraint::Length(2),
+            Constraint::Min(1),
+            Constraint::Length(3),
+        ])
+        .areas(body);
+        let heading = match &self.page {
+            Page::List if self.profiles.is_empty() => {
+                "Add a provider to connect a chat model.".into()
+            }
+            Page::List => format!("{} saved   ·   ● Active profile", self.profiles.len()),
+            Page::Routes => "Select the default connection settings for your profile.".into(),
+            Page::Form { .. } => "Enter on the API key field saves the profile.".into(),
+            Page::ConfirmRemove(p) => format!("Remove the saved profile “{}”?", p.name),
+        };
+        frame.render_widget(
+            Line::from(heading).style(if matches!(self.page, Page::ConfirmRemove(_)) {
+                Style::default().fg(t.warning)
+            } else {
+                menu::dim(t)
+            }),
+            menu::at(head, 0),
+        );
+        menu::rule(frame, menu::at(head, 1), t);
+        let mut note = None;
+        let space = if matches!(self.page, Page::Form { .. }) && list.height >= 7 {
+            2
+        } else {
+            1
+        };
+        for (row, i) in menu::window(count, selected, list.height).enumerate() {
             let sel = i == selected;
-            hits.modal_buttons.push((
-                Rect::new(inner.x, inner.y + lines.len() as u16, inner.width, 1),
-                i,
-            ));
-            lines.push(
-                Line::from(format!("{} {}", if sel { "›" } else { " " }, label)).style(if sel {
-                    ratatui::style::Style::default()
-                        .bg(theme.selection)
-                        .fg(theme.fg)
-                } else {
-                    theme.surface_style()
-                }),
-            );
+            let rect = menu::at(list, row * space);
+            let width = rect.width.saturating_sub(3) as usize;
+            let (key, parts) = match &self.page {
+                Page::List => {
+                    if let Some(p) = self.profiles.get(i) {
+                        let current = self.active.as_ref() == Some(&p.id);
+                        let name = (width / 3).max(14);
+                        let kind = if width >= 42 { 18 } else { 0 };
+                        if sel {
+                            note = Some(format!("{}   ·   {}", p.name, p.model));
+                        }
+                        (
+                            i,
+                            vec![
+                                Span::styled(
+                                    if current { "● " } else { "  " },
+                                    Style::default().fg(t.success),
+                                ),
+                                Span::raw(menu::fit(&p.name, name)),
+                                Span::styled(menu::fit(&p.provider, kind), menu::dim(t)),
+                                Span::raw(menu::tail(
+                                    &p.model,
+                                    width.saturating_sub(name + kind + 2),
+                                )),
+                            ],
+                        )
+                    } else {
+                        (i, vec![Span::styled("+ Add provider", menu::accent(t))])
+                    }
+                }
+                Page::Routes => {
+                    let route = &profiles::ROUTES[i];
+                    if sel {
+                        note = Some(format!("Default endpoint   {}", route.endpoint));
+                    }
+                    (
+                        i,
+                        vec![
+                            Span::raw(menu::fit(route.id, 23)),
+                            Span::styled(route.model, menu::dim(t)),
+                        ],
+                    )
+                }
+                Page::Form { draft, key, .. } => {
+                    let (label, value) = match i {
+                        0 => ("Name", draft.name.as_str()),
+                        1 => ("Endpoint", draft.endpoint.as_str()),
+                        2 => ("Model", draft.model.as_str()),
+                        _ => ("API key", credential_label(key, &draft.credential)),
+                    };
+                    if sel {
+                        note = Some(
+                            [
+                                "Choose a recognizable name for this connection.",
+                                "Base URL for this provider.",
+                                "Enter the exact model ID.",
+                                "Secret input is masked. Press Enter to save.",
+                            ][i]
+                                .into(),
+                        )
+                    }
+                    let text = menu::tail(value, width.saturating_sub(14));
+                    (
+                        i,
+                        vec![
+                            Span::styled(
+                                menu::fit(label, 13),
+                                if sel { menu::accent(t) } else { menu::dim(t) },
+                            ),
+                            Span::raw(text),
+                            Span::styled(if sel { "▏" } else { "" }, menu::accent(t)),
+                        ],
+                    )
+                }
+                Page::ConfirmRemove(p) => {
+                    note = Some(format!("{}   ·   {}", p.provider, p.model));
+                    (
+                        i + 1,
+                        vec![if i == 0 {
+                            Span::raw("Cancel")
+                        } else {
+                            Span::styled("Remove profile", Style::default().fg(t.error))
+                        }],
+                    )
+                }
+            };
+            menu::entry(frame, rect, sel, parts, t);
+            if !self.probing {
+                hits.modal_buttons.push((rect, key));
+            }
         }
-        lines.push(Line::from(""));
-        if !self.status.is_empty() {
-            lines.push(Line::from(self.status.clone()));
-        }
-        lines.push(Line::from(hint));
-        frame.render_widget(Paragraph::new(lines).style(theme.surface_style()), inner);
+        menu::rule(frame, menu::at(foot, 0), t);
+        let message = if self.status.is_empty() {
+            Span::styled(note.unwrap_or_default(), menu::dim(t))
+        } else {
+            Span::styled(
+                &self.status,
+                Style::default().fg(if self.probing { t.accent } else { t.warning }),
+            )
+        };
+        let [_line, msg] =
+            Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(foot);
+        frame.render_widget(
+            Paragraph::new(Line::from(message)).wrap(Wrap { trim: false }),
+            msg,
+        );
     }
 
     fn input(&mut self, session: &RuntimeSession, event: KeyEvent) -> Result<bool, String> {
@@ -405,8 +531,21 @@ mod tests {
         };
         let (_, entered, _) = manager.test_form_values();
         assert_eq!(entered, "example-value-123456");
-        let labels = manager.labels();
-        assert_eq!(labels[3], "API key    ••••••••");
+        let Page::Form { key, draft, .. } = &manager.page else {
+            unreachable!()
+        };
+        assert_eq!(credential_label(key, &draft.credential), "••••••••");
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
+        term.draw(|frame| crate::render_app(frame, &state, &mut HitRegions::default()))
+            .unwrap();
+        let text: String = term
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(text.contains("••••••••") && !text.contains("example-value"));
     }
 
     #[test]
