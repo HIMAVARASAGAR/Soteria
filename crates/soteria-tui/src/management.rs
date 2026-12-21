@@ -283,6 +283,7 @@ impl ManagementModal {
     pub fn start_setup(&mut self, session: &RuntimeSession) {
         self.tab = ManagementTab::ComputerUse;
         self.prompt = None;
+        self.status.clear();
         self.setup = Some(ComputerUseSetupWizard::new(session));
     }
 
@@ -545,7 +546,7 @@ pub fn key(state: &mut AppStateSnapshot, session: &RuntimeSession, event: KeyEve
                                         ComputerUseSetupWizard::build_sources(session, true);
                                     wiz.source_idx = 0;
                                     wiz.step = SetupStep::GroundingSource;
-                                    wiz.status = "Step 3/6: Choose Grounding source (independent provider/model supported).".into();
+                                    wiz.status = "Step 3/6: Reuse the planner model or pick a separate click model.".into();
                                 }
                                 SetupRoleTarget::Grounder => {
                                     let entry =
@@ -885,7 +886,7 @@ pub fn key(state: &mut AppStateSnapshot, session: &RuntimeSession, event: KeyEve
                                 wiz.sources = ComputerUseSetupWizard::build_sources(session, true);
                                 wiz.source_idx = 0;
                                 wiz.step = SetupStep::GroundingSource;
-                                wiz.status = "Step 3/6: Choose Grounding provider/source (separate from Worker if desired).".into();
+                                wiz.status = "Step 3/6: Reuse the planner model or pick a separate click model.".into();
                             }
                         } else {
                             modal.prompt = Some((
@@ -1363,9 +1364,9 @@ fn shortcuts(modal: &ManagementModal) -> menu::Keys<'static> {
             ],
             SetupStep::QualifyAndSave => &[
                 ("↑↓", "Move"),
-                ("Enter", "Choose"),
-                ("PgUp/PgDn", "Report"),
-                ("q", "Check"),
+                ("Enter", "Go"),
+                ("PgUp/Dn", "Scroll"),
+                ("q", "Test"),
                 ("s", "Save"),
                 ("b", "Back"),
                 ("Esc", "Exit"),
@@ -1982,9 +1983,9 @@ fn render_setup_wizard(
     match wiz.step {
         SetupStep::WorkerSource | SetupStep::GroundingSource => {
             let heading = if wiz.step == SetupStep::GroundingSource {
-                "Step 3/6 — Choose Grounding Provider Source (supports independent local or cloud VLM):"
+                "Step 3/6 — Choose Clicker Model Source:"
             } else {
-                "Step 1/6 — Choose Worker Provider Source:"
+                "Step 1/6 — Choose Planner Model Source:"
             };
             rows.push(Line::from(Span::styled(heading, menu::dim(theme))));
             let (start, end) = viewport_window(wiz.sources.len(), wiz.source_idx, list_body_h);
@@ -2014,9 +2015,9 @@ fn render_setup_wizard(
             };
             rows.push(Line::from(Span::styled(
                 if is_grounder {
-                    "Step 4/6 — Ranked Grounding Candidates (Enter select · [c] custom model ID):"
+                    "Step 4/6 — Pick Clicker Model (Enter select · [c] custom ID):"
                 } else {
-                    "Step 2/6 — Ranked Worker Candidates (Enter select · [c] custom model ID):"
+                    "Step 2/6 — Pick Planner Model (Enter select · [c] custom ID):"
                 },
                 menu::dim(theme),
             )));
@@ -2067,7 +2068,7 @@ fn render_setup_wizard(
         }
         SetupStep::ReflectionAndCoords => {
             rows.push(Line::from(Span::styled(
-                "Step 5/6 — Reflection, Coordinate Calibration & Step Limits:",
+                "Step 5/6 — Options & Limits:",
                 menu::dim(theme),
             )));
             let items = [
@@ -2120,7 +2121,7 @@ fn render_setup_wizard(
                 .map(|q| q.status.label())
                 .unwrap_or("configured");
             rows.push(Line::from(Span::styled(
-                format!("Step 6/6 — Read-Only Qualification & Save (state: {status_badge})"),
+                format!("Step 6/6 — Test & Save (state: {status_badge})"),
                 Style::default()
                     .bg(theme.surface)
                     .fg(theme.fg)
