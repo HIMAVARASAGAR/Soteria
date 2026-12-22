@@ -1151,7 +1151,7 @@ impl ComputerEnvironment for HostDesktopEnvironment {
                 let flags = crate::macos_native::macos_keycode_and_flags(hold_keys)
                     .map(|(_, f)| f)
                     .unwrap_or(0);
-                let out = crate::macos_native::hid_click(
+                let out = crate::macos_native::click(
                     win.pid,
                     win.window_id,
                     lx as f64,
@@ -1159,6 +1159,7 @@ impl ComputerEnvironment for HostDesktopEnvironment {
                     *num_clicks as i32,
                     btn,
                     flags,
+                    true,
                 )?;
                 Ok(format!(
                     "Click ({lx}, {ly}) [channel={}, restored={}]",
@@ -1188,7 +1189,7 @@ impl ComputerEnvironment for HostDesktopEnvironment {
                     }
                     _ => None,
                 };
-                let out = crate::macos_native::hid_type_text(
+                let out = crate::macos_native::type_text(
                     win.pid,
                     win.window_id,
                     xy,
@@ -1222,7 +1223,7 @@ impl ComputerEnvironment for HostDesktopEnvironment {
                     Some((lx as f64, ly as f64, false)),
                 );
                 let (dx, dy) = if *shift { (*clicks, 0) } else { (0, *clicks) };
-                let out = crate::macos_native::hid_key_or_scroll(
+                let out = crate::macos_native::key_or_scroll(
                     win.pid,
                     win.window_id,
                     true,
@@ -1242,7 +1243,7 @@ impl ComputerEnvironment for HostDesktopEnvironment {
                 let win = self.resolve_target_window()?;
                 let (kc, flags) = crate::macos_native::macos_keycode_and_flags(keys)
                     .ok_or_else(|| format!("Unsupported hotkey sequence: {keys:?}"))?;
-                let out = crate::macos_native::hid_key_or_scroll(
+                let out = crate::macos_native::key_or_scroll(
                     win.pid,
                     win.window_id,
                     false,
@@ -1279,7 +1280,7 @@ impl ComputerEnvironment for HostDesktopEnvironment {
                     let (kc, f) =
                         crate::macos_native::macos_keycode_and_flags(std::slice::from_ref(pk))
                             .ok_or_else(|| format!("Unsupported key `{pk}` in hold_and_press"))?;
-                    crate::macos_native::hid_key_or_scroll(
+                    crate::macos_native::key_or_scroll(
                         win.pid,
                         win.window_id,
                         false,
@@ -1292,7 +1293,7 @@ impl ComputerEnvironment for HostDesktopEnvironment {
                     )?;
                 }
                 Ok(format!(
-                    "HoldAndPress({hold_keys:?}, {press_keys:?}) [channel=HidKey]"
+                    "HoldAndPress({hold_keys:?}, {press_keys:?}) [channel=PidKey]"
                 ))
             }
             other => Err(format!(

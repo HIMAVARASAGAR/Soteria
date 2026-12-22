@@ -1271,8 +1271,9 @@ int soteria_macos_key_and_scroll(int pid,
             return -1;
         }
 
-        // Refuse global OS app/desktop switchers
-        if (!is_scroll && (cg_flags & kCGEventFlagMaskCommand) && (keycode == 48 || keycode == 49)) {
+        // Refuse global OS app/desktop switchers and quit shortcuts
+        if (!is_scroll && (cg_flags & kCGEventFlagMaskCommand) &&
+            (keycode == 48 || keycode == 49 || keycode == 12)) {
             copy_cstr(@"global_os_shortcut_blocked", channel_buf, channel_cap);
             return -1;
         }
@@ -1336,327 +1337,127 @@ int soteria_macos_key_and_scroll(int pid,
     }
 }
 
-// ── Opt-in Visible Mouse Cursor + Real Keyboard (HID, --control-app only) ──
+// ── Live Non-Activating HUD + Independent Soteria Ghost Cursor (--cu-hud) ───
+// Panel is 132x56 pt with pointer tip hotspot at (12, 12) from top-left
+// (AppKit bottom-left coordinate (12, 44)).
 
-static void move_cursor_smooth(CGEventSourceRef src, CGPoint target) {
-    CGPoint start = target;
-    CGEventRef curEv = CGEventCreate(NULL);
-    if (curEv) {
-        start = CGEventGetLocation(curEv);
-        CFRelease(curEv);
-    }
-    const int steps = 10;
-    for (int i = 1; i <= steps; i++) {
-        double t = (double)i / (double)steps;
-        double ease = t * t * (3.0 - 2.0 * t); // smoothstep
-        CGPoint p = CGPointMake(start.x + (target.x - start.x) * ease,
-                                start.y + (target.y - start.y) * ease);
-        CGEventRef mv = CGEventCreateMouseEvent(src, kCGEventMouseMoved, p, kCGMouseButtonLeft);
-        if (mv) {
-            CGEventPost(kCGHIDEventTap, mv);
-            CFRelease(mv);
-        }
-        usleep(14000);
-    }
-}
-
-static BOOL activate_target_app_for_hid(pid_t pid) {
-    NSRunningApplication *app = [NSRunningApplication runningApplicationWithProcessIdentifier:pid];
-    if (!app || app.terminated) return NO;
-    if (!app.active) {
-        [app activateWithOptions:NSApplicationActivateAllWindows];
-        for (int i = 0; i < 12; i++) {
-            usleep(25000);
-            NSRunningApplication *fresh = [NSRunningApplication runningApplicationWithProcessIdentifier:pid];
-            if (fresh && fresh.active) break;
-        }
-    }
-    return YES;
-}
-
-static void post_hid_keycode(CGEventSourceRef src, CGKeyCode code, CGEventFlags flags) {
-    CGEventRef kd = CGEventCreateKeyboardEvent(src, code, true);
-    CGEventRef ku = CGEventCreateKeyboardEvent(src, code, false);
-    if (kd) {
-        CGEventSetFlags(kd, flags);
-        CGEventPost(kCGHIDEventTap, kd);
-        CFRelease(kd);
-    }
-    usleep(8000);
-    if (ku) {
-        CGEventSetFlags(ku, flags);
-        CGEventPost(kCGHIDEventTap, ku);
-        CFRelease(ku);
-    }
-}
-
-static BOOL focused_field_is_secure(pid_t pid) {
-    if (!AXIsProcessTrusted()) return NO;
-    BOOL secure = NO;
-    AXUIElementRef appRef = AXUIElementCreateApplication(pid);
-    if (appRef) {
-        AXUIElementSetMessagingTimeout(appRef, 0.35f);
-        id foc = ax_attr(appRef, kAXFocusedUIElementAttribute);
-        if (foc) {
-            NSString *subrole = ax_attr((__bridge AXUIElementRef)foc, kAXSubroleAttribute);
-            if ([subrole isEqualToString:(__bridge NSString *)kAXSecureTextFieldSubrole]) {
-                secure = YES;
-            }
-        }
-        CFRelease(appRef);
-    }
-    return secure;
-}
-
-int soteria_macos_hid_click(int pid,
-                            uint32_t wid,
-                            double x,
-                            double y,
-                            int num_clicks,
-                            int button_type,
-                            uint64_t hold_flags,
-                            char *channel_buf,
-                            int channel_cap) {
-    @autoreleasepool {
-        if (pid <= 0 || pid_is_host_ancestor((pid_t)pid)) {
-            copy_cstr(@"host_app_protected", channel_buf, channel_cap);
-            return -1;
-        }
-        CGRect wb = CGRectZero;
-        if (!get_cg_window_bounds((pid_t)pid, wid, &wb)) {
-            copy_cstr(@"target_window_gone", channel_buf, channel_cap);
-            return -1;
-        }
-        if (!CGRectContainsPoint(wb, CGPointMake(x, y))) {
-            copy_cstr(@"point_outside_target_window", channel_buf, channel_cap);
-            return -1;
-        }
-        if (!activate_target_app_for_hid((pid_t)pid)) {
-            copy_cstr(@"target_app_unavailable", channel_buf, channel_cap);
-            return -1;
-        }
-        CGEventSourceRef src = CGEventSourceCreate(kCGEventSourceStateHIDSystemState);
-        if (!src) {
-            copy_cstr(@"cgevent_source_failed", channel_buf, channel_cap);
-            return -1;
-        }
-        CGPoint pt = CGPointMake(x, y);
-        move_cursor_smooth(src, pt);
-        CGMouseButton btn = kCGMouseButtonLeft;
-        CGEventType evDown = kCGEventLeftMouseDown;
-        CGEventType evUp = kCGEventLeftMouseUp;
-        if (button_type == 1) {
-            btn = kCGMouseButtonRight;
-            evDown = kCGEventRightMouseDown;
-            evUp = kCGEventRightMouseUp;
-        } else if (button_type == 2) {
-            btn = kCGMouseButtonCenter;
-            evDown = kCGEventOtherMouseDown;
-            evUp = kCGEventOtherMouseUp;
-        }
-        int clicks = num_clicks > 0 ? MIN(num_clicks, 3) : 1;
-        for (int c = 1; c <= clicks; c++) {
-            CGEventRef dEv = CGEventCreateMouseEvent(src, evDown, pt, btn);
-            CGEventRef uEv = CGEventCreateMouseEvent(src, evUp, pt, btn);
-            if (dEv) {
-                CGEventSetIntegerValueField(dEv, kCGMouseEventClickState, c);
-                CGEventSetFlags(dEv, (CGEventFlags)hold_flags);
-                CGEventPost(kCGHIDEventTap, dEv);
-                CFRelease(dEv);
-            }
-            usleep(18000);
-            if (uEv) {
-                CGEventSetIntegerValueField(uEv, kCGMouseEventClickState, c);
-                CGEventSetFlags(uEv, (CGEventFlags)hold_flags);
-                CGEventPost(kCGHIDEventTap, uEv);
-                CFRelease(uEv);
-            }
-            if (c < clicks) usleep(40000);
-        }
-        CFRelease(src);
-        usleep(40000);
-        copy_cstr(@"HidMouse", channel_buf, channel_cap);
-        return 0;
-    }
-}
-
-int soteria_macos_hid_type_text(int pid,
-                                uint32_t wid,
-                                int has_xy,
-                                double x,
-                                double y,
-                                const char *text_cstr,
-                                int overwrite,
-                                int press_enter,
-                                char *channel_buf,
-                                int channel_cap) {
-    @autoreleasepool {
-        if (pid <= 0 || !text_cstr || pid_is_host_ancestor((pid_t)pid)) {
-            copy_cstr(@"invalid_or_protected", channel_buf, channel_cap);
-            return -1;
-        }
-        CGRect wb = CGRectZero;
-        if (!get_cg_window_bounds((pid_t)pid, wid, &wb)) {
-            copy_cstr(@"target_window_gone", channel_buf, channel_cap);
-            return -1;
-        }
-        if (has_xy && !CGRectContainsPoint(wb, CGPointMake(x, y))) {
-            copy_cstr(@"point_outside_target_window", channel_buf, channel_cap);
-            return -1;
-        }
-        if (!activate_target_app_for_hid((pid_t)pid)) {
-            copy_cstr(@"target_app_unavailable", channel_buf, channel_cap);
-            return -1;
-        }
-        if (has_xy) {
-            if (soteria_macos_hid_click(pid, wid, x, y, 1, 0, 0, channel_buf, channel_cap) != 0) {
-                return -1;
-            }
-            usleep(60000);
-        }
-        if (focused_field_is_secure((pid_t)pid)) {
-            copy_cstr(@"secure_field_excluded", channel_buf, channel_cap);
-            return -1;
-        }
-        CGEventSourceRef src = CGEventSourceCreate(kCGEventSourceStateHIDSystemState);
-        if (!src) {
-            copy_cstr(@"cgevent_source_failed", channel_buf, channel_cap);
-            return -1;
-        }
-        if (overwrite) {
-            post_hid_keycode(src, 0, kCGEventFlagMaskCommand); // Cmd+A
-            usleep(20000);
-            post_hid_keycode(src, 51, 0); // Delete
-            usleep(20000);
-        }
-        NSString *text = [NSString stringWithUTF8String:text_cstr] ?: @"";
-        for (NSUInteger i = 0; i < text.length; i++) {
-            unichar ch = [text characterAtIndex:i];
-            if (ch == '\n' || ch == '\r') {
-                post_hid_keycode(src, 36, 0);
-                continue;
-            }
-            if (ch == '\t') {
-                post_hid_keycode(src, 48, 0);
-                continue;
-            }
-            NSUInteger len = 1;
-            if (CFStringIsSurrogateHighCharacter(ch) && i + 1 < text.length) {
-                len = 2;
-            }
-            UniChar buf[2];
-            buf[0] = ch;
-            if (len == 2) buf[1] = [text characterAtIndex:i + 1];
-            CGEventRef kd = CGEventCreateKeyboardEvent(src, 0, true);
-            CGEventRef ku = CGEventCreateKeyboardEvent(src, 0, false);
-            if (kd) {
-                CGEventKeyboardSetUnicodeString(kd, (UniCharCount)len, buf);
-                CGEventPost(kCGHIDEventTap, kd);
-                CFRelease(kd);
-            }
-            if (ku) {
-                CGEventKeyboardSetUnicodeString(ku, (UniCharCount)len, buf);
-                CGEventPost(kCGHIDEventTap, ku);
-                CFRelease(ku);
-            }
-            usleep(6000);
-            if (len == 2) i++;
-        }
-        if (press_enter) {
-            usleep(25000);
-            post_hid_keycode(src, 36, 0);
-        }
-        CFRelease(src);
-        usleep(40000);
-        copy_cstr(press_enter ? @"HidType+Enter" : @"HidType", channel_buf, channel_cap);
-        return 0;
-    }
-}
-
-int soteria_macos_hid_key_and_scroll(int pid,
-                                     uint32_t wid,
-                                     int is_scroll,
-                                     double x,
-                                     double y,
-                                     int dx,
-                                     int dy,
-                                     int keycode,
-                                     uint64_t cg_flags,
-                                     char *channel_buf,
-                                     int channel_cap) {
-    @autoreleasepool {
-        if (pid <= 0 || pid_is_host_ancestor((pid_t)pid)) {
-            copy_cstr(@"host_app_protected", channel_buf, channel_cap);
-            return -1;
-        }
-        CGRect wb = CGRectZero;
-        if (!get_cg_window_bounds((pid_t)pid, wid, &wb)) {
-            copy_cstr(@"target_window_gone", channel_buf, channel_cap);
-            return -1;
-        }
-        if (is_scroll && !CGRectContainsPoint(wb, CGPointMake(x, y))) {
-            copy_cstr(@"point_outside_target_window", channel_buf, channel_cap);
-            return -1;
-        }
-        // Refuse global OS app/desktop switchers and quit shortcuts.
-        if (!is_scroll && (cg_flags & kCGEventFlagMaskCommand) &&
-            (keycode == 48 || keycode == 49 || keycode == 12)) {
-            copy_cstr(@"global_os_shortcut_blocked", channel_buf, channel_cap);
-            return -1;
-        }
-        if (!activate_target_app_for_hid((pid_t)pid)) {
-            copy_cstr(@"target_app_unavailable", channel_buf, channel_cap);
-            return -1;
-        }
-        if (!is_scroll && focused_field_is_secure((pid_t)pid)) {
-            copy_cstr(@"secure_field_excluded", channel_buf, channel_cap);
-            return -1;
-        }
-        CGEventSourceRef src = CGEventSourceCreate(kCGEventSourceStateHIDSystemState);
-        if (!src) {
-            copy_cstr(@"cgevent_source_failed", channel_buf, channel_cap);
-            return -1;
-        }
-        if (is_scroll) {
-            move_cursor_smooth(src, CGPointMake(x, y));
-            CGEventRef sc = CGEventCreateScrollWheelEvent2(src, kCGScrollEventUnitLine, 2, dy, dx, 0);
-            if (sc) {
-                CGEventPost(kCGHIDEventTap, sc);
-                CFRelease(sc);
-            }
-            CFRelease(src);
-            usleep(30000);
-            copy_cstr(@"HidScroll", channel_buf, channel_cap);
-            return 0;
-        }
-        post_hid_keycode(src, (CGKeyCode)keycode, (CGEventFlags)cg_flags);
-        CFRelease(src);
-        usleep(40000);
-        copy_cstr(@"HidKey", channel_buf, channel_cap);
-        return 0;
-    }
-}
-
-// ── Live Non-Activating HUD + Independent Quintic Ghost Cursor (--cu-hud) ───
+static const CGFloat kGhostPanelW = 132.0;
+static const CGFloat kGhostPanelH = 56.0;
+static const CGFloat kGhostTipX = 12.0;
+static const CGFloat kGhostTipTopY = 12.0; // AppKit y = kGhostPanelH - kGhostTipTopY = 44.0
 
 @interface SoteriaGhostCursorView : NSView
 @property (nonatomic, assign) BOOL clickPulse;
+@property (nonatomic, assign) double pulseProgress; // 0..1 expanding ripple
+@property (nonatomic, assign) BOOL typing;
 @end
 
 @implementation SoteriaGhostCursorView
 - (void)drawRect:(NSRect)dirtyRect {
     [[NSColor clearColor] setFill];
     NSRectFill(self.bounds);
-    NSRect ring = NSInsetRect(self.bounds, 5.0, 5.0);
-    NSBezierPath *outer = [NSBezierPath bezierPathWithOvalInRect:ring];
-    [[NSColor colorWithSRGBRed:0.15 green:0.85 blue:0.95 alpha:self.clickPulse ? 0.95 : 0.72] setStroke];
-    outer.lineWidth = self.clickPulse ? 3.5 : 2.2;
-    [outer stroke];
 
-    NSRect dot = NSInsetRect(self.bounds, 12.0, 12.0);
-    NSBezierPath *inner = [NSBezierPath bezierPathWithOvalInRect:dot];
-    [[NSColor colorWithSRGBRed:0.20 green:0.95 blue:0.88 alpha:0.95] setFill];
-    [inner fill];
+    CGFloat tipX = kGhostTipX;
+    CGFloat tipY = kGhostPanelH - kGhostTipTopY; // 44.0
+
+    // 1. Expanding click ripple centered at arrow tip
+    if (self.clickPulse) {
+        double t = MAX(0.0, MIN(1.0, self.pulseProgress));
+        double ease = 1.0 - pow(1.0 - t, 3.0);
+        CGFloat r = 4.0 + 13.0 * ease;
+        CGFloat alpha = (1.0 - t) * 0.85;
+        NSBezierPath *ripple = [NSBezierPath bezierPathWithOvalInRect:NSMakeRect(tipX - r, tipY - r, r * 2.0, r * 2.0)];
+        [[NSColor colorWithSRGBRed:0.15 green:0.95 blue:0.88 alpha:alpha] setStroke];
+        ripple.lineWidth = 2.0;
+        [ripple stroke];
+
+        NSBezierPath *core = [NSBezierPath bezierPathWithOvalInRect:NSMakeRect(tipX - 3.5, tipY - 3.5, 7.0, 7.0)];
+        [[NSColor colorWithSRGBRed:0.25 green:0.98 blue:0.92 alpha:alpha * 0.55] setFill];
+        [core fill];
+    }
+
+    // 2. Sculpted Soteria pointer arrow (sharp tip anchored at (tipX, tipY))
+    NSBezierPath *arrow = [NSBezierPath bezierPath];
+    [arrow moveToPoint:NSMakePoint(tipX, tipY)];
+    [arrow lineToPoint:NSMakePoint(tipX + 2.0, tipY - 21.0)];
+    [arrow lineToPoint:NSMakePoint(tipX + 7.2, tipY - 15.8)];
+    [arrow lineToPoint:NSMakePoint(tipX + 14.8, tipY - 15.2)];
+    [arrow closePath];
+    arrow.lineJoinStyle = NSLineJoinStyleRound;
+
+    // Soft shadow for visibility on both light & dark UIs
+    [NSGraphicsContext saveGraphicsState];
+    NSShadow *shadow = [[NSShadow alloc] init];
+    shadow.shadowColor = [NSColor colorWithSRGBRed:0.0 green:0.0 blue:0.0 alpha:0.42];
+    shadow.shadowOffset = NSMakeSize(0.0, -1.5);
+    shadow.shadowBlurRadius = 4.0;
+    [shadow set];
+
+    [[NSColor colorWithSRGBRed:0.05 green:0.09 blue:0.12 alpha:0.95] setFill];
+    [arrow fill];
+    [NSGraphicsContext restoreGraphicsState];
+
+    NSGradient *rim = [[NSGradient alloc] initWithStartingColor:[NSColor colorWithSRGBRed:0.18 green:0.96 blue:0.88 alpha:1.0]
+                                                    endingColor:[NSColor colorWithSRGBRed:0.08 green:0.70 blue:0.88 alpha:1.0]];
+    CGContextRef ctx = [[NSGraphicsContext currentContext] CGContext];
+    if (ctx) {
+        [NSGraphicsContext saveGraphicsState];
+        CGPathRef stroked = CGPathCreateCopyByStrokingPath(arrow.CGPath, NULL, 1.8, kCGLineCapRound, kCGLineJoinRound, 4.0);
+        if (stroked) {
+            NSBezierPath *strokePath = [NSBezierPath bezierPathWithCGPath:stroked];
+            CGPathRelease(stroked);
+            [rim drawInBezierPath:strokePath angle:-45.0];
+        } else {
+            [[NSColor colorWithSRGBRed:0.18 green:0.95 blue:0.89 alpha:0.98] setStroke];
+            arrow.lineWidth = 1.8;
+            [arrow stroke];
+        }
+        [NSGraphicsContext restoreGraphicsState];
+    }
+
+    // Tiny luminous tip dot
+    NSBezierPath *tipDot = [NSBezierPath bezierPathWithOvalInRect:NSMakeRect(tipX - 1.5, tipY - 1.5, 3.0, 3.0)];
+    [[NSColor colorWithSRGBRed:0.65 green:1.0 blue:0.97 alpha:0.98] setFill];
+    [tipDot fill];
+
+    // 3. Compact "Soteria" / "Typing…" badge pill trailing bottom-right
+    NSString *label = self.typing ? @"Typing…" : @"Soteria";
+    NSDictionary *attrs = @{
+        NSFontAttributeName: [NSFont systemFontOfSize:10.5 weight:NSFontWeightSemibold],
+        NSForegroundColorAttributeName: [NSColor colorWithSRGBRed:0.92 green:0.98 blue:0.99 alpha:0.98]
+    };
+    NSSize ts = [label sizeWithAttributes:attrs];
+    CGFloat dotSpace = 11.0;
+    CGFloat pillW = MIN(kGhostPanelW - 26.0, ts.width + dotSpace + 14.0);
+    CGFloat pillH = 19.0;
+    NSRect pillRect = NSMakeRect(tipX + 12.0, tipY - 34.0, pillW, pillH);
+
+    [NSGraphicsContext saveGraphicsState];
+    NSShadow *pillShadow = [[NSShadow alloc] init];
+    pillShadow.shadowColor = [NSColor colorWithSRGBRed:0.0 green:0.0 blue:0.0 alpha:0.35];
+    pillShadow.shadowOffset = NSMakeSize(0.0, -1.0);
+    pillShadow.shadowBlurRadius = 3.5;
+    [pillShadow set];
+
+    NSBezierPath *pill = [NSBezierPath bezierPathWithRoundedRect:pillRect xRadius:pillH / 2.0 yRadius:pillH / 2.0];
+    [[NSColor colorWithSRGBRed:0.06 green:0.10 blue:0.14 alpha:0.90] setFill];
+    [pill fill];
+    [NSGraphicsContext restoreGraphicsState];
+
+    [[NSColor colorWithSRGBRed:0.16 green:0.88 blue:0.92 alpha:0.75] setStroke];
+    pill.lineWidth = 1.0;
+    [pill stroke];
+
+    // Status dot inside pill
+    NSRect statusDot = NSMakeRect(NSMinX(pillRect) + 7.0, NSMinY(pillRect) + (pillH - 5.5) / 2.0, 5.5, 5.5);
+    NSColor *dotColor = self.typing
+        ? [NSColor colorWithSRGBRed:0.35 green:0.98 blue:0.72 alpha:1.0]
+        : [NSColor colorWithSRGBRed:0.18 green:0.92 blue:0.95 alpha:1.0];
+    [dotColor setFill];
+    [[NSBezierPath bezierPathWithOvalInRect:statusDot] fill];
+
+    [label drawAtPoint:NSMakePoint(NSMinX(pillRect) + 16.5, NSMinY(pillRect) + (pillH - ts.height) / 2.0 + 0.5)
+        withAttributes:attrs];
 }
 @end
 
@@ -1813,7 +1614,7 @@ static void cu_reply(NSNumber *rid,id result) {
     [glass addSubview:self.detailLabel];
     self.pillPanel.contentView = glass;
 
-    self.ghostPanel = [[NSPanel alloc] initWithContentRect:NSMakeRect(0, 0, 34, 34)
+    self.ghostPanel = [[NSPanel alloc] initWithContentRect:NSMakeRect(0, 0, kGhostPanelW, kGhostPanelH)
                                                  styleMask:NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel
                                                    backing:NSBackingStoreBuffered
                                                      defer:NO];
@@ -1823,7 +1624,7 @@ static void cu_reply(NSNumber *rid,id result) {
     self.ghostPanel.hasShadow = NO;
     self.ghostPanel.level = NSStatusWindowLevel;
     self.ghostPanel.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces | NSWindowCollectionBehaviorFullScreenAuxiliary | NSWindowCollectionBehaviorIgnoresCycle;
-    self.ghostView = [[SoteriaGhostCursorView alloc] initWithFrame:NSMakeRect(0, 0, 34, 34)];
+    self.ghostView = [[SoteriaGhostCursorView alloc] initWithFrame:NSMakeRect(0, 0, kGhostPanelW, kGhostPanelH)];
     self.ghostPanel.contentView = self.ghostView;
 
     self.timer = [NSTimer scheduledTimerWithTimeInterval:(1.0 / 60.0)
@@ -1934,10 +1735,26 @@ static void cu_reply(NSNumber *rid,id result) {
     double cy = self.ghostStart.y + (self.ghostTarget.y - self.ghostStart.y) * eased;
     NSScreen *main = NSScreen.screens.firstObject;
     double sh = main ? main.frame.size.height : 900.0;
-    [self.ghostPanel setFrameOrigin:NSMakePoint(cx - 17.0, (sh - cy) - 17.0)];
-    if (elapsed > self.motionDuration + 0.35 && self.ghostView.clickPulse) {
-        self.ghostView.clickPulse = NO;
+    [self.ghostPanel setFrameOrigin:NSMakePoint(cx - kGhostTipX, (sh - cy) - (kGhostPanelH - kGhostTipTopY))];
+    if (self.ghostView.clickPulse) {
+        double rippleElapsed = MAX(0.0, elapsed - self.motionDuration * 0.65);
+        double rp = MIN(1.0, rippleElapsed / 0.42);
+        self.ghostView.pulseProgress = rp;
+        if (rp >= 1.0) {
+            self.ghostView.clickPulse = NO;
+            self.ghostView.pulseProgress = 0.0;
+        }
         [self.ghostView setNeedsDisplay:YES];
+    }
+    if (elapsed > self.motionDuration + 2.4) {
+        double fade = MAX(0.0, 1.0 - (elapsed - (self.motionDuration + 2.4)) / 0.45);
+        self.ghostPanel.alphaValue = fade;
+        if (fade <= 0.0) {
+            [self.ghostPanel orderOut:nil];
+            self.ghostPanel.alphaValue = 1.0;
+        }
+    } else {
+        self.ghostPanel.alphaValue = 1.0;
     }
 }
 
@@ -1999,6 +1816,10 @@ static void cu_reply(NSNumber *rid,id result) {
         double dist = hypot(self.ghostTarget.x - self.ghostStart.x, self.ghostTarget.y - self.ghostStart.y);
         self.motionDuration = MIN(0.45, MAX(0.18, dist / 1200.0 + 0.14));
         self.ghostView.clickPulse = [cmd[@"click_pulse"] boolValue];
+        self.ghostView.pulseProgress = 0.0;
+        self.ghostView.typing = [cmd[@"typing"] boolValue] ||
+                                [detail.lowercaseString hasPrefix:@"type"];
+        self.ghostPanel.alphaValue = 1.0;
         [self.ghostView setNeedsDisplay:YES];
         [self.ghostPanel orderFrontRegardless];
     }

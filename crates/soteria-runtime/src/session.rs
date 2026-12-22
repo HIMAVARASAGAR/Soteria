@@ -1023,7 +1023,7 @@ impl RuntimeSession {
         });
         specs.push(ProviderToolSpec {
             name: "ComputerUse".into(),
-            description: "Inspect or control one approved application window with Agent-S3. Window pixels and extracted text may be sent to the configured vision provider. Host input (visible mouse cursor & real keyboard) is enabled only when the app's bundle ID was opted in via --control-app <bundle_id>; otherwise observation is read-only. Use the exact app name (e.g. 'Brave Browser', 'Google Chrome', 'Safari') or 'agent-browser'.".into(),
+            description: "Inspect or control one approved application window with Agent-S3. Window pixels and extracted text may be sent to the configured vision provider. Background target-scoped input (independent floating Soteria cursor & PID-scoped events, without moving your mouse or stealing focus) is enabled only when the app's bundle ID was opted in via --control-app <bundle_id>; otherwise observation is read-only. Use the exact app name (e.g. 'Brave Browser', 'Google Chrome', 'Safari') or 'agent-browser'.".into(),
             parameters: serde_json::json!({
                 "type": "object",
                 "properties": {

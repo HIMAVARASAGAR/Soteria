@@ -80,9 +80,26 @@ impl Native {
             return Err("Control interrupted before cursor dispatch.".into());
         }
         self.validate()?;
+        if let Some((abs_x, abs_y)) = target_point_from_request(&self.window, &request) {
+            let op = request["action"].as_str().unwrap_or("action");
+            let detail = match op {
+                "type" => "Type text",
+                "click" => "Click",
+                "scroll" => "Scroll",
+                _ => op,
+            };
+            preview.point_xy(
+                abs_x - self.window.x,
+                abs_y - self.window.y,
+                self.window.width,
+                self.window.height,
+                op,
+                detail,
+            );
+        }
         let win = self.window.clone();
         let req = request;
-        tokio::task::spawn_blocking(move || dispatch_hid(&win, &req))
+        tokio::task::spawn_blocking(move || dispatch_background(&win, &req))
             .await
             .map_err(|e| e.to_string())?
     }
@@ -110,14 +127,14 @@ fn target_point_from_request(window: &TargetWindowInfo, request: &Value) -> Opti
     None
 }
 
-fn dispatch_hid(window: &TargetWindowInfo, request: &Value) -> Result<Value, String> {
+fn dispatch_background(window: &TargetWindowInfo, request: &Value) -> Result<Value, String> {
     use soteria_agent_s::macos_native;
     let action = request["action"].as_str().unwrap_or("");
     match action {
         "click" => {
             let (x, y) = target_point_from_request(window, request)
-                .ok_or("Missing coordinates for cursor click")?;
-            let out = macos_native::hid_click(window.pid, window.window_id, x, y, 1, 0, 0)?;
+                .ok_or("Missing coordinates for background click")?;
+            let out = macos_native::click(window.pid, window.window_id, x, y, 1, 0, 0, true)?;
             Ok(json!({"dispatched": true, "channel": out.channel}))
         }
         "type" => {
@@ -125,14 +142,8 @@ fn dispatch_hid(window: &TargetWindowInfo, request: &Value) -> Result<Value, Str
             let xy = target_point_from_request(window, request);
             let overwrite = request["overwrite"].as_bool().unwrap_or(true);
             let enter = request["enter"].as_bool().unwrap_or(false);
-            let out = macos_native::hid_type_text(
-                window.pid,
-                window.window_id,
-                xy,
-                text,
-                overwrite,
-                enter,
-            )?;
+            let out =
+                macos_native::type_text(window.pid, window.window_id, xy, text, overwrite, enter)?;
             Ok(json!({"dispatched": true, "channel": out.channel}))
         }
         "press" => {
@@ -143,7 +154,7 @@ fn dispatch_hid(window: &TargetWindowInfo, request: &Value) -> Result<Value, Str
                 .collect();
             let (kc, flags) = macos_native::macos_keycode_and_flags(&keys)
                 .ok_or_else(|| format!("Unsupported key `{raw_key}`"))?;
-            let out = macos_native::hid_key_or_scroll(
+            let out = macos_native::key_or_scroll(
                 window.pid,
                 window.window_id,
                 false,
@@ -166,20 +177,11 @@ fn dispatch_hid(window: &TargetWindowInfo, request: &Value) -> Result<Value, Str
             } else {
                 -6
             };
-            let out = macos_native::hid_key_or_scroll(
-                window.pid,
-                window.window_id,
-                true,
-                x,
-                y,
-                0,
-                dy,
-                0,
-                0,
-            )?;
+            let out =
+                macos_native::key_or_scroll(window.pid, window.window_id, true, x, y, 0, dy, 0, 0)?;
             Ok(json!({"dispatched": true, "channel": out.channel}))
         }
-        _ => Err(format!("Unsupported cursor action `{action}`")),
+        _ => Err(format!("Unsupported background action `{action}`")),
     }
 }
 

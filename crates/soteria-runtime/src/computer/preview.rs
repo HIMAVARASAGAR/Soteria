@@ -163,8 +163,25 @@ impl Preview {
         let [x, y, w, h] = el.rect;
         let x = x as f64 + w as f64 / 2.;
         let y = y as f64 + h as f64 / 2.;
-        let mut update = json!({"type":"show","title":"Soteria · ComputerUse","detail":format!("{op} · {}",el.role),
-            "norm_x":x/f64::from(state.width.max(1)),"norm_y":y/f64::from(state.height.max(1)),"click_pulse":op=="click"});
+        self.point_xy(
+            x,
+            y,
+            f64::from(state.width.max(1)),
+            f64::from(state.height.max(1)),
+            op,
+            &format!("{op} · {}", el.role),
+        );
+    }
+    pub fn point_xy(&self, x: f64, y: f64, width: f64, height: f64, op: &str, detail: &str) {
+        let mut update = json!({
+            "type": "show",
+            "title": "Soteria · ComputerUse",
+            "detail": detail,
+            "norm_x": x / width.max(1.0),
+            "norm_y": y / height.max(1.0),
+            "click_pulse": op == "click",
+            "typing": op == "type",
+        });
         if let Some((dx, dy)) = self.offset {
             update["cursor_x"] = (x + dx).into();
             update["cursor_y"] = (y + dy).into();
