@@ -899,7 +899,7 @@ private struct MainConversationPane: View {
                                     let prevWasAssistant = state.messages.last?.role == "assistant"
                                     StreamingTurnView(
                                         text: state.streamingAssistantText,
-                                        tools: state.liveTools,
+                                        timeline: state.liveTimeline,
                                         visualBlocks: state.liveVisualBlocks,
                                         runtimeInspection: state.liveRuntimeInspection
                                     )
@@ -1197,9 +1197,9 @@ private struct MessageRow: View {
                     }
                 }
 
-                if !msg.toolSteps.isEmpty || !msg.statusNotes.isEmpty {
-                    TurnActivityCard(
-                        tools: msg.toolSteps,
+                if !msg.timeline.isEmpty || !msg.statusNotes.isEmpty {
+                    ResponseTimelineView(
+                        entries: msg.timeline,
                         statusNotes: msg.statusNotes,
                         durationMs: msg.durationMs,
                         liveStreaming: false
@@ -1241,7 +1241,7 @@ private struct MessageRow: View {
 private struct StreamingTurnView: View {
     @EnvironmentObject var state: AppState
     let text: String
-    let tools: [ToolActivity]
+    let timeline: [TimelineEntry]
     let visualBlocks: [VisualBlock]
     let runtimeInspection: RuntimeInspectionSnapshotModel?
 
@@ -1256,9 +1256,9 @@ private struct StreamingTurnView: View {
                     .foregroundStyle(SoteriaTheme.textPrimary)
             }
 
-            if !tools.isEmpty {
-                TurnActivityCard(
-                    tools: tools,
+            if !timeline.isEmpty {
+                ResponseTimelineView(
+                    entries: timeline,
                     statusNotes: [],
                     durationMs: nil,
                     liveStreaming: true
@@ -1269,7 +1269,7 @@ private struct StreamingTurnView: View {
                 RuntimeStatusView(snapshot: runtimeInspection, onRefresh: nil)
             }
 
-            if text.isEmpty && visualBlocks.isEmpty && runtimeInspection == nil && tools.isEmpty {
+            if text.isEmpty && visualBlocks.isEmpty && runtimeInspection == nil && timeline.isEmpty {
                 HStack(spacing: 6) {
                     ProgressView().controlSize(.small)
                     Text("Thinking...")

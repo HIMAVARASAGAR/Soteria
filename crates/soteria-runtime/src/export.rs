@@ -425,9 +425,15 @@ fn render_markdown_export(doc: &ExportDocument) -> String {
                         writeln!(out).unwrap();
                     }
                     "thinking" => {
+                        let body = serde_json::from_str::<serde_json::Value>(&entry.content)
+                            .ok()
+                            .and_then(|v| {
+                                v.get("text").and_then(|t| t.as_str()).map(str::to_string)
+                            })
+                            .unwrap_or_else(|| entry.content.clone());
                         writeln!(out, "### Reasoning ({})", entry.timestamp).unwrap();
                         writeln!(out).unwrap();
-                        writeln!(out, "```text\n{}\n```", entry.content).unwrap();
+                        writeln!(out, "```text\n{}\n```", body).unwrap();
                         writeln!(out).unwrap();
                     }
                     "tool" => {

@@ -987,7 +987,7 @@ public struct WingmanOnScreenReplyCard: View {
         }
         let sample = cleanedText.replacingOccurrences(of: "\n", with: " ") as NSString
         let singleLine = sample.size(withAttributes: [.font: NSFont.systemFont(ofSize: 16, weight: .regular)]).width
-        return min(492, max(268, ceil(min(singleLine + 52, 492))))
+        return min(492, max(96, ceil(min(singleLine + 48, 492))))
     }
 
     public var body: some View {
@@ -1037,7 +1037,7 @@ public struct WingmanOnScreenReplyCard: View {
                         lineWidth: 1.0
                     )
             )
-            .shadow(color: Color.black.opacity(0.22), radius: 20, x: 0, y: 8)
+            .shadow(color: Color.black.opacity(0.14), radius: 11, x: 0, y: 4)
 
             // Hover-only subtle floating Copy / Dismiss controls (zero permanent header clutter!)
             if hoveringCard {
@@ -1146,11 +1146,12 @@ public final class DesktopOverlayEngine: ObservableObject {
     private var keystrokeHideTask: Task<Void, Never>?
     private var replyPanel: NSPanel?
     private var replyAutoDismissTask: Task<Void, Never>?
-    private static let replyPanelShadowInset: CGFloat = 18.0
+    private static let replyPanelShadowInset: CGFloat = 26.0
     private var savedWingmanOrigin: NSPoint?
     private var userDraggedWingmanPanel: Bool = false
     private var pendingWingmanResize: Bool = false
     private var pendingWingmanFocusInput: Bool = false
+    private var wingmanMeasureSize: (() -> NSSize)?
 
     private var motionTimer: Timer?
     private var annotationTimer: Timer?
@@ -1341,6 +1342,7 @@ public final class DesktopOverlayEngine: ObservableObject {
         currentReplyAnchorTargetRect = nil
         savedWingmanOrigin = nil
         userDraggedWingmanPanel = false
+        wingmanMeasureSize = nil
         currentCursorPt = .zero
         targetPt = .zero
     }
@@ -1352,13 +1354,16 @@ public final class DesktopOverlayEngine: ObservableObject {
             return
         }
 
-        let hosting = NSHostingView(rootView: rootView)
-        hosting.sizingOptions = []
+        let controller = NSHostingController(rootView: rootView)
+        controller.sizingOptions = []
+        let hosting = controller.view
         hosting.wantsLayer = true
         hosting.layer?.backgroundColor = CGColor.clear
-        hosting.layoutSubtreeIfNeeded()
-        let fitting = hosting.fittingSize
-        let size = NSSize(width: max(76, fitting.width), height: max(72, fitting.height))
+        wingmanMeasureSize = {
+            controller.sizeThatFits(in: CGSize(width: 680, height: 640))
+        }
+        let measured = controller.sizeThatFits(in: CGSize(width: 680, height: 640))
+        let size = NSSize(width: max(76, ceil(measured.width)), height: max(72, ceil(measured.height)))
         hosting.frame = NSRect(origin: .zero, size: size)
         hosting.autoresizingMask = [.width, .height]
 
@@ -1401,11 +1406,10 @@ public final class DesktopOverlayEngine: ObservableObject {
     }
 
     private func performResizeWingmanPanelToFit(focusInput: Bool) {
-        guard wingmanSessionActive, let panel = wingmanPanel, let contentView = panel.contentView else { return }
-        contentView.layoutSubtreeIfNeeded()
+        guard wingmanSessionActive, let panel = wingmanPanel, panel.contentView != nil else { return }
         let oldFrame = panel.frame
-        let fitting = contentView.fittingSize
-        let size = NSSize(width: max(76, fitting.width), height: max(72, fitting.height))
+        let measured = wingmanMeasureSize?() ?? panel.contentView?.fittingSize ?? .zero
+        let size = NSSize(width: max(76, ceil(measured.width)), height: max(72, ceil(measured.height)))
         if panel.isVisible {
             let screen = NSScreen.main ?? NSScreen.screens.first
             let visibleFrame = screen?.visibleFrame ?? NSRect(x: 0, y: 60, width: 1440, height: 840)
@@ -1470,12 +1474,13 @@ public final class DesktopOverlayEngine: ObservableObject {
         )
         .frame(width: slotWidth, alignment: .trailing)
 
-        let hosting = NSHostingView(rootView: view)
-        hosting.sizingOptions = []
+        let controller = NSHostingController(rootView: view)
+        controller.sizingOptions = []
+        let hosting = controller.view
         hosting.wantsLayer = true
         hosting.layer?.backgroundColor = CGColor.clear
-        hosting.layoutSubtreeIfNeeded()
-        let slotSize = NSSize(width: max(slotWidth, hosting.fittingSize.width), height: max(62, hosting.fittingSize.height))
+        let measured = controller.sizeThatFits(in: CGSize(width: slotWidth, height: 120))
+        let slotSize = NSSize(width: max(slotWidth, ceil(measured.width)), height: max(62, ceil(measured.height)))
         hosting.frame = NSRect(origin: .zero, size: slotSize)
         hosting.autoresizingMask = [.width, .height]
 
@@ -1520,10 +1525,11 @@ public final class DesktopOverlayEngine: ObservableObject {
 
         keystrokeHideTask?.cancel()
         let badge = WingmanKeystrokeBadgeView(label: trimmed)
-        let hosting = NSHostingView(rootView: badge)
-        hosting.sizingOptions = []
-        hosting.layoutSubtreeIfNeeded()
-        let size = NSSize(width: max(76, hosting.fittingSize.width), height: max(30, hosting.fittingSize.height))
+        let controller = NSHostingController(rootView: badge)
+        controller.sizingOptions = []
+        let hosting = controller.view
+        let measured = controller.sizeThatFits(in: CGSize(width: 240, height: 60))
+        let size = NSSize(width: max(76, ceil(measured.width)), height: max(30, ceil(measured.height)))
         hosting.frame = NSRect(origin: .zero, size: size)
         hosting.autoresizingMask = [.width, .height]
 
@@ -1631,19 +1637,19 @@ public final class DesktopOverlayEngine: ObservableObject {
         .padding(inset)
         .preferredColorScheme(.light)
 
-        let hosting = NSHostingView(rootView: card)
-        hosting.sizingOptions = []
+        let controller = NSHostingController(rootView: card)
+        controller.sizingOptions = []
+        let hosting = controller.view
         hosting.wantsLayer = true
         hosting.layer?.backgroundColor = CGColor.clear
-        hosting.layoutSubtreeIfNeeded()
-        let fitting = hosting.fittingSize
         let preferredWidth = WingmanOnScreenReplyCard.preferredBubbleWidth(
             for: cleaned,
             activeAction: nil
         ) + inset * 2.0
+        let measured = controller.sizeThatFits(in: CGSize(width: preferredWidth, height: 420))
         let size = NSSize(
-            width: max(preferredWidth, fitting.width),
-            height: max(44 + inset * 2.0, fitting.height)
+            width: max(preferredWidth, ceil(measured.width)),
+            height: max(44 + inset * 2.0, ceil(measured.height))
         )
         hosting.frame = NSRect(origin: .zero, size: size)
         hosting.autoresizingMask = [.width, .height]

@@ -10,12 +10,12 @@ use crate::plugins::PluginManager;
 use crate::scheduler::{ExecutionScheduler, SchedulerConfig, SchedulerDiagnostics};
 use crate::skills::{ActiveSkillRegistry, SkillDefinition, discover_skills_in_dir};
 use crate::tasks::TaskStore;
-use crate::tools::ToolRegistry;
+use crate::tools::{ToolFileDiff, ToolRegistry};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use soteria_core::events::{
     ExecutionPhase, RuntimeEvent, RuntimeSessionDiagnostics, RuntimeSessionStatus, SemanticEvent,
-    StreamDeltaKind, TurnOutcome,
+    StreamDeltaKind, ToolDiffStats, ToolTimelineKind, ToolTimelineStatus, TurnOutcome,
 };
 use soteria_core::ui_protocol::{
     UI_PROTOCOL_VERSION, UiBlock, UiComponentKind, UiStreamEvent, validate_ui_block,
@@ -23,7 +23,7 @@ use soteria_core::ui_protocol::{
 use soteria_core::workbench::{ApprovalChoice, ExecutionTier, FileChangeRecord, WorkbenchState};
 use soteria_providers::{
     ProviderAdapter, ProviderChatRequest, ProviderError, ProviderMessage, ProviderToolSpec,
-    StreamChunk, TokenUsage,
+    StreamChunk, ThinkTagFilter, TokenUsage,
 };
 use soteria_security::approval::build_structured_approval_request;
 use soteria_security::trust::{PermissionMode, ToolAuthorization, TrustMode, WorkspaceTrustPolicy};
@@ -506,49 +506,165 @@ struct ProviderStep {
     reasoning: String,
     calls: Vec<soteria_providers::ToolCallItem>,
     usage: Option<TokenUsage>,
+    think_filter: ThinkTagFilter,
+    active_thought_id: Option<String>,
+    active_thought_started: Option<std::time::Instant>,
+    active_thought_text: String,
+    thought_segments: Vec<(String, u64)>,
 }
 
 impl ProviderStep {
+    fn emit_thinking(&mut self, session: &RuntimeSession, turn_id: &str, text: String) {
+        if text.is_empty() {
+            return;
+        }
+        let thought_id = match &self.active_thought_id {
+            Some(id) => id.clone(),
+            None => {
+                let id = format!("thought-{}", Uuid::new_v4());
+                self.active_thought_id = Some(id.clone());
+                self.active_thought_started = Some(std::time::Instant::now());
+                self.active_thought_text.clear();
+                let _ = session.events_tx.send(RuntimeEvent::ThoughtStarted {
+                    session_id: session.session_id.clone(),
+                    turn_id: turn_id.into(),
+                    thought_id: id.clone(),
+                });
+                id
+            }
+        };
+        self.reasoning.push_str(&text);
+        self.active_thought_text.push_str(&text);
+        if self.phase.is_none() {
+            self.phase = Some(ExecutionPhase::Reasoning);
+            session.set_phase(ExecutionPhase::Reasoning, None);
+        }
+        let _ = session.events_tx.send(RuntimeEvent::ThoughtDelta {
+            session_id: session.session_id.clone(),
+            turn_id: turn_id.into(),
+            thought_id,
+            delta: text.clone(),
+        });
+        let _ = session.events_tx.send(RuntimeEvent::StreamDelta {
+            session_id: session.session_id.clone(),
+            turn_id: turn_id.into(),
+            delta_type: StreamDeltaKind::Thinking,
+            delta: text,
+        });
+    }
+
+    fn finish_active_thought(&mut self, session: &RuntimeSession, turn_id: &str) {
+        if let Some(thought_id) = self.active_thought_id.take() {
+            let duration_ms = self
+                .active_thought_started
+                .take()
+                .map(|t| t.elapsed().as_millis() as u64)
+                .unwrap_or(0);
+            let seg_text = std::mem::take(&mut self.active_thought_text);
+            if !seg_text.trim().is_empty() {
+                self.thought_segments.push((seg_text, duration_ms));
+            }
+            let _ = session.events_tx.send(RuntimeEvent::ThoughtEnded {
+                session_id: session.session_id.clone(),
+                turn_id: turn_id.into(),
+                thought_id,
+                duration_ms,
+            });
+        }
+    }
+
+    fn finish(&mut self, session: &RuntimeSession, turn_id: &str) {
+        let flushed = self.think_filter.flush();
+        if !flushed.thinking.is_empty() {
+            self.emit_thinking(session, turn_id, flushed.thinking);
+        }
+        self.finish_active_thought(session, turn_id);
+        if !flushed.visible.is_empty() {
+            self.answer.push_str(&flushed.visible);
+            if self.phase != Some(ExecutionPhase::Generation) {
+                self.phase = Some(ExecutionPhase::Generation);
+                session.set_phase(ExecutionPhase::Generation, None);
+            }
+            let _ = session.events_tx.send(RuntimeEvent::StreamDelta {
+                session_id: session.session_id.clone(),
+                turn_id: turn_id.into(),
+                delta_type: StreamDeltaKind::Text,
+                delta: flushed.visible,
+            });
+        }
+    }
+
     fn accept(&mut self, session: &RuntimeSession, turn_id: &str, event: StreamChunk) {
-        let (kind, delta, phase) = match event {
-            StreamChunk::Done { .. } => return,
+        match event {
+            StreamChunk::Done { .. } => {
+                self.finish(session, turn_id);
+            }
             StreamChunk::ToolCall(call) => {
+                self.finish_active_thought(session, turn_id);
                 self.calls.push(call);
-                return;
             }
             StreamChunk::Usage(usage) => {
                 if usage.input_tokens != 0 || usage.output_tokens != 0 {
                     session.inner.lock().expect("session mutex").last_usage = Some(usage.clone());
                     self.usage = Some(usage);
                 }
-                return;
-            }
-            StreamChunk::TextDelta(s) => {
-                self.answer.push_str(&s);
-                (StreamDeltaKind::Text, s, Some(ExecutionPhase::Generation))
             }
             StreamChunk::ThinkingDelta(s) => {
-                self.reasoning.push_str(&s);
-                (
-                    StreamDeltaKind::Thinking,
-                    s,
-                    self.phase.is_none().then_some(ExecutionPhase::Reasoning),
-                )
+                if s.is_empty() {
+                    if self.phase.is_none() {
+                        self.phase = Some(ExecutionPhase::Reasoning);
+                        session.set_phase(ExecutionPhase::Reasoning, None);
+                    }
+                    let _ = session.events_tx.send(RuntimeEvent::StreamDelta {
+                        session_id: session.session_id.clone(),
+                        turn_id: turn_id.into(),
+                        delta_type: StreamDeltaKind::Thinking,
+                        delta: s,
+                    });
+                } else {
+                    self.emit_thinking(session, turn_id, s);
+                }
             }
-            StreamChunk::ToolInputDelta { delta, .. } => (StreamDeltaKind::ToolInput, delta, None),
-        };
-        if let Some(next) = phase
-            && self.phase != Some(next)
-        {
-            self.phase = Some(next);
-            session.set_phase(next, None);
+            StreamChunk::TextDelta(s) => {
+                let filtered = self.think_filter.feed(&s);
+                if !filtered.thinking.is_empty() {
+                    self.emit_thinking(session, turn_id, filtered.thinking);
+                }
+                if !filtered.visible.is_empty() {
+                    self.finish_active_thought(session, turn_id);
+                    self.answer.push_str(&filtered.visible);
+                    if self.phase != Some(ExecutionPhase::Generation) {
+                        self.phase = Some(ExecutionPhase::Generation);
+                        session.set_phase(ExecutionPhase::Generation, None);
+                    }
+                    let _ = session.events_tx.send(RuntimeEvent::StreamDelta {
+                        session_id: session.session_id.clone(),
+                        turn_id: turn_id.into(),
+                        delta_type: StreamDeltaKind::Text,
+                        delta: filtered.visible,
+                    });
+                } else if s.is_empty() {
+                    if self.phase != Some(ExecutionPhase::Generation) {
+                        self.phase = Some(ExecutionPhase::Generation);
+                        session.set_phase(ExecutionPhase::Generation, None);
+                    }
+                    let _ = session.events_tx.send(RuntimeEvent::StreamDelta {
+                        session_id: session.session_id.clone(),
+                        turn_id: turn_id.into(),
+                        delta_type: StreamDeltaKind::Text,
+                        delta: s,
+                    });
+                }
+            }
+            StreamChunk::ToolInputDelta { delta, .. } => {
+                let _ = session.events_tx.send(RuntimeEvent::StreamDelta {
+                    session_id: session.session_id.clone(),
+                    turn_id: turn_id.into(),
+                    delta_type: StreamDeltaKind::ToolInput,
+                    delta,
+                });
+            }
         }
-        let _ = session.events_tx.send(RuntimeEvent::StreamDelta {
-            session_id: session.session_id.clone(),
-            turn_id: turn_id.into(),
-            delta_type: kind,
-            delta,
-        });
     }
 
     fn check_ids(&self, seen: &mut std::collections::HashSet<String>) -> Result<(), TurnError> {
@@ -561,6 +677,162 @@ impl ProviderStep {
         }
         Ok(())
     }
+}
+
+pub(crate) fn classify_tool_timeline_kind(tool_name: &str) -> ToolTimelineKind {
+    match tool_name {
+        "Read" | "ListDir" | "LS" => ToolTimelineKind::Read,
+        "Grep" | "Glob" | "Find" | "Search" => ToolTimelineKind::Search,
+        "Edit" | "ApplyPatch" | "Write" | "NotebookEdit" => ToolTimelineKind::Edit,
+        "Bash" | "Shell" => ToolTimelineKind::Command,
+        "WebSearch" | "WebFetch" => ToolTimelineKind::Web,
+        _ => ToolTimelineKind::Other,
+    }
+}
+
+fn path_basename(raw: &str) -> String {
+    std::path::Path::new(raw.trim())
+        .file_name()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(raw.trim())
+        .to_string()
+}
+
+pub(crate) fn build_tool_timeline_summary(
+    tool_name: &str,
+    args: &serde_json::Value,
+    fallback: Option<&str>,
+) -> String {
+    match tool_name {
+        "Read" => {
+            if let Some(path) = args
+                .get("file_path")
+                .or_else(|| args.get("path"))
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+            {
+                let base = path_basename(path);
+                let start = args
+                    .get("offset")
+                    .or_else(|| args.get("start_line"))
+                    .and_then(|v| v.as_u64());
+                let limit = args.get("limit").and_then(|v| v.as_u64());
+                let explicit_end = args.get("end_line").and_then(|v| v.as_u64());
+                if let Some(s) = start {
+                    let s1 = s.max(1);
+                    if let Some(e) =
+                        explicit_end.or_else(|| limit.map(|l| s1 + l.saturating_sub(1)))
+                    {
+                        return format!("Analyzed {base} #L{s1}-{e}");
+                    }
+                    return format!("Analyzed {base} #L{s1}");
+                }
+                if let Some(l) = limit {
+                    return format!("Analyzed {base} #L1-{l}");
+                }
+                return format!("Analyzed {base}");
+            }
+        }
+        "Edit" | "ApplyPatch" => {
+            if let Some(path) = args
+                .get("file_path")
+                .or_else(|| args.get("path"))
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+            {
+                return format!("Edited {}", path_basename(path));
+            }
+        }
+        "Write" => {
+            if let Some(path) = args
+                .get("file_path")
+                .or_else(|| args.get("path"))
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+            {
+                return format!("Created {}", path_basename(path));
+            }
+        }
+        "Grep" => {
+            if let Some(pat) = args.get("pattern").and_then(|v| v.as_str()) {
+                let short_pat: String = pat.trim().chars().take(40).collect();
+                if let Some(path) = args
+                    .get("path")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty() && *s != ".")
+                {
+                    return format!("Searched `{short_pat}` in {}", path_basename(path));
+                }
+                return format!("Searched `{short_pat}`");
+            }
+        }
+        "Glob" => {
+            if let Some(pat) = args.get("pattern").and_then(|v| v.as_str()) {
+                let short_pat: String = pat.trim().chars().take(44).collect();
+                return format!("Explored {short_pat}");
+            }
+        }
+        "Bash" | "Shell" => {
+            if let Some(cmd) = args
+                .get("command")
+                .or_else(|| args.get("cmd"))
+                .and_then(|v| v.as_str())
+            {
+                let first_line = cmd
+                    .lines()
+                    .find(|l| !l.trim().is_empty())
+                    .unwrap_or(cmd)
+                    .trim();
+                let short: String = first_line.chars().take(54).collect();
+                let suffix = if first_line.chars().count() > 54 {
+                    "…"
+                } else {
+                    ""
+                };
+                return format!("Ran {short}{suffix}");
+            }
+        }
+        "WebSearch" => {
+            if let Some(q) = args.get("query").and_then(|v| v.as_str()) {
+                let short: String = q.trim().chars().take(44).collect();
+                return format!("Searched \"{short}\"");
+            }
+        }
+        "WebFetch" => {
+            if let Some(u) = args.get("url").and_then(|v| v.as_str()) {
+                let host = u
+                    .split("://")
+                    .nth(1)
+                    .unwrap_or(u)
+                    .split('/')
+                    .next()
+                    .unwrap_or(u);
+                return format!("Fetched {host}");
+            }
+        }
+        _ => {}
+    }
+    fallback
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| tool_name.to_string())
+}
+
+fn build_tool_detail_output(
+    sanitized_output: Option<&str>,
+    file_diff: Option<&ToolFileDiff>,
+) -> Option<String> {
+    const MAX_DETAIL_BYTES: usize = 8 * 1024;
+    if let Some(diff) = file_diff
+        && !diff.unified_diff.trim().is_empty()
+    {
+        let clean = soteria_core::redaction::sanitize_terminal_text(&diff.unified_diff);
+        return Some(crate::tools::bound_tool_output(&clean, MAX_DETAIL_BYTES));
+    }
+    sanitized_output
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| crate::tools::bound_tool_output(s, MAX_DETAIL_BYTES))
 }
 
 fn terminal_state(
@@ -3519,7 +3791,7 @@ Permission mode: {} — {}\n\
         tc: &soteria_providers::ToolCallItem,
         fetched_urls: &mut HashMap<String, u64>,
         cancel: &CancellationToken,
-    ) -> Result<(String, bool, String), ProviderError> {
+    ) -> Result<(String, bool, String, Option<ToolFileDiff>), ProviderError> {
         if tool.name() == "WebFetch" {
             let req_max = tc
                 .arguments
@@ -3563,7 +3835,7 @@ Permission mode: {} — {}\n\
                     tool_name: Some("WebFetch".into()),
                     summary: Some("WebFetch deduplicated (cached in turn)".into()),
                 });
-                return Ok((msg, false, "WebFetch cached".into()));
+                return Ok((msg, false, "WebFetch cached".into(), None));
             }
             let target = tool.target_path(&tc.arguments);
             let allowed = self
@@ -3582,7 +3854,7 @@ Permission mode: {} — {}\n\
                         tool_use_id: tc.id.clone(),
                         error: msg.clone(),
                     });
-                    Ok((msg, true, "Denied by policy".into()))
+                    Ok((msg, true, "Denied by policy".into(), None))
                 }
                 Ok(()) => {
                     let res = tool.execute(&self.cwd, &tc.arguments, cancel.clone()).await;
@@ -3615,7 +3887,7 @@ Permission mode: {} — {}\n\
                             self.trust_mode(),
                         )
                         .await;
-                    Ok((res.output, res.is_error, res.summary))
+                    Ok((res.output, res.is_error, res.summary, None))
                 }
             };
         }
@@ -3637,22 +3909,23 @@ Permission mode: {} — {}\n\
                     tool_use_id: tc.id.clone(),
                     error: msg.clone(),
                 });
-                Ok((msg, true, "Denied by policy".into()))
+                Ok((msg, true, "Denied by policy".into(), None))
             }
             Ok(()) => {
                 let res = tool.execute(&self.cwd, &tc.arguments, cancel.clone()).await;
-                if res.is_error {
+                let returned_diff = if res.is_error {
                     self.emit_semantic(SemanticEvent::ToolFailed {
                         tool_use_id: tc.id.clone(),
                         error: res.summary.clone(),
                     });
+                    None
                 } else {
                     self.emit_semantic(SemanticEvent::ToolCompleted {
                         tool_use_id: tc.id.clone(),
                         tool_name: Some(tool.name().to_string()),
                         summary: Some(res.summary.clone()),
                     });
-                    if let Some(diff) = res.file_diff
+                    if let Some(ref diff) = res.file_diff
                         && let Some(p) = target
                     {
                         let rel_or_disp = p
@@ -3668,12 +3941,13 @@ Permission mode: {} — {}\n\
                                 deletions: Some(diff.deletions),
                                 tool_use_id: Some(tc.id.clone()),
                                 timestamp: Utc::now().to_rfc3339(),
-                                diff_text: Some(diff.unified_diff),
+                                diff_text: Some(diff.unified_diff.clone()),
                                 summary: Some(res.summary.clone()),
                             },
                         });
                     }
-                }
+                    res.file_diff
+                };
                 let _ = self
                     .hooks
                     .run_hooks(
@@ -3688,7 +3962,7 @@ Permission mode: {} — {}\n\
                         self.trust_mode(),
                     )
                     .await;
-                Ok((res.output, res.is_error, res.summary))
+                Ok((res.output, res.is_error, res.summary, returned_diff))
             }
         }
     }
@@ -3750,6 +4024,7 @@ Permission mode: {} — {}\n\
                 }
             }
         }
+        reply.finish(self, turn);
         Ok(reply)
     }
 
@@ -3768,7 +4043,15 @@ Permission mode: {} — {}\n\
                 Some(model),
             );
         };
-        if !step.reasoning.is_empty() {
+        if !step.thought_segments.is_empty() {
+            for (text, duration_ms) in &step.thought_segments {
+                let payload = serde_json::json!({
+                    "text": text,
+                    "duration_ms": duration_ms,
+                });
+                append("thinking", &payload.to_string(), None);
+            }
+        } else if !step.reasoning.is_empty() {
             append("thinking", &step.reasoning, None);
         }
         let usage = step
@@ -3927,11 +4210,15 @@ Permission mode: {} — {}\n\
                     return Err(ProviderError::Cancelled.into());
                 }
 
+                let tool_started_at = std::time::Instant::now();
+                let tool_kind = classify_tool_timeline_kind(&tc.name);
+                let initial_summary = build_tool_timeline_summary(&tc.name, &tc.arguments, None);
+
                 self.emit_semantic(SemanticEvent::ToolStarted {
                     tool_use_id: tc.id.clone(),
                     tool_name: tc.name.clone(),
                     execution_tier: ExecutionTier::Host,
-                    summary: None,
+                    summary: Some(initial_summary.clone()),
                 });
                 let _ = self.events_tx.send(RuntimeEvent::ToolRequested {
                     session_id: self.session_id.clone(),
@@ -3940,8 +4227,12 @@ Permission mode: {} — {}\n\
                     arguments: serde_json::to_string_pretty(&tc.arguments)
                         .ok()
                         .map(|s| soteria_core::redaction::redact_secrets(&s)),
+                    kind: Some(tool_kind),
+                    summary: Some(initial_summary.clone()),
+                    status: Some(ToolTimelineStatus::Running),
                 });
 
+                let mut captured_file_diff: Option<ToolFileDiff> = None;
                 let specs_snapshot = self.all_tool_specs();
                 let (tool_output, is_error, summary) = if let Err(validation_err) =
                     validate_tool_call_arguments(&specs_snapshot, &tc.name, &tc.arguments)
@@ -4061,17 +4352,21 @@ Permission mode: {} — {}\n\
                                     "Reused search results from this turn".into(),
                                 )
                             } else {
-                                let result = self
+                                let (out, err, sum, diff) = self
                                     .execute_registered_tool(tool, &tc, &mut fetched_urls, &cancel)
                                     .await?;
-                                if !result.1 && search_cache.len() < 16 {
-                                    search_cache.insert(key, result.clone());
+                                captured_file_diff = diff;
+                                if !err && search_cache.len() < 16 {
+                                    search_cache.insert(key, (out.clone(), err, sum.clone()));
                                 }
-                                result
+                                (out, err, sum)
                             }
                         } else {
-                            self.execute_registered_tool(tool, &tc, &mut fetched_urls, &cancel)
-                                .await?
+                            let (out, err, sum, diff) = self
+                                .execute_registered_tool(tool, &tc, &mut fetched_urls, &cancel)
+                                .await?;
+                            captured_file_diff = diff;
+                            (out, err, sum)
                         }
                     } else if tc.name.eq_ignore_ascii_case("ComputerUse") {
                         let allowed = match self
@@ -4315,19 +4610,48 @@ Permission mode: {} — {}\n\
                 if tc.name.starts_with("mcp__") {
                     tool_output = crate::tools::bound_tool_output(&tool_output, 24 * 1024);
                 }
-                let detail_output = if tool_output.trim().is_empty() {
+                let sanitized_output = if tool_output.trim().is_empty() {
                     None
                 } else {
-                    let sanitized = soteria_core::redaction::sanitize_terminal_text(&tool_output);
-                    Some(sanitized)
+                    Some(soteria_core::redaction::sanitize_terminal_text(
+                        &tool_output,
+                    ))
                 };
+                let tool_duration_ms = tool_started_at.elapsed().as_millis() as u64;
+                let diff_stats = captured_file_diff.as_ref().map(|d| ToolDiffStats {
+                    added: d.insertions as u32,
+                    removed: d.deletions as u32,
+                });
+                let timeline_summary = if is_error {
+                    if summary.trim().is_empty() {
+                        initial_summary.clone()
+                    } else {
+                        summary.clone()
+                    }
+                } else {
+                    build_tool_timeline_summary(&tc.name, &tc.arguments, Some(&summary))
+                };
+                let timeline_status = if is_error {
+                    ToolTimelineStatus::Failed
+                } else {
+                    ToolTimelineStatus::Done
+                };
+                let expandable_detail = build_tool_detail_output(
+                    sanitized_output.as_deref(),
+                    captured_file_diff.as_ref(),
+                );
 
                 let _ = self.events_tx.send(RuntimeEvent::ToolCompleted {
                     session_id: self.session_id.clone(),
                     tool_use_id: tc.id.clone(),
                     is_error,
-                    summary: Some(summary.clone()),
-                    output: detail_output,
+                    summary: Some(timeline_summary.clone()),
+                    output: sanitized_output,
+                    kind: Some(tool_kind),
+                    diff_stats,
+                    duration_ms: Some(tool_duration_ms),
+                    status: Some(timeline_status),
+                    detail_output: expandable_detail.clone(),
                 });
 
                 let tc_args = tc.arguments.clone();
@@ -4344,10 +4668,22 @@ Permission mode: {} — {}\n\
                     "tool_use_id": tc.id,
                     "tool_name": tc_name,
                     "arguments": tc_args,
-                    "summary": summary,
+                    "kind": tool_kind,
+                    "summary": timeline_summary,
+                    "status": timeline_status,
+                    "duration_ms": tool_duration_ms,
                     "is_error": is_error,
                     "output": tool_output,
                 });
+                if let Some(stats) = diff_stats {
+                    tool_record["diff_stats"] = serde_json::json!({
+                        "added": stats.added,
+                        "removed": stats.removed,
+                    });
+                }
+                if let Some(detail) = expandable_detail {
+                    tool_record["detail_output"] = serde_json::Value::String(detail);
+                }
                 if let Some(sig) = tc_sig {
                     tool_record["thought_signature"] = serde_json::Value::String(sig);
                 }
@@ -5782,7 +6118,7 @@ mod batch_regression {
             }),
             thought_signature: None,
         };
-        let (out1, err1, _) = solo
+        let (out1, err1, _, _) = solo
             .execute_registered_tool(&tool, &tc1, &mut fetched_urls, &cancel)
             .await
             .unwrap();
@@ -5800,7 +6136,7 @@ mod batch_regression {
             }),
             thought_signature: None,
         };
-        let (out2, err2, _) = solo
+        let (out2, err2, _, _) = solo
             .execute_registered_tool(&tool, &tc2, &mut fetched_urls, &cancel)
             .await
             .unwrap();
@@ -5818,7 +6154,7 @@ mod batch_regression {
             }),
             thought_signature: None,
         };
-        let (out3, err3, _) = solo
+        let (out3, err3, _, _) = solo
             .execute_registered_tool(&tool, &tc3, &mut fetched_urls, &cancel)
             .await
             .unwrap();
@@ -5836,7 +6172,7 @@ mod batch_regression {
             }),
             thought_signature: None,
         };
-        let (out4, err4, _) = solo
+        let (out4, err4, _, _) = solo
             .execute_registered_tool(&tool, &tc4, &mut fetched_urls, &cancel)
             .await
             .unwrap();
@@ -5845,5 +6181,87 @@ mod batch_regression {
 
         assert_eq!(tool.calls.load(Ordering::SeqCst), 3);
         assert_eq!(*tool.offsets.lock().unwrap(), vec![0, 12000, 0]);
+    }
+
+    #[test]
+    fn provider_step_normalizes_inline_think_tags_and_native_thinking_into_thought_events() {
+        let rt = AgentSessionRuntime::new(StorageDb::open_in_memory().unwrap());
+        let solo = rt.create_standalone_session(None).unwrap();
+        let mut rx = solo.subscribe();
+
+        let mut step = ProviderStep::default();
+        step.accept(&solo, "t1", StreamChunk::ThinkingDelta("plan ".into()));
+        step.accept(
+            &solo,
+            "t1",
+            StreamChunk::TextDelta("<think>more</think>Final answer".into()),
+        );
+        step.finish(&solo, "t1");
+
+        assert_eq!(step.reasoning, "plan more");
+        assert_eq!(step.answer, "Final answer");
+        assert_eq!(step.thought_segments.len(), 1);
+        assert_eq!(step.thought_segments[0].0, "plan more");
+
+        let mut saw_start = false;
+        let mut deltas = String::new();
+        let mut saw_end = false;
+        let mut text_out = String::new();
+        while let Ok(ev) = rx.try_recv() {
+            match ev {
+                RuntimeEvent::ThoughtStarted { .. } => saw_start = true,
+                RuntimeEvent::ThoughtDelta { delta, .. } => deltas.push_str(&delta),
+                RuntimeEvent::ThoughtEnded { .. } => saw_end = true,
+                RuntimeEvent::StreamDelta {
+                    delta_type: StreamDeltaKind::Text,
+                    delta,
+                    ..
+                } => text_out.push_str(&delta),
+                _ => {}
+            }
+        }
+        assert!(saw_start, "ThoughtStarted must be emitted");
+        assert_eq!(deltas, "plan more");
+        assert!(saw_end, "ThoughtEnded must be emitted once answer starts");
+        assert_eq!(text_out, "Final answer");
+    }
+
+    #[test]
+    fn tool_timeline_summary_and_kind_classification() {
+        assert_eq!(classify_tool_timeline_kind("Read"), ToolTimelineKind::Read);
+        assert_eq!(
+            classify_tool_timeline_kind("Grep"),
+            ToolTimelineKind::Search
+        );
+        assert_eq!(classify_tool_timeline_kind("Edit"), ToolTimelineKind::Edit);
+        assert_eq!(
+            classify_tool_timeline_kind("Bash"),
+            ToolTimelineKind::Command
+        );
+        assert_eq!(
+            classify_tool_timeline_kind("WebFetch"),
+            ToolTimelineKind::Web
+        );
+
+        assert_eq!(
+            build_tool_timeline_summary(
+                "Read",
+                &json!({"file_path": "/repo/macos/AppState.swift", "offset": 120, "limit": 141}),
+                None
+            ),
+            "Analyzed AppState.swift #L120-260"
+        );
+        assert_eq!(
+            build_tool_timeline_summary(
+                "Edit",
+                &json!({"file_path": "/repo/macos/AppState.swift"}),
+                None
+            ),
+            "Edited AppState.swift"
+        );
+        assert_eq!(
+            build_tool_timeline_summary("Bash", &json!({"command": "swift test\necho done"}), None),
+            "Ran swift test"
+        );
     }
 }

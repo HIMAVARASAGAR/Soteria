@@ -1762,8 +1762,7 @@ final class SoteriaTests: XCTestCase {
         }
 
         // Single-icon collapsed circular voice HUD (44x44 circle + tight shadow padding)
-        state.wingmanCompactOrbMode = true
-        let orbHost = NSHostingView(
+        let expandedController = NSHostingController(
             rootView: WingmanHUDView(
                 privacy: state.privacy,
                 overlay: state.overlay,
@@ -1771,9 +1770,23 @@ final class SoteriaTests: XCTestCase {
             )
             .environmentObject(state)
         )
-        orbHost.layoutSubtreeIfNeeded()
-        XCTAssertLessThanOrEqual(orbHost.fittingSize.width, 90)
-        XCTAssertLessThanOrEqual(orbHost.fittingSize.height, 90)
+        expandedController.sizingOptions = []
+        let expandedSize = expandedController.sizeThatFits(in: CGSize(width: 680, height: 640))
+        XCTAssertGreaterThanOrEqual(expandedSize.width, 330, "Full Control computer pill must measure >= 330pt even with sizingOptions = []")
+
+        state.wingmanCompactOrbMode = true
+        let orbController = NSHostingController(
+            rootView: WingmanHUDView(
+                privacy: state.privacy,
+                overlay: state.overlay,
+                screenStream: state.screenStream
+            )
+            .environmentObject(state)
+        )
+        orbController.sizingOptions = []
+        let orbSize = orbController.sizeThatFits(in: CGSize(width: 680, height: 640))
+        XCTAssertLessThanOrEqual(orbSize.width, 90)
+        XCTAssertLessThanOrEqual(orbSize.height, 90)
         state.muteAndExpandWingmanBar()
         XCTAssertFalse(state.wingmanCompactOrbMode)
 
@@ -1823,5 +1836,187 @@ final class SoteriaTests: XCTestCase {
         XCTAssertFalse(state.overlay.isOnScreenReplyVisible)
         XCTAssertEqual(state.overlay.currentOnScreenReplyText, "")
         XCTAssertFalse(state.overlay.hasAnyLiveWingmanPanel)
+    }
+
+    @MainActor
+    func testResponseTimelineLiveNotificationsAndPersistedReload() {
+        let state = AppState()
+        let sid = "timeline-test-session"
+        state.activeSession = SessionItem(
+            id: sid,
+            cwd: "/tmp",
+            workspaceRoot: "/tmp",
+            title: "Timeline Test",
+            model: nil,
+            provider: nil,
+            updatedAt: "2026-12-26T00:00:00Z"
+        )
+
+        // 1. Live thought_start -> thought_delta -> thought_end
+        state.processNotification([
+            "kind": "thought_start",
+            "session_id": sid,
+            "turn_id": "t1",
+            "thought_id": "th-1",
+        ])
+        state.processNotification([
+            "kind": "thought_delta",
+            "session_id": sid,
+            "turn_id": "t1",
+            "thought_id": "th-1",
+            "delta": "Inspecting AppState.swift",
+        ])
+        XCTAssertEqual(state.liveTimeline.count, 1)
+        if case .thought(let liveThought) = state.liveTimeline[0] {
+            XCTAssertTrue(liveThought.isStreaming)
+            XCTAssertEqual(liveThought.text, "Inspecting AppState.swift")
+        } else {
+            XCTFail("Expected live streaming thought entry")
+        }
+
+        state.processNotification([
+            "kind": "thought_end",
+            "session_id": sid,
+            "turn_id": "t1",
+            "thought_id": "th-1",
+            "duration_ms": 2400,
+        ])
+        if case .thought(let doneThought) = state.liveTimeline[0] {
+            XCTAssertFalse(doneThought.isStreaming)
+            XCTAssertEqual(doneThought.durationMs, 2400)
+        } else {
+            XCTFail("Expected completed thought entry")
+        }
+
+        // 2. Enriched tool_requested + tool_completed with kind, summary, diff_stats, duration_ms, detail_output
+        state.processNotification([
+            "type": "tool_requested",
+            "session_id": sid,
+            "tool_use_id": "tu-edit-1",
+            "tool_name": "Edit",
+            "kind": "edit",
+            "summary": "Edited AppState.swift",
+            "status": "running",
+        ])
+        state.processNotification([
+            "type": "tool_completed",
+            "session_id": sid,
+            "tool_use_id": "tu-edit-1",
+            "is_error": false,
+            "kind": "edit",
+            "summary": "Edited AppState.swift",
+            "status": "done",
+            "duration_ms": 145,
+            "diff_stats": ["added": 12, "removed": 3],
+            "detail_output": "@@ -1,3 +1,12 @@\n+new line",
+        ])
+        XCTAssertEqual(state.liveTimeline.count, 2)
+        if case .action(let editAction) = state.liveTimeline[1] {
+            XCTAssertEqual(editAction.kind, .edit)
+            XCTAssertEqual(editAction.summary, "Edited AppState.swift")
+            XCTAssertEqual(editAction.diffStats, ToolDiffStats(added: 12, removed: 3))
+            XCTAssertEqual(editAction.durationMs, 145)
+            XCTAssertEqual(editAction.detailOutput, "@@ -1,3 +1,12 @@\n+new line")
+            XCTAssertTrue(editAction.completed)
+            XCTAssertFalse(editAction.isError)
+        } else {
+            XCTFail("Expected completed edit action entry")
+        }
+
+        // 3. Persisted history reload reconstructs thought + enriched actions cleanly
+        let raw: [[String: Any]] = [
+            ["id": "u1", "role": "user", "content": "Update AppState"],
+            ["id": "th1", "role": "thinking", "content": #"{"text":"Checking timeline models","duration_ms":3100}"#],
+            ["id": "tl1", "role": "tool", "content": #"{"tool_use_id":"tu1","tool_name":"Read","kind":"read","summary":"Analyzed AppState.swift #L120-260","duration_ms":42,"is_error":false,"detail_output":"line 120..."}"#],
+            ["id": "tl2", "role": "tool", "content": #"{"tool_use_id":"tu2","tool_name":"Edit","kind":"edit","summary":"Edited AppState.swift","duration_ms":110,"diff_stats":{"added":8,"removed":2},"is_error":false,"detail_output":"@@ -10 +10 @@\n+added"}"#],
+            ["id": "tl3", "role": "tool", "content": #"{"tool_use_id":"tu3","tool_name":"Bash","kind":"command","summary":"Ran swift test","duration_ms":4200,"is_error":false,"detail_output":"Exit code: 0\nAll tests passed"}"#],
+            ["id": "a1", "role": "assistant", "content": "Done!"],
+            ["id": "te1", "role": "turn_end", "content": #"{"duration_ms":7500,"error":null,"outcome":"completed"}"#],
+        ]
+        let decoded = AppState.decodeMessageHistory(raw)
+        XCTAssertEqual(decoded.count, 2)
+        let assistant = decoded[1]
+        XCTAssertEqual(assistant.timeline.count, 4) // 1 thought + 3 actions (> 3 triggers rollup in UI)
+        XCTAssertEqual(assistant.durationMs, 7500)
+        if case .thought(let t) = assistant.timeline[0] {
+            XCTAssertEqual(t.text, "Checking timeline models")
+            XCTAssertEqual(t.durationMs, 3100)
+            XCTAssertFalse(t.isStreaming)
+        } else {
+            XCTFail("Expected thought at timeline[0]")
+        }
+        if case .action(let readAct) = assistant.timeline[1] {
+            XCTAssertEqual(readAct.kind, .read)
+            XCTAssertEqual(readAct.summary, "Analyzed AppState.swift #L120-260")
+        } else {
+            XCTFail("Expected read action at timeline[1]")
+        }
+        if case .action(let editAct) = assistant.timeline[2] {
+            XCTAssertEqual(editAct.kind, .edit)
+            XCTAssertEqual(editAct.diffStats, ToolDiffStats(added: 8, removed: 2))
+        } else {
+            XCTFail("Expected edit action at timeline[2]")
+        }
+        if case .action(let cmdAct) = assistant.timeline[3] {
+            XCTAssertEqual(cmdAct.kind, .command)
+            XCTAssertEqual(cmdAct.summary, "Ran swift test")
+            XCTAssertEqual(cmdAct.durationMs, 4200)
+        } else {
+            XCTFail("Expected command action at timeline[3]")
+        }
+    }
+
+    @MainActor
+    func testWingmanPointAtReturnsImmediatelyWithoutScreenshotWait() async {
+        let overlay = DesktopOverlayEngine()
+        let screenStream = LiveScreenStreamEngine()
+        let started = Date()
+        let result = await WingmanDesktopExecutor.execute(
+            params: ["action": "point_at", "x": 420.0, "y": 180.0],
+            overlay: overlay,
+            screenStream: screenStream,
+            presentOverlays: false
+        )
+        let elapsedMs = Date().timeIntervalSince(started) * 1000.0
+        XCTAssertEqual(result["ok"] as? Bool, true)
+        XCTAssertNotNil(result["anchor_rect"])
+        XCTAssertNil(result["screen_jpeg_base64"], "point_at must skip post-action screenshot capture")
+        XCTAssertLessThan(elapsedMs, 150.0, "point_at must return near-instantly")
+    }
+
+    func testAppTargetResolverFuzzyMatchingAndUnknownApp() {
+        let candidates: [AppCandidate] = [
+            AppCandidate(displayName: "Brave Browser", aliases: ["Brave Browser", "brave"]),
+            AppCandidate(displayName: "Google Chrome", aliases: ["Google Chrome", "Chrome"]),
+            AppCandidate(displayName: "Antigravity", aliases: ["Antigravity", "antigravity"]),
+            AppCandidate(displayName: "Visual Studio Code", aliases: ["Visual Studio Code", "VSCode", "Code"]),
+            AppCandidate(displayName: "Microsoft Edge", aliases: ["Microsoft Edge", "edgemac"]),
+            AppCandidate(displayName: "Arc", aliases: ["Arc", "browser"]),
+        ]
+
+        XCTAssertEqual(
+            AppTargetResolver.matchBest(query: "Brave", candidates: candidates)?.displayName,
+            "Brave Browser"
+        )
+        XCTAssertEqual(
+            AppTargetResolver.matchBest(query: "AntiGravity", candidates: candidates)?.displayName,
+            "Antigravity"
+        )
+        XCTAssertEqual(
+            AppTargetResolver.matchBest(query: "Anti Gravity", candidates: candidates)?.displayName,
+            "Antigravity"
+        )
+        XCTAssertEqual(
+            AppTargetResolver.matchBest(query: "VS Code", candidates: candidates)?.displayName,
+            "Visual Studio Code"
+        )
+        XCTAssertEqual(
+            AppTargetResolver.matchBest(query: "code.app", candidates: candidates)?.displayName,
+            "Visual Studio Code"
+        )
+        XCTAssertNil(
+            AppTargetResolver.matchBest(query: "TotallyNonexistentAppXYZ999", candidates: candidates),
+            "Genuine unknown app must return nil"
+        )
     }
 }

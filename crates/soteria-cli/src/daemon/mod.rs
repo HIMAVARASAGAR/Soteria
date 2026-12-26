@@ -2297,6 +2297,40 @@ fn build_computer_use_payload(
 
 fn map_runtime_event(ev: &RuntimeEvent) -> RpcNotification {
     let params = match ev {
+        RuntimeEvent::ThoughtStarted {
+            session_id,
+            turn_id,
+            thought_id,
+        } => json!({
+            "kind": "thought_start",
+            "session_id": session_id,
+            "turn_id": turn_id,
+            "thought_id": thought_id,
+        }),
+        RuntimeEvent::ThoughtDelta {
+            session_id,
+            turn_id,
+            thought_id,
+            delta,
+        } => json!({
+            "kind": "thought_delta",
+            "session_id": session_id,
+            "turn_id": turn_id,
+            "thought_id": thought_id,
+            "delta": delta,
+        }),
+        RuntimeEvent::ThoughtEnded {
+            session_id,
+            turn_id,
+            thought_id,
+            duration_ms,
+        } => json!({
+            "kind": "thought_end",
+            "session_id": session_id,
+            "turn_id": turn_id,
+            "thought_id": thought_id,
+            "duration_ms": duration_ms,
+        }),
         RuntimeEvent::StreamDelta {
             session_id,
             turn_id,

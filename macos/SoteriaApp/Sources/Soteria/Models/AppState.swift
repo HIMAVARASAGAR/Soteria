@@ -219,11 +219,86 @@ public struct ExportAttachment: Equatable {
     public let content: String
 }
 
+public enum ToolTimelineKind: String, Equatable, Sendable {
+    case read
+    case search
+    case edit
+    case command
+    case web
+    case other
+
+    public static func fromWire(_ raw: String?, toolName: String) -> ToolTimelineKind {
+        if let raw = raw?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+           let parsed = ToolTimelineKind(rawValue: raw) {
+            return parsed
+        }
+        switch toolName {
+        case "Read", "ListDir", "LS":
+            return .read
+        case "Grep", "Glob", "Find", "Search":
+            return .search
+        case "Edit", "ApplyPatch", "Write", "NotebookEdit":
+            return .edit
+        case "Bash", "Shell":
+            return .command
+        case "WebSearch", "WebFetch":
+            return .web
+        default:
+            return .other
+        }
+    }
+}
+
+public struct ToolDiffStats: Equatable, Sendable {
+    public let added: Int
+    public let removed: Int
+
+    public init(added: Int, removed: Int) {
+        self.added = added
+        self.removed = removed
+    }
+}
+
+public struct ThoughtBlock: Identifiable, Equatable {
+    public let id: String
+    public var text: String
+    public var durationMs: Int?
+    public var isStreaming: Bool
+    public var startedAt: Date?
+
+    public init(
+        id: String,
+        text: String,
+        durationMs: Int? = nil,
+        isStreaming: Bool = false,
+        startedAt: Date? = nil
+    ) {
+        self.id = id
+        self.text = text
+        self.durationMs = durationMs
+        self.isStreaming = isStreaming
+        self.startedAt = startedAt
+    }
+}
+
+public enum TimelineEntry: Identifiable, Equatable {
+    case thought(ThoughtBlock)
+    case action(ToolActivity)
+
+    public var id: String {
+        switch self {
+        case .thought(let t): return "thought:\(t.id)"
+        case .action(let a): return "action:\(a.id)"
+        }
+    }
+}
+
 public struct ChatMessage: Identifiable, Equatable {
     public let id: String
     public let role: String
     public let content: String
     public let toolSteps: [ToolActivity]
+    public let timeline: [TimelineEntry]
     public let statusNotes: [String]
     public let visualBlocks: [VisualBlock]
     public let runtimeInspection: RuntimeInspectionSnapshotModel?
@@ -236,6 +311,7 @@ public struct ChatMessage: Identifiable, Equatable {
         role: String,
         content: String,
         toolSteps: [ToolActivity],
+        timeline: [TimelineEntry] = [],
         statusNotes: [String] = [],
         visualBlocks: [VisualBlock] = [],
         runtimeInspection: RuntimeInspectionSnapshotModel? = nil,
@@ -247,6 +323,7 @@ public struct ChatMessage: Identifiable, Equatable {
         self.role = role
         self.content = content
         self.toolSteps = toolSteps
+        self.timeline = timeline.isEmpty ? toolSteps.map { .action($0) } : timeline
         self.statusNotes = statusNotes
         self.visualBlocks = visualBlocks
         self.runtimeInspection = runtimeInspection
@@ -262,6 +339,32 @@ public struct ToolActivity: Identifiable, Equatable {
     public let summary: String
     public let completed: Bool
     public let isError: Bool
+    public let kind: ToolTimelineKind
+    public let diffStats: ToolDiffStats?
+    public let durationMs: Int?
+    public let detailOutput: String?
+
+    public init(
+        id: String,
+        name: String,
+        summary: String,
+        completed: Bool,
+        isError: Bool,
+        kind: ToolTimelineKind? = nil,
+        diffStats: ToolDiffStats? = nil,
+        durationMs: Int? = nil,
+        detailOutput: String? = nil
+    ) {
+        self.id = id
+        self.name = name
+        self.summary = summary
+        self.completed = completed
+        self.isError = isError
+        self.kind = kind ?? ToolTimelineKind.fromWire(nil, toolName: name)
+        self.diffStats = diffStats
+        self.durationMs = durationMs
+        self.detailOutput = detailOutput
+    }
 }
 
 /// Deletable standalone work record for Wingman tasks (never persisted as chat sessions).
@@ -621,6 +724,7 @@ public final class AppState: ObservableObject {
     @Published public var isStreaming: Bool = false
     @Published public var streamingAssistantText: String = ""
     @Published public var liveTools: [ToolActivity] = []
+    @Published public var liveTimeline: [TimelineEntry] = []
     @Published public var liveVisualBlocks: [VisualBlock] = []
     @Published public var liveRuntimeInspection: RuntimeInspectionSnapshotModel?
     @Published public var streamingSessionIDs: Set<String> = []
@@ -661,11 +765,24 @@ public final class AppState: ObservableObject {
         var snapshotMessages: [ChatMessage] = []
         var streamingAssistantText: String = ""
         var liveTools: [ToolActivity] = []
+        var liveTimeline: [TimelineEntry] = []
         var liveVisualBlocks: [VisualBlock] = []
         var liveRuntimeInspection: RuntimeInspectionSnapshotModel?
         var pendingApproval: ApprovalPrompt?
         var lastErrorMessage: String?
         var uiLifecycle = UiLifecycleManager()
+
+        func finishAnyStreamingThought() {
+            for idx in liveTimeline.indices {
+                if case .thought(var block) = liveTimeline[idx], block.isStreaming {
+                    block.isStreaming = false
+                    if block.durationMs == nil, let startedAt = block.startedAt {
+                        block.durationMs = max(1, Int(Date().timeIntervalSince(startedAt) * 1000))
+                    }
+                    liveTimeline[idx] = .thought(block)
+                }
+            }
+        }
     }
 
     public static let wingmanSessionID = "__wingman_standalone__"
@@ -703,6 +820,7 @@ public final class AppState: ObservableObject {
             isStreaming = live.isStreaming
             streamingAssistantText = live.streamingAssistantText
             liveTools = live.liveTools
+            liveTimeline = live.liveTimeline
             liveVisualBlocks = live.liveVisualBlocks
             liveRuntimeInspection = live.liveRuntimeInspection
             pendingApproval = live.pendingApproval
@@ -713,6 +831,7 @@ public final class AppState: ObservableObject {
             isStreaming = false
             streamingAssistantText = ""
             liveTools = []
+            liveTimeline = []
             liveVisualBlocks = []
             liveRuntimeInspection = nil
             pendingApproval = nil
@@ -2847,7 +2966,7 @@ public final class AppState: ObservableObject {
     }
 
     public func processNotification(_ params: [String: Any]) {
-        let type = (params["kind"] as? String) ?? (params["type"] as? String) ?? ""
+        let type = (params["type"] as? String) ?? (params["kind"] as? String) ?? ""
 
         // Standalone WingmanFlowEngine streaming events (completely separate from chat RuntimeSession)
         if type == "wingman_delta" || type == "wingman_action" || type == "wingman_done" || type == "wingman_error" {
@@ -3158,8 +3277,64 @@ public final class AppState: ObservableObject {
         }()
 
         switch type {
+        case "thought_start":
+            if !isWingmanSession {
+                let thoughtID = (params["thought_id"] as? String) ?? UUID().uuidString
+                if !live.liveTimeline.contains(where: {
+                    if case .thought(let t) = $0 { return t.id == thoughtID }
+                    return false
+                }) {
+                    live.finishAnyStreamingThought()
+                    live.liveTimeline.append(.thought(ThoughtBlock(
+                        id: thoughtID,
+                        text: "",
+                        durationMs: nil,
+                        isStreaming: true,
+                        startedAt: Date()
+                    )))
+                }
+            }
+        case "thought_delta":
+            if !isWingmanSession, let delta = params["delta"] as? String, !delta.isEmpty {
+                let thoughtID = (params["thought_id"] as? String) ?? "thought-active"
+                if let idx = live.liveTimeline.lastIndex(where: {
+                    if case .thought(let t) = $0 { return t.id == thoughtID }
+                    return false
+                }), case .thought(var block) = live.liveTimeline[idx] {
+                    block.text.append(delta)
+                    live.liveTimeline[idx] = .thought(block)
+                } else {
+                    live.liveTimeline.append(.thought(ThoughtBlock(
+                        id: thoughtID,
+                        text: delta,
+                        durationMs: nil,
+                        isStreaming: true,
+                        startedAt: Date()
+                    )))
+                }
+            }
+        case "thought_end":
+            if !isWingmanSession {
+                let thoughtID = (params["thought_id"] as? String) ?? ""
+                let durMs = (params["duration_ms"] as? NSNumber)?.intValue
+                if let idx = live.liveTimeline.lastIndex(where: {
+                    if case .thought(let t) = $0 { return thoughtID.isEmpty ? t.isStreaming : t.id == thoughtID }
+                    return false
+                }), case .thought(var block) = live.liveTimeline[idx] {
+                    block.isStreaming = false
+                    if let durMs {
+                        block.durationMs = durMs
+                    } else if let startedAt = block.startedAt {
+                        block.durationMs = max(1, Int(Date().timeIntervalSince(startedAt) * 1000))
+                    }
+                    live.liveTimeline[idx] = .thought(block)
+                }
+            }
         case "text_delta":
             if let delta = params["delta"] as? String {
+                if !delta.isEmpty {
+                    live.finishAnyStreamingThought()
+                }
                 live.streamingAssistantText.append(delta)
             }
         case "ui_stream":
@@ -3184,17 +3359,24 @@ public final class AppState: ObservableObject {
                 live.liveVisualBlocks = live.uiLifecycle.activeBlocks
             }
         case "tool_requested":
+            live.finishAnyStreamingThought()
             let toolID = (params["tool_use_id"] as? String) ?? UUID().uuidString
             let name = (params["tool_name"] as? String) ?? "Action"
             let args = (params["arguments"] as? String) ?? ""
-            let summary = friendlyToolLabel(name: name, args: args)
-            live.liveTools.append(ToolActivity(
+            let rawKind = params["kind"] as? String
+            let kind = ToolTimelineKind.fromWire(rawKind, toolName: name)
+            let serverSummary = (params["summary"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let summary = (serverSummary?.isEmpty == false) ? serverSummary! : friendlyToolLabel(name: name, args: args)
+            let activity = ToolActivity(
                 id: toolID,
                 name: name,
                 summary: summary,
                 completed: false,
-                isError: false
-            ))
+                isError: false,
+                kind: kind
+            )
+            live.liveTools.append(activity)
+            live.liveTimeline.append(.action(activity))
             if isWingmanSession {
                 wingmanStatusLine = summary
                 overlay.presentOnScreenReply(
@@ -3224,15 +3406,37 @@ public final class AppState: ObservableObject {
             if let toolID = params["tool_use_id"] as? String,
                let idx = live.liveTools.firstIndex(where: { $0.id == toolID }) {
                 let prev = live.liveTools[idx]
-                let err = (params["is_error"] as? Bool) ?? false
+                let err = (params["is_error"] as? Bool) ?? ((params["status"] as? String) == "failed")
                 let sum = (params["summary"] as? String) ?? prev.summary
-                live.liveTools[idx] = ToolActivity(
+                let kind = ToolTimelineKind.fromWire(params["kind"] as? String, toolName: prev.name)
+                let durationMs = (params["duration_ms"] as? NSNumber)?.intValue
+                var diffStats: ToolDiffStats?
+                if let statsObj = params["diff_stats"] as? [String: Any] {
+                    let added = (statsObj["added"] as? NSNumber)?.intValue ?? 0
+                    let removed = (statsObj["removed"] as? NSNumber)?.intValue ?? 0
+                    diffStats = ToolDiffStats(added: added, removed: removed)
+                }
+                let detail = (params["detail_output"] as? String) ?? (params["output"] as? String)
+                let updated = ToolActivity(
                     id: prev.id,
                     name: prev.name,
                     summary: sum,
                     completed: true,
-                    isError: err
+                    isError: err,
+                    kind: kind,
+                    diffStats: diffStats,
+                    durationMs: durationMs,
+                    detailOutput: detail
                 )
+                live.liveTools[idx] = updated
+                if let tIdx = live.liveTimeline.lastIndex(where: {
+                    if case .action(let a) = $0 { return a.id == toolID }
+                    return false
+                }) {
+                    live.liveTimeline[tIdx] = .action(updated)
+                } else {
+                    live.liveTimeline.append(.action(updated))
+                }
             }
             if isWingmanSession {
                 refreshWingmanPanelLayout(focusInput: false)
@@ -3478,6 +3682,7 @@ public final class AppState: ObservableObject {
                 role: prev.role,
                 content: prev.content,
                 toolSteps: prev.toolSteps,
+                timeline: prev.timeline,
                 statusNotes: prev.statusNotes,
                 visualBlocks: prev.visualBlocks,
                 runtimeInspection: decoded,
@@ -3760,6 +3965,7 @@ public final class AppState: ObservableObject {
     public static func decodeMessageHistory(_ rawMsgs: [[String: Any]]) -> [ChatMessage] {
         var result: [ChatMessage] = []
         var pendingTools: [ToolActivity] = []
+        var pendingTimeline: [TimelineEntry] = []
         var pendingStatusNotes: [String] = []
         var pendingBlocks: [VisualBlock] = []
         var pendingInspection: RuntimeInspectionSnapshotModel?
@@ -3781,6 +3987,7 @@ public final class AppState: ObservableObject {
 
         func flushPending(asID id: String, error: String? = nil) {
             guard !pendingTools.isEmpty
+                || !pendingTimeline.isEmpty
                 || !pendingStatusNotes.isEmpty
                 || !pendingBlocks.isEmpty
                 || pendingInspection != nil
@@ -3790,12 +3997,14 @@ public final class AppState: ObservableObject {
                 role: "assistant",
                 content: "",
                 toolSteps: pendingTools,
+                timeline: pendingTimeline,
                 statusNotes: pendingStatusNotes,
                 visualBlocks: pendingBlocks,
                 runtimeInspection: pendingInspection,
                 errorBanner: error
             ))
             pendingTools.removeAll()
+            pendingTimeline.removeAll()
             pendingStatusNotes.removeAll()
             pendingBlocks.removeAll()
             pendingInspection = nil
@@ -3811,9 +4020,13 @@ public final class AppState: ObservableObject {
                 flushPending(asID: "\(mid)-tools")
                 result.append(ChatMessage(id: mid, role: "user", content: content, toolSteps: [], errorBanner: nil))
             case "thinking":
-                continue
+                if let thought = thoughtBlock(fromStoredContent: content, id: mid) {
+                    pendingTimeline.append(.thought(thought))
+                }
             case "tool":
-                pendingTools.append(toolStep(fromStoredJSON: content, fallbackID: mid))
+                let step = toolStep(fromStoredJSON: content, fallbackID: mid)
+                pendingTools.append(step)
+                pendingTimeline.append(.action(step))
             case "ui_block":
                 if let data = content.data(using: .utf8),
                    let rawObj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
@@ -3842,12 +4055,14 @@ public final class AppState: ObservableObject {
                         role: "assistant",
                         content: content,
                         toolSteps: pendingTools,
+                        timeline: pendingTimeline,
                         statusNotes: pendingStatusNotes,
                         visualBlocks: pendingBlocks,
                         runtimeInspection: pendingInspection,
                         errorBanner: nil
                     ))
                     pendingTools.removeAll()
+                    pendingTimeline.removeAll()
                     pendingStatusNotes.removeAll()
                     pendingBlocks.removeAll()
                     pendingInspection = nil
@@ -3858,7 +4073,7 @@ public final class AppState: ObservableObject {
                     let durMs = obj["duration_ms"] as? Int
                     let errRaw = (obj["error"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
                     let errStr = (errRaw?.isEmpty == false) ? errRaw : nil
-                    if !pendingTools.isEmpty || !pendingStatusNotes.isEmpty || !pendingBlocks.isEmpty || pendingInspection != nil {
+                    if !pendingTools.isEmpty || !pendingTimeline.isEmpty || !pendingStatusNotes.isEmpty || !pendingBlocks.isEmpty || pendingInspection != nil {
                         flushPending(asID: "\(mid)-tools", error: errStr)
                     } else if let errStr {
                         if let lastIdx = result.indices.last, result[lastIdx].role == "assistant" {
@@ -3868,6 +4083,7 @@ public final class AppState: ObservableObject {
                                 role: prev.role,
                                 content: prev.content,
                                 toolSteps: prev.toolSteps,
+                                timeline: prev.timeline,
                                 statusNotes: prev.statusNotes,
                                 visualBlocks: prev.visualBlocks,
                                 runtimeInspection: prev.runtimeInspection,
@@ -3892,6 +4108,7 @@ public final class AppState: ObservableObject {
                             role: prev.role,
                             content: prev.content,
                             toolSteps: prev.toolSteps,
+                            timeline: prev.timeline,
                             statusNotes: prev.statusNotes,
                             visualBlocks: prev.visualBlocks,
                             runtimeInspection: prev.runtimeInspection,
@@ -3899,7 +4116,7 @@ public final class AppState: ObservableObject {
                             errorBanner: prev.errorBanner
                         )
                     }
-                } else if !pendingTools.isEmpty || !pendingStatusNotes.isEmpty || !pendingBlocks.isEmpty || pendingInspection != nil {
+                } else if !pendingTools.isEmpty || !pendingTimeline.isEmpty || !pendingStatusNotes.isEmpty || !pendingBlocks.isEmpty || pendingInspection != nil {
                     flushPending(asID: "\(mid)-tools")
                 }
             default:
@@ -3910,17 +4127,34 @@ public final class AppState: ObservableObject {
         return result
     }
 
+    private static func thoughtBlock(fromStoredContent raw: String, id: String) -> ThoughtBlock? {
+        if let data = raw.data(using: .utf8),
+           let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           let text = obj["text"] as? String {
+            let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { return nil }
+            let durMs = (obj["duration_ms"] as? NSNumber)?.intValue
+            return ThoughtBlock(id: id, text: trimmed, durationMs: durMs, isStreaming: false)
+        }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        return ThoughtBlock(id: id, text: trimmed, durationMs: nil, isStreaming: false)
+    }
+
     private static func toolStep(fromStoredJSON raw: String, fallbackID: String) -> ToolActivity {
         guard let data = raw.data(using: .utf8),
               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             return ToolActivity(id: fallbackID, name: "tool", summary: "Completed step", completed: true, isError: false)
         }
-        let isErr = (obj["is_error"] as? Bool) ?? false
+        let isErr = (obj["is_error"] as? Bool) ?? ((obj["status"] as? String) == "failed")
         let toolName = (obj["tool_name"] as? String) ?? ""
         let args = (obj["arguments"] as? [String: Any]) ?? [:]
         var resolvedName = toolName.isEmpty ? "tool" : toolName
+        let storedSummary = (obj["summary"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
         let summary: String
-        if let cmd = args["command"] as? String ?? args["cmd"] as? String, !cmd.isEmpty {
+        if let storedSummary, !storedSummary.isEmpty {
+            summary = storedSummary
+        } else if let cmd = args["command"] as? String ?? args["cmd"] as? String, !cmd.isEmpty {
             resolvedName = "Bash"
             let snippet = String(cmd.trimmingCharacters(in: .whitespacesAndNewlines).prefix(42))
             summary = "Ran \(snippet)"
@@ -3960,11 +4194,30 @@ public final class AppState: ObservableObject {
         } else if args["action"] != nil || args["target"] != nil {
             resolvedName = "ComputerUse"
             summary = "Looked at App"
-        } else if let preSummary = obj["summary"] as? String, !preSummary.isEmpty {
-            summary = preSummary
         } else {
             summary = isErr ? "Step failed" : "Completed step"
         }
-        return ToolActivity(id: fallbackID, name: resolvedName, summary: summary, completed: true, isError: isErr)
+
+        let kind = ToolTimelineKind.fromWire(obj["kind"] as? String, toolName: resolvedName)
+        let durationMs = (obj["duration_ms"] as? NSNumber)?.intValue
+        var diffStats: ToolDiffStats?
+        if let statsObj = obj["diff_stats"] as? [String: Any] {
+            let added = (statsObj["added"] as? NSNumber)?.intValue ?? 0
+            let removed = (statsObj["removed"] as? NSNumber)?.intValue ?? 0
+            diffStats = ToolDiffStats(added: added, removed: removed)
+        }
+        let detail = (obj["detail_output"] as? String) ?? (obj["output"] as? String)
+
+        return ToolActivity(
+            id: (obj["tool_use_id"] as? String) ?? fallbackID,
+            name: resolvedName,
+            summary: summary,
+            completed: true,
+            isError: isErr,
+            kind: kind,
+            diffStats: diffStats,
+            durationMs: durationMs,
+            detailOutput: detail
+        )
     }
 }

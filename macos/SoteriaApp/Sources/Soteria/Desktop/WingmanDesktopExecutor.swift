@@ -51,14 +51,22 @@ public enum WingmanDesktopExecutor {
             guard !target.isEmpty else {
                 return ["ok": false, "summary": "Missing app name or URL"]
             }
-            openAppOrURL(target)
-            let snap = await screenStream.captureFreshTurnContext(settleMs: 320, requireNewFrame: true, maxWaitMs: 260)
-            return buildResponse(
-                ok: true,
-                summary: "Opened \(target)",
-                appUsed: target,
-                snapshot: snap
-            )
+            let openResult = await AppTargetResolver.openOrFocus(target)
+            switch openResult {
+            case .opened(let resolvedName):
+                let snap = await screenStream.captureFreshTurnContext(settleMs: 320, requireNewFrame: true, maxWaitMs: 260)
+                return buildResponse(
+                    ok: true,
+                    summary: "Opened \(resolvedName)",
+                    appUsed: resolvedName,
+                    snapshot: snap
+                )
+            case .failed(let message):
+                return [
+                    "ok": false,
+                    "summary": message,
+                ]
+            }
 
         case "click":
             guard let x = qx, let y = qy else {
@@ -306,6 +314,17 @@ public enum WingmanDesktopExecutor {
         if ownerLower == hintLower || ownerLower.contains(hintLower) || hintLower.contains(ownerLower) {
             return true
         }
+        let normHint = AppTargetResolver.normalize(hintLower)
+        let normOwner = AppTargetResolver.normalize(ownerName)
+        if !normHint.isEmpty && !normOwner.isEmpty && (normOwner == normHint || normOwner.contains(normHint) || normHint.contains(normOwner)) {
+            return true
+        }
+        if let alias = AppTargetResolver.commonAliases[normHint] {
+            let normAlias = AppTargetResolver.normalize(alias)
+            if normOwner == normAlias || normOwner.contains(normAlias) {
+                return true
+            }
+        }
         if let bundle = NSRunningApplication(processIdentifier: pid)?.bundleIdentifier?.lowercased() {
             if bundle == hintLower || bundle.contains(hintLower) {
                 return true
@@ -321,31 +340,6 @@ public enum WingmanDesktopExecutor {
             let axApp = AXUIElementCreateApplication(pid)
             _ = AXUIElementSetAttributeValue(axApp, kAXFrontmostAttribute as CFString, kCFBooleanTrue)
         }
-    }
-
-    private nonisolated static func openAppOrURL(_ target: String) {
-        if let url = URL(string: target),
-           let scheme = url.scheme?.lowercased(),
-           scheme == "http" || scheme == "https" {
-            NSWorkspace.shared.open(url)
-            return
-        }
-        let lower = target.lowercased()
-        if let running = NSWorkspace.shared.runningApplications.first(where: {
-            ($0.localizedName?.lowercased() == lower) || ($0.bundleIdentifier?.lowercased() == lower)
-        }) {
-            _ = running.activate()
-            let axApp = AXUIElementCreateApplication(running.processIdentifier)
-            _ = AXUIElementSetAttributeValue(axApp, kAXFrontmostAttribute as CFString, kCFBooleanTrue)
-            return
-        }
-        let proc = Process()
-        proc.executableURL = URL(fileURLWithPath: "/usr/bin/open")
-        proc.arguments = ["-a", target]
-        proc.standardOutput = FileHandle.nullDevice
-        proc.standardError = FileHandle.nullDevice
-        try? proc.run()
-        proc.waitUntilExit()
     }
 
     // MARK: - Accessibility Safety & Fast Discrete Press
@@ -681,5 +675,457 @@ public enum WingmanDesktopExecutor {
             out["screen_jpeg_base64"] = b64
         }
         return out
+    }
+}
+
+// MARK: - 3-Tier Fuzzy macOS App Resolver
+
+public struct AppCandidate: Equatable, Sendable {
+    public let displayName: String
+    public let aliases: [String]
+    public let bundleURL: URL?
+    public let pid: pid_t?
+
+    public init(
+        displayName: String,
+        aliases: [String] = [],
+        bundleURL: URL? = nil,
+        pid: pid_t? = nil
+    ) {
+        self.displayName = displayName
+        self.aliases = aliases
+        self.bundleURL = bundleURL
+        self.pid = pid
+    }
+}
+
+public enum OpenAppResult: Equatable, Sendable {
+    case opened(String)
+    case failed(String)
+}
+
+public enum AppTargetResolver {
+    public static let commonAliases: [String: String] = [
+        "brave": "Brave Browser",
+        "chrome": "Google Chrome",
+        "googlechrome": "Google Chrome",
+        "code": "Visual Studio Code",
+        "vscode": "Visual Studio Code",
+        "edge": "Microsoft Edge",
+        "arc": "Arc",
+        "firefox": "Firefox",
+        "iterm": "iTerm",
+        "iterm2": "iTerm",
+        "word": "Microsoft Word",
+        "excel": "Microsoft Excel",
+        "powerpoint": "Microsoft PowerPoint",
+        "outlook": "Microsoft Outlook",
+        "teams": "Microsoft Teams",
+        "whatsapp": "WhatsApp",
+        "chatgpt": "ChatGPT",
+        "claude": "Claude",
+        "cursor": "Cursor",
+        "slack": "Slack",
+        "discord": "Discord",
+        "spotify": "Spotify",
+        "zoom": "zoom.us",
+        "settings": "System Settings",
+        "systemsettings": "System Settings",
+        "systempreferences": "System Settings",
+    ]
+
+    private static let cacheLock = NSLock()
+    private static var cachedInstalledApps: [AppCandidate]?
+
+    /// Normalizes an app name by lowercasing, stripping `.app` suffix, and removing whitespace,
+    /// hyphens, and underscores.
+    public static func normalize(_ raw: String) -> String {
+        var s = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if s.hasSuffix(".app") {
+            s = String(s.dropLast(4))
+        }
+        let filtered = s.unicodeScalars.filter { scalar in
+            !CharacterSet.whitespacesAndNewlines.contains(scalar)
+                && scalar != "-"
+                && scalar != "_"
+        }
+        return String(String.UnicodeScalarView(filtered))
+    }
+
+    private static func tokenize(_ raw: String) -> [String] {
+        var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if s.lowercased().hasSuffix(".app") {
+            s = String(s.dropLast(4))
+        }
+        let separators = CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "-_."))
+        return s.components(separatedBy: separators)
+            .map { $0.lowercased() }
+            .filter { !$0.isEmpty }
+    }
+
+    private static func scoreName(queryNorm: String, queryTokens: [String], candidateRaw: String, isPrimary: Bool) -> Int {
+        let candNorm = normalize(candidateRaw)
+        guard !queryNorm.isEmpty, !candNorm.isEmpty else { return 0 }
+        let primaryBonus = isPrimary ? 10 : 0
+
+        if queryNorm == candNorm {
+            return 1000 + primaryBonus
+        }
+        if queryNorm.count >= 2 && candNorm.hasPrefix(queryNorm) {
+            let penalty = min(80, max(0, candNorm.count - queryNorm.count))
+            return 850 - penalty + primaryBonus
+        }
+
+        let candTokens = tokenize(candidateRaw)
+        if !queryTokens.isEmpty && !candTokens.isEmpty {
+            let allQueryTokensMatched = queryTokens.allSatisfy { qt in
+                candTokens.contains { ct in ct == qt || (qt.count >= 2 && ct.hasPrefix(qt)) }
+            }
+            if allQueryTokensMatched {
+                let extraTokens = max(0, candTokens.count - queryTokens.count)
+                return 720 - min(60, extraTokens * 15) + primaryBonus
+            }
+        }
+
+        if queryNorm.count >= 3 && candNorm.contains(queryNorm) {
+            let penalty = min(100, max(0, candNorm.count - queryNorm.count))
+            return 560 - penalty + primaryBonus
+        }
+        if candNorm.count >= 4 && queryNorm.contains(candNorm) {
+            let penalty = min(100, max(0, queryNorm.count - candNorm.count))
+            return 520 - penalty + primaryBonus
+        }
+
+        // Acronym / initials match (e.g. "vsc" -> "Visual Studio Code")
+        if candTokens.count >= 2 {
+            let initials = candTokens.compactMap { $0.first }.map(String.init).joined()
+            if !initials.isEmpty && (initials == queryNorm || (queryNorm.count >= 3 && initials.hasPrefix(queryNorm))) {
+                return 480 + primaryBonus
+            }
+        }
+
+        return 0
+    }
+
+    /// Fuzzy-matches `query` against `candidates` using exact -> prefix -> token -> substring/acronym
+    /// scoring plus `commonAliases`. Returns `nil` when no candidate clears the confidence threshold.
+    public static func matchBest(query: String, candidates: [AppCandidate]) -> AppCandidate? {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        let normQ = normalize(trimmed)
+        guard !normQ.isEmpty else { return nil }
+
+        var queryVariants: [(norm: String, tokens: [String])] = [(normQ, tokenize(trimmed))]
+        if let aliased = commonAliases[normQ] {
+            queryVariants.append((normalize(aliased), tokenize(aliased)))
+        }
+
+        var bestCandidate: AppCandidate?
+        var bestScore = 0
+
+        for candidate in candidates {
+            var candidateScore = 0
+            for variant in queryVariants {
+                let primaryScore = scoreName(
+                    queryNorm: variant.norm,
+                    queryTokens: variant.tokens,
+                    candidateRaw: candidate.displayName,
+                    isPrimary: true
+                )
+                if primaryScore > candidateScore {
+                    candidateScore = primaryScore
+                }
+                for alias in candidate.aliases {
+                    let s = scoreName(
+                        queryNorm: variant.norm,
+                        queryTokens: variant.tokens,
+                        candidateRaw: alias,
+                        isPrimary: false
+                    )
+                    if s > candidateScore {
+                        candidateScore = s
+                    }
+                }
+            }
+            if candidateScore > bestScore {
+                bestScore = candidateScore
+                bestCandidate = candidate
+            }
+        }
+
+        return bestScore >= 480 ? bestCandidate : nil
+    }
+
+    public static func closestCandidates(query: String, candidates: [AppCandidate], limit: Int = 3) -> [String] {
+        let normQ = normalize(query)
+        guard !normQ.isEmpty else { return [] }
+        let qBigrams = bigrams(normQ)
+        guard !qBigrams.isEmpty else { return [] }
+
+        var seen: Set<String> = []
+        var scored: [(String, Double)] = []
+        for cand in candidates {
+            let name = cand.displayName
+            guard seen.insert(name.lowercased()).inserted else { continue }
+            let cNorm = normalize(name)
+            let cBigrams = bigrams(cNorm)
+            guard !cBigrams.isEmpty else { continue }
+            let inter = Double(qBigrams.intersection(cBigrams).count)
+            let dice = (2.0 * inter) / Double(qBigrams.count + cBigrams.count)
+            if dice >= 0.25 {
+                scored.append((name, dice))
+            }
+        }
+        return scored
+            .sorted { $0.1 > $1.1 }
+            .prefix(limit)
+            .map(\.0)
+    }
+
+    private static func bigrams(_ s: String) -> Set<String> {
+        let chars = Array(s)
+        guard chars.count >= 2 else { return chars.isEmpty ? [] : [s] }
+        var out: Set<String> = []
+        for i in 0..<(chars.count - 1) {
+            out.insert(String([chars[i], chars[i + 1]]))
+        }
+        return out
+    }
+
+    /// 3-tier macOS app resolver & launcher:
+    /// Tier 1: Running `.regular` applications (unminimize + activate + reopen on Space).
+    /// Tier 2: Shallow-scanned installed `.app` bundles (cached, refreshed once on miss).
+    /// Tier 3: Spotlight `mdfind` fallback (~1.5s timeout).
+    @MainActor
+    public static func openOrFocus(_ target: String) async -> OpenAppResult {
+        let trimmed = target.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            return .failed("Missing app name or URL")
+        }
+
+        if let url = URL(string: trimmed),
+           let scheme = url.scheme?.lowercased(),
+           scheme == "http" || scheme == "https" {
+            let ok = NSWorkspace.shared.open(url)
+            return ok
+                ? .opened(url.host ?? trimmed)
+                : .failed("Could not open URL '\(trimmed)'")
+        }
+
+        // Tier 1: Running regular applications
+        let runningApps = NSWorkspace.shared.runningApplications.filter { $0.activationPolicy == .regular }
+        let runningCandidates: [AppCandidate] = runningApps.compactMap { app in
+            guard let name = app.localizedName, !name.isEmpty else { return nil }
+            var aliases: [String] = []
+            if let bundleURL = app.bundleURL {
+                aliases.append(bundleURL.deletingPathExtension().lastPathComponent)
+            }
+            if let bid = app.bundleIdentifier, let suffix = bid.split(separator: ".").last {
+                aliases.append(String(suffix))
+            }
+            return AppCandidate(
+                displayName: name,
+                aliases: aliases,
+                bundleURL: app.bundleURL,
+                pid: app.processIdentifier
+            )
+        }
+
+        if let matched = matchBest(query: trimmed, candidates: runningCandidates),
+           let pid = matched.pid,
+           let running = runningApps.first(where: { $0.processIdentifier == pid }) {
+            unminimizeAndFocus(running: running)
+            if let bundleURL = matched.bundleURL {
+                let config = NSWorkspace.OpenConfiguration()
+                config.activates = true
+                config.createsNewApplicationInstance = false
+                _ = try? await NSWorkspace.shared.openApplication(at: bundleURL, configuration: config)
+            }
+            return .opened(matched.displayName)
+        }
+
+        // Tier 2: Installed .app bundles (cached; refreshed once on miss)
+        var installed = loadInstalledApps(forceRefresh: false)
+        var tier2Match = matchBest(query: trimmed, candidates: installed)
+        if tier2Match == nil {
+            installed = loadInstalledApps(forceRefresh: true)
+            tier2Match = matchBest(query: trimmed, candidates: installed)
+        }
+        if let matched = tier2Match, let bundleURL = matched.bundleURL {
+            do {
+                let config = NSWorkspace.OpenConfiguration()
+                config.activates = true
+                _ = try await NSWorkspace.shared.openApplication(at: bundleURL, configuration: config)
+                return .opened(matched.displayName)
+            } catch {
+                return .failed("Failed to launch '\(matched.displayName)': \(error.localizedDescription)")
+            }
+        }
+
+        // Tier 3: Spotlight mdfind fallback (~1.5s timeout)
+        let spotlightCandidates = await spotlightAppCandidates(timeoutSeconds: 1.5)
+        if let matched = matchBest(query: trimmed, candidates: spotlightCandidates),
+           let bundleURL = matched.bundleURL {
+            do {
+                let config = NSWorkspace.OpenConfiguration()
+                config.activates = true
+                _ = try await NSWorkspace.shared.openApplication(at: bundleURL, configuration: config)
+                return .opened(matched.displayName)
+            } catch {
+                return .failed("Failed to launch '\(matched.displayName)': \(error.localizedDescription)")
+            }
+        }
+
+        // Honest failure with up to 3 closest candidates
+        let allCandidates = runningCandidates + installed + spotlightCandidates
+        let suggestions = closestCandidates(query: trimmed, candidates: allCandidates, limit: 3)
+        if suggestions.isEmpty {
+            return .failed("Could not find an installed macOS app matching '\(trimmed)'")
+        }
+        return .failed("Could not find an installed macOS app matching '\(trimmed)'. Closest matches: \(suggestions.joined(separator: ", "))")
+    }
+
+    private static func unminimizeAndFocus(running: NSRunningApplication) {
+        let pid = running.processIdentifier
+        if AXIsProcessTrusted(), pid > 0 {
+            let axApp = AXUIElementCreateApplication(pid)
+            AXUIElementSetMessagingTimeout(axApp, 0.3)
+            var windowsRef: CFTypeRef?
+            if AXUIElementCopyAttributeValue(axApp, kAXWindowsAttribute as CFString, &windowsRef) == .success,
+               let windows = windowsRef as? [AXUIElement] {
+                for win in windows {
+                    var minRef: CFTypeRef?
+                    if AXUIElementCopyAttributeValue(win, kAXMinimizedAttribute as CFString, &minRef) == .success,
+                       let isMin = minRef as? Bool, isMin {
+                        _ = AXUIElementSetAttributeValue(win, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
+                    }
+                }
+            }
+            _ = AXUIElementSetAttributeValue(axApp, kAXFrontmostAttribute as CFString, kCFBooleanTrue)
+        }
+        _ = running.unhide()
+        _ = running.activate()
+    }
+
+    private static func loadInstalledApps(forceRefresh: Bool) -> [AppCandidate] {
+        cacheLock.lock()
+        if !forceRefresh, let cached = cachedInstalledApps {
+            cacheLock.unlock()
+            return cached
+        }
+        cacheLock.unlock()
+
+        let roots: [URL] = [
+            URL(fileURLWithPath: "/Applications", isDirectory: true),
+            URL(fileURLWithPath: "/System/Applications", isDirectory: true),
+            URL(fileURLWithPath: "/System/Applications/Utilities", isDirectory: true),
+            FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Applications", isDirectory: true),
+        ]
+
+        var found: [AppCandidate] = []
+        var seenPaths: Set<String> = []
+        let fm = FileManager.default
+
+        func scan(dir: URL, depth: Int) {
+            guard depth <= 2 else { return }
+            guard let items = try? fm.contentsOfDirectory(
+                at: dir,
+                includingPropertiesForKeys: [.isDirectoryKey],
+                options: [.skipsHiddenFiles]
+            ) else { return }
+
+            for item in items {
+                if item.pathExtension.lowercased() == "app" {
+                    let path = item.standardizedFileURL.path
+                    if seenPaths.insert(path).inserted {
+                        found.append(candidateFromBundleURL(item))
+                    }
+                } else if depth < 2 {
+                    let isDir = (try? item.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
+                    if isDir {
+                        scan(dir: item, depth: depth + 1)
+                    }
+                }
+            }
+        }
+
+        for root in roots {
+            scan(dir: root, depth: 0)
+        }
+
+        cacheLock.lock()
+        cachedInstalledApps = found
+        cacheLock.unlock()
+        return found
+    }
+
+    private static func candidateFromBundleURL(_ url: URL) -> AppCandidate {
+        let filename = url.deletingPathExtension().lastPathComponent
+        var aliases: [String] = [filename]
+        var displayName = filename
+
+        if let bundle = Bundle(url: url) {
+            if let disp = bundle.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String,
+               !disp.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                displayName = disp
+                aliases.append(disp)
+            }
+            if let name = bundle.object(forInfoDictionaryKey: "CFBundleName") as? String,
+               !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                if displayName == filename {
+                    displayName = name
+                }
+                aliases.append(name)
+            }
+            if let bid = bundle.bundleIdentifier, let suffix = bid.split(separator: ".").last {
+                aliases.append(String(suffix))
+            }
+        }
+
+        return AppCandidate(displayName: displayName, aliases: aliases, bundleURL: url, pid: nil)
+    }
+
+    private static func spotlightAppCandidates(timeoutSeconds: Double) async -> [AppCandidate] {
+        await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                let proc = Process()
+                proc.executableURL = URL(fileURLWithPath: "/usr/bin/mdfind")
+                proc.arguments = ["kMDItemContentType == 'com.apple.application-bundle'"]
+                let outPipe = Pipe()
+                proc.standardOutput = outPipe
+                proc.standardError = FileHandle.nullDevice
+
+                do {
+                    try proc.run()
+                } catch {
+                    continuation.resume(returning: [])
+                    return
+                }
+
+                let deadline = DispatchTime.now() + timeoutSeconds
+                let doneSem = DispatchSemaphore(value: 0)
+                proc.terminationHandler = { _ in doneSem.signal() }
+                if doneSem.wait(timeout: deadline) == .timedOut {
+                    proc.terminate()
+                }
+
+                let data = outPipe.fileHandleForReading.readDataToEndOfFile()
+                guard let text = String(data: data, encoding: .utf8) else {
+                    continuation.resume(returning: [])
+                    return
+                }
+
+                var results: [AppCandidate] = []
+                for line in text.split(separator: "\n") {
+                    let path = String(line).trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard path.hasSuffix(".app"),
+                          !path.contains("/.Trash/"),
+                          !path.contains("/Library/Developer/"),
+                          !path.contains("/node_modules/") else { continue }
+                    let url = URL(fileURLWithPath: path, isDirectory: true)
+                    results.append(candidateFromBundleURL(url))
+                }
+                continuation.resume(returning: results)
+            }
+        }
     }
 }

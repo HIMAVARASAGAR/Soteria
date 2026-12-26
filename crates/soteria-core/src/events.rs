@@ -625,6 +625,31 @@ pub enum StreamDeltaKind {
     ToolInput,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolTimelineKind {
+    Read,
+    Search,
+    Edit,
+    Command,
+    Web,
+    Other,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolTimelineStatus {
+    Running,
+    Done,
+    Failed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolDiffStats {
+    pub added: u32,
+    pub removed: u32,
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TurnOutcome {
@@ -652,6 +677,23 @@ pub enum RuntimeEvent {
         session_id: String,
         turn_id: String,
     },
+    ThoughtStarted {
+        session_id: String,
+        turn_id: String,
+        thought_id: String,
+    },
+    ThoughtDelta {
+        session_id: String,
+        turn_id: String,
+        thought_id: String,
+        delta: String,
+    },
+    ThoughtEnded {
+        session_id: String,
+        turn_id: String,
+        thought_id: String,
+        duration_ms: u64,
+    },
     StreamDelta {
         session_id: String,
         turn_id: String,
@@ -664,6 +706,12 @@ pub enum RuntimeEvent {
         tool_use_id: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         arguments: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        kind: Option<ToolTimelineKind>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        summary: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        status: Option<ToolTimelineStatus>,
     },
     ToolProgress {
         session_id: String,
@@ -677,6 +725,16 @@ pub enum RuntimeEvent {
         is_error: bool,
         summary: Option<String>,
         output: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        kind: Option<ToolTimelineKind>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        diff_stats: Option<ToolDiffStats>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        duration_ms: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        status: Option<ToolTimelineStatus>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        detail_output: Option<String>,
     },
     PermissionRequested {
         session_id: String,
