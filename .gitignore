@@ -38,3 +38,7 @@ soteria-preview-*.png
 
 # Local verification scratch file
 /soteria-test.txt
+
+# SwiftPM / macOS build artifacts
+macos/SoteriaApp/.build/
+.swiftpm/

@@ -541,6 +541,23 @@ pub fn build_visual_transcript(
                     }
                 }
             }
+            TranscriptItem::UiBlock { turn_id, block } => {
+                let same_turn =
+                    in_assistant_turn && turn_id.is_some() && current_turn_id == turn_id.as_deref();
+                if !same_turn {
+                    push_wrapped(&mut rows, Line::from(""), None);
+                    push_wrapped(
+                        &mut rows,
+                        Line::from(Span::styled(APP_NAME.to_string(), theme.accent_bold())),
+                        None,
+                    );
+                    in_assistant_turn = true;
+                    current_turn_id = turn_id.as_deref();
+                }
+                for line in render_ui_block_lines(block, theme, w) {
+                    push_wrapped(&mut rows, line, None);
+                }
+            }
         }
     }
 
@@ -574,6 +591,276 @@ pub fn build_visual_transcript(
     }
 
     VisualTranscript { rows }
+}
+
+/// Terminal renderer adapter converting validated semantic `UiBlock`s to clean Ratatui lines.
+pub fn render_ui_block_lines(
+    block: &soteria_core::ui_protocol::UiBlock,
+    theme: &RatatuiTheme,
+    width: usize,
+) -> Vec<Line<'static>> {
+    use soteria_core::ui_protocol::UiComponentKind;
+    let mut lines = Vec::new();
+    let p = &block.props;
+
+    match block.component {
+        UiComponentKind::Metric => {
+            if let Some(title) = p.get("title").and_then(|v| v.as_str()) {
+                lines.push(Line::from(Span::styled(
+                    format!("  {title}"),
+                    theme.accent_bold(),
+                )));
+            }
+            if let Some(items) = p.get("items").and_then(|v| v.as_array()) {
+                for item in items {
+                    let lbl = item.get("label").and_then(|v| v.as_str()).unwrap_or("");
+                    let val = item
+                        .get("value")
+                        .map(|v| match v {
+                            serde_json::Value::String(s) => s.clone(),
+                            other => other.to_string(),
+                        })
+                        .unwrap_or_default();
+                    let trend = item
+                        .get("trend")
+                        .or_else(|| item.get("delta"))
+                        .and_then(|v| v.as_str());
+                    let suffix = trend.map(|t| format!(" ({t})")).unwrap_or_default();
+                    lines.push(Line::from(vec![
+                        Span::styled(format!("  ▪ {lbl}: "), theme.muted_style()),
+                        Span::styled(
+                            val,
+                            Style::default()
+                                .bg(theme.bg)
+                                .fg(theme.fg)
+                                .add_modifier(Modifier::BOLD),
+                        ),
+                        Span::styled(suffix, Style::default().bg(theme.bg).fg(theme.accent)),
+                    ]));
+                }
+            } else {
+                let lbl = p.get("label").and_then(|v| v.as_str()).unwrap_or("");
+                let val = p
+                    .get("value")
+                    .map(|v| match v {
+                        serde_json::Value::String(s) => s.clone(),
+                        other => other.to_string(),
+                    })
+                    .unwrap_or_default();
+                let trend = p
+                    .get("trend")
+                    .or_else(|| p.get("delta"))
+                    .and_then(|v| v.as_str());
+                let suffix = trend.map(|t| format!(" ({t})")).unwrap_or_default();
+                lines.push(Line::from(vec![
+                    Span::styled(format!("  ▪ {lbl}: "), theme.muted_style()),
+                    Span::styled(
+                        val,
+                        Style::default()
+                            .bg(theme.bg)
+                            .fg(theme.fg)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(suffix, Style::default().bg(theme.bg).fg(theme.accent)),
+                ]));
+            }
+        }
+        UiComponentKind::Table => {
+            if let Some(title) = p.get("title").and_then(|v| v.as_str()) {
+                lines.push(Line::from(Span::styled(
+                    format!("  {title}"),
+                    theme.accent_bold(),
+                )));
+            }
+            let cols = p
+                .get("columns")
+                .and_then(|v| v.as_array())
+                .cloned()
+                .unwrap_or_default();
+            let headers: Vec<String> = cols
+                .iter()
+                .map(|c| {
+                    c.as_str()
+                        .map(str::to_string)
+                        .or_else(|| c.get("label").and_then(|v| v.as_str()).map(str::to_string))
+                        .unwrap_or_default()
+                })
+                .collect();
+            let rows_val = p
+                .get("rows")
+                .and_then(|v| v.as_array())
+                .cloned()
+                .unwrap_or_default();
+            let mut md = format!(
+                "| {} |\n| {} |\n",
+                headers.join(" | "),
+                headers
+                    .iter()
+                    .map(|_| "---")
+                    .collect::<Vec<_>>()
+                    .join(" | ")
+            );
+            for r in rows_val {
+                if let Some(arr) = r.as_array() {
+                    let cells: Vec<String> = arr
+                        .iter()
+                        .map(|v| {
+                            v.as_str()
+                                .map(str::to_string)
+                                .unwrap_or_else(|| v.to_string())
+                        })
+                        .collect();
+                    md.push_str(&format!("| {} |\n", cells.join(" | ")));
+                }
+            }
+            lines.extend(render_markdown_lines(&md, theme, width));
+        }
+        UiComponentKind::Chart => {
+            if let Some(title) = p.get("title").and_then(|v| v.as_str()) {
+                lines.push(Line::from(Span::styled(
+                    format!("  {title}"),
+                    theme.accent_bold(),
+                )));
+            }
+            let x_key = p.get("x_key").and_then(|v| v.as_str()).unwrap_or("x");
+            let y_key = p
+                .get("series")
+                .and_then(|v| v.as_array())
+                .and_then(|a| a.first())
+                .and_then(|s| s.get("key"))
+                .and_then(|v| v.as_str())
+                .or_else(|| p.get("y_key").and_then(|v| v.as_str()))
+                .unwrap_or("value");
+            let data = p
+                .get("data")
+                .and_then(|v| v.as_array())
+                .cloned()
+                .unwrap_or_default();
+            let max_v = data
+                .iter()
+                .filter_map(|r| r.get(y_key).and_then(|v| v.as_f64()))
+                .fold(0.0f64, |a, b| a.max(b.abs()))
+                .max(1.0);
+            for row in data.iter().take(20) {
+                let lbl = row.get(x_key).and_then(|v| v.as_str()).unwrap_or("");
+                let val = row.get(y_key).and_then(|v| v.as_f64()).unwrap_or(0.0);
+                let bar_w = ((val.abs() / max_v) * 20.0).round() as usize;
+                lines.push(Line::from(vec![
+                    Span::styled(format!("  {lbl:<10} "), theme.muted_style()),
+                    Span::styled(
+                        "█".repeat(bar_w.max(1)),
+                        Style::default().bg(theme.bg).fg(theme.accent),
+                    ),
+                    Span::styled(
+                        format!(" {val:.1}"),
+                        Style::default().bg(theme.bg).fg(theme.fg),
+                    ),
+                ]));
+            }
+        }
+        UiComponentKind::Code => {
+            let lang = p.get("language").and_then(|v| v.as_str()).unwrap_or("");
+            let code = p.get("code").and_then(|v| v.as_str()).unwrap_or("");
+            let md = format!("```{lang}\n{code}\n```");
+            lines.extend(render_markdown_lines(&md, theme, width));
+        }
+        UiComponentKind::Callout => {
+            let variant = p
+                .get("variant")
+                .or_else(|| p.get("tone"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("info");
+            let color = match variant {
+                "success" => theme.success,
+                "warning" => theme.warning,
+                "error" | "danger" => theme.error,
+                _ => theme.accent,
+            };
+            if let Some(title) = p.get("title").and_then(|v| v.as_str()) {
+                lines.push(Line::from(Span::styled(
+                    format!("  │ {title}"),
+                    Style::default()
+                        .bg(theme.bg)
+                        .fg(color)
+                        .add_modifier(Modifier::BOLD),
+                )));
+            }
+            let body = p
+                .get("body")
+                .or_else(|| p.get("message"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            for l in body.lines() {
+                lines.push(Line::from(Span::styled(
+                    format!("  │ {l}"),
+                    Style::default().bg(theme.bg).fg(theme.fg),
+                )));
+            }
+        }
+        UiComponentKind::Progress => {
+            let lbl = p
+                .get("label")
+                .and_then(|v| v.as_str())
+                .unwrap_or("Progress");
+            let pct = p.get("value").and_then(|v| v.as_f64());
+            let bar = if let Some(v) = pct {
+                let filled = ((v.clamp(0.0, 1.0)) * 16.0).round() as usize;
+                format!(
+                    "[{}{}] {}%",
+                    "█".repeat(filled),
+                    "░".repeat(16usize.saturating_sub(filled)),
+                    (v * 100.0).round() as u32
+                )
+            } else {
+                "[⋯]".to_string()
+            };
+            lines.push(Line::from(vec![
+                Span::styled(
+                    format!("  {lbl} "),
+                    Style::default().bg(theme.bg).fg(theme.fg),
+                ),
+                Span::styled(bar, Style::default().bg(theme.bg).fg(theme.accent)),
+            ]));
+        }
+        UiComponentKind::Control => {
+            let lbl = p.get("label").and_then(|v| v.as_str()).unwrap_or("Action");
+            let val = p.get("value").and_then(|v| v.as_str()).unwrap_or("");
+            let hint = if val.is_empty() {
+                format!("  [{lbl}]")
+            } else {
+                format!("  [{lbl}: {val}]")
+            };
+            lines.push(Line::from(Span::styled(hint, theme.muted_style())));
+        }
+        UiComponentKind::Diagram => {
+            if let Some(title) = p.get("title").and_then(|v| v.as_str()) {
+                lines.push(Line::from(Span::styled(
+                    format!("  {title}"),
+                    theme.accent_bold(),
+                )));
+            }
+            let nodes = p
+                .get("nodes")
+                .and_then(|v| v.as_array())
+                .cloned()
+                .unwrap_or_default();
+            let labels: Vec<String> = nodes
+                .iter()
+                .filter_map(|n| {
+                    n.get("label")
+                        .and_then(|v| v.as_str())
+                        .map(|s| format!("[{s}]"))
+                })
+                .collect();
+            if !labels.is_empty() {
+                lines.push(Line::from(Span::styled(
+                    format!("  {}", labels.join(" -> ")),
+                    Style::default().bg(theme.bg).fg(theme.fg),
+                )));
+            }
+        }
+    }
+    lines
 }
 
 /// Wraps a `Line<'static>` at grapheme-cluster boundaries so every output `Line`

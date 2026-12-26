@@ -104,6 +104,7 @@ pub enum VendorReasoningWire {
     OpenRouterEffort,
     EnableThinking,
     DeepSeekThinking,
+    AnthropicAdaptiveEffort,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -120,6 +121,8 @@ pub enum ReasoningCapability {
         wire: VendorReasoningWire,
         mask: u8,
     },
+    /// Bitmask over `EFFORT_LADDER` (`0..8`) for dynamically discovered Gemini `thinkingLevel` subsets.
+    ThinkingLevelMask(u8),
     Budget {
         min: u32,
         max: u32,
@@ -249,7 +252,9 @@ impl ReasoningCapability {
                     ReasoningSupportStatus::Unknown
                 }
             }
-            (ProviderKind::Gemini, Some("https://generativelanguage.googleapis.com")) => {
+            (ProviderKind::Gemini, ep_opt)
+                if ep_opt.is_none_or(|u| u.contains("generativelanguage.googleapis.com")) =>
+            {
                 if lower.starts_with("gemini-1.")
                     || lower.starts_with("gemini-2.0")
                     || lower.contains("embedding")
@@ -332,6 +337,9 @@ impl ReasoningCapability {
             ReasoningWireOverride::Auto => {}
         }
 
+        // Minimal offline wire-format baselines used ONLY when `https://models.dev/api.json`
+        // has no catalog entry for `(kind, endpoint, model)` (e.g. air-gapped tests).
+        // Per-model discrete thinking levels are sourced dynamically from `models.dev/api.json`.
         let ep = endpoint.map(|s| s.trim_end_matches('/'));
         let lower = model.to_ascii_lowercase();
         match (kind, ep, model) {
@@ -341,23 +349,6 @@ impl ReasoningCapability {
                 "o1" | "o1-2024-12-17" | "o3" | "o3-2025-04-16" | "o3-pro" | "o4-mini"
                 | "o4-mini-2025-04-16" | "o3-mini" | "o3-mini-2025-01-31",
             ) => Self::Effort(&["low", "medium", "high"]),
-            (ProviderKind::OpenAiCompatible, Some("https://api.openai.com/v1"), _)
-                if lower.starts_with("gpt-5.2")
-                    || lower.starts_with("gpt-5.3")
-                    || lower.starts_with("gpt-5.4") =>
-            {
-                Self::Effort(&["none", "minimal", "low", "medium", "high", "xhigh"])
-            }
-            (ProviderKind::OpenAiCompatible, Some("https://api.openai.com/v1"), _)
-                if lower.starts_with("gpt-5.1") =>
-            {
-                Self::Effort(&["none", "minimal", "low", "medium", "high"])
-            }
-            (ProviderKind::OpenAiCompatible, Some("https://api.openai.com/v1"), _)
-                if lower.starts_with("gpt-5") =>
-            {
-                Self::Effort(&["minimal", "low", "medium", "high"])
-            }
             (ProviderKind::OpenAiCompatible, Some(url), _)
                 if url.contains("integrate.api.nvidia.com") || url.contains("nvidia.com") =>
             {
@@ -396,8 +387,11 @@ impl ReasoningCapability {
                     levels: &["none", "high"],
                 }
             }
-            (ProviderKind::Gemini, Some("https://generativelanguage.googleapis.com"), model) => {
-                match model {
+            (ProviderKind::Gemini, ep_opt, _)
+                if ep_opt.is_none_or(|u| u.contains("generativelanguage.googleapis.com")) =>
+            {
+                let bare = lower.strip_prefix("models/").unwrap_or(lower.as_str());
+                match bare {
                     "gemini-2.5-flash" => Self::Budget {
                         min: 1,
                         max: 24576,
@@ -413,18 +407,10 @@ impl ReasoningCapability {
                         max: 32768,
                         disable: false,
                     },
-                    m if m.starts_with("gemini-3") || m.starts_with("gemini-4") => {
-                        Self::ThinkingLevel(&["minimal", "low", "medium", "high"])
-                    }
                     _ => Self::Unavailable,
                 }
             }
-            (ProviderKind::Anthropic, _, _)
-                if lower.starts_with("claude-3-7-sonnet")
-                    || lower.starts_with("claude-sonnet-4")
-                    || lower.starts_with("claude-opus-4")
-                    || lower.starts_with("claude-haiku-4") =>
-            {
+            (ProviderKind::Anthropic, _, _) if lower.starts_with("claude-3-7-sonnet") => {
                 Self::Budget {
                     min: 1024,
                     max: 32768,
@@ -460,6 +446,7 @@ impl ReasoningCapability {
                 | Self::Vendor { .. }
                 | Self::EffortMask { .. }
                 | Self::ThinkingLevel(_)
+                | Self::ThinkingLevelMask(_)
         )
     }
 
@@ -479,7 +466,25 @@ impl ReasoningCapability {
             Self::Effort(levels) | Self::Vendor { levels, .. } | Self::ThinkingLevel(levels) => {
                 levels
             }
-            Self::EffortMask { .. } | Self::Budget { .. } | Self::Unavailable => &[],
+            Self::EffortMask { .. }
+            | Self::ThinkingLevelMask(_)
+            | Self::Budget { .. }
+            | Self::Unavailable => &[],
+        }
+    }
+
+    /// Discrete thinking-level ticks for UI effort sliders, preserving `"none"` when the
+    /// upstream catalog advertises an explicit off/toggle tier and returning `[]` for
+    /// non-reasoning or budget-only models.
+    pub fn slider_efforts(self) -> Vec<&'static str> {
+        match self {
+            Self::Effort(levels) | Self::Vendor { levels, .. } | Self::ThinkingLevel(levels) => {
+                levels.to_vec()
+            }
+            Self::EffortMask { mask, .. } | Self::ThinkingLevelMask(mask) => {
+                Self::mask_levels(mask)
+            }
+            Self::Budget { .. } | Self::Unavailable => Vec::new(),
         }
     }
 
@@ -497,6 +502,10 @@ impl ReasoningCapability {
             Self::Effort(levels) | Self::ThinkingLevel(levels) => {
                 values[0] = "auto";
                 values.extend_from_slice(levels);
+            }
+            Self::ThinkingLevelMask(mask) => {
+                values[0] = "auto";
+                values.extend(Self::mask_levels(mask));
             }
             Self::Vendor { levels, .. } => {
                 values.extend_from_slice(levels);
@@ -516,7 +525,7 @@ impl ReasoningCapability {
     }
 
     pub fn effective_effort_for(self, configured: &str) -> Option<&'static str> {
-        if let Self::EffortMask { mask, .. } = self {
+        if let Self::EffortMask { mask, .. } | Self::ThinkingLevelMask(mask) = self {
             let levels = Self::mask_levels(mask);
             if levels.is_empty() {
                 return None;
@@ -589,6 +598,18 @@ impl ReasoningCapability {
                     .map(|&s| Reasoning::Effort(s))
                     .ok_or_else(|| format!("Choose default or {}.", levels.join(", ")))
             }
+            Self::ThinkingLevelMask(mask) => {
+                if raw_lower == "auto" {
+                    return Ok(Reasoning::Default);
+                }
+                let levels = Self::mask_levels(mask);
+                let norm = canonical_effort_alias(&raw_lower);
+                levels
+                    .iter()
+                    .find(|&&s| s == norm)
+                    .map(|&s| Reasoning::Effort(s))
+                    .ok_or_else(|| format!("Choose auto or {}.", levels.join(", ")))
+            }
             Self::Budget { min, max, disable } => match raw_lower.as_str() {
                 "auto" => Ok(Reasoning::Budget(-1)),
                 "off" | "0" | "none" if disable => Ok(Reasoning::Budget(0)),
@@ -638,7 +659,21 @@ impl ReasoningCapability {
         match (self, reasoning) {
             (Self::ThinkingLevel(levels), Reasoning::Effort(value)) => {
                 if let Some(eff) = clamp_effort(value, levels, &[]) {
-                    payload["generationConfig"]["thinkingConfig"] = json!({"thinkingLevel": eff});
+                    payload["generationConfig"]["thinkingConfig"] = if eff == "none" {
+                        json!({"thinkingBudget": 0})
+                    } else {
+                        json!({"thinkingLevel": eff})
+                    };
+                }
+            }
+            (Self::ThinkingLevelMask(mask), Reasoning::Effort(value)) => {
+                let levels = Self::mask_levels(mask);
+                if let Some(eff) = clamp_effort(value, &levels, &[]) {
+                    payload["generationConfig"]["thinkingConfig"] = if eff == "none" {
+                        json!({"thinkingBudget": 0})
+                    } else {
+                        json!({"thinkingLevel": eff})
+                    };
                 }
             }
             (Self::Budget { .. }, Reasoning::Budget(n))
@@ -702,27 +737,48 @@ impl ReasoningCapability {
                     "type": if eff == "none" { "disabled" } else { "enabled" }
                 });
             }
+            VendorReasoningWire::AnthropicAdaptiveEffort => {}
         }
     }
 
     pub(crate) fn apply_anthropic(self, reasoning: Reasoning, payload: &mut Value) {
-        if let (Self::Budget { min, max, disable }, Reasoning::Budget(n)) = (self, reasoning) {
-            if n == 0 && disable {
-                payload["thinking"] = json!({ "type": "disabled" });
-            } else if n > 0 && (min..=max).contains(&(n as u32)) {
-                payload["thinking"] = json!({
-                    "type": "enabled",
-                    "budget_tokens": n,
-                });
-                let cur_max = payload
-                    .get("max_tokens")
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(4096);
-                let needed = (n as u64).saturating_add(1024);
-                if cur_max < needed {
-                    payload["max_tokens"] = json!(needed);
+        match (self, reasoning) {
+            (
+                Self::EffortMask {
+                    wire: VendorReasoningWire::AnthropicAdaptiveEffort,
+                    mask,
+                },
+                Reasoning::Effort(value),
+            ) => {
+                let levels = Self::mask_levels(mask);
+                if let Some(eff) = clamp_effort(value, &levels, &[]) {
+                    if eff == "none" {
+                        payload["thinking"] = json!({ "type": "disabled" });
+                    } else {
+                        payload["thinking"] = json!({ "type": "adaptive" });
+                        payload["output_config"] = json!({ "effort": eff });
+                    }
                 }
             }
+            (Self::Budget { min, max, disable }, Reasoning::Budget(n)) => {
+                if n == 0 && disable {
+                    payload["thinking"] = json!({ "type": "disabled" });
+                } else if n > 0 && (min..=max).contains(&(n as u32)) {
+                    payload["thinking"] = json!({
+                        "type": "enabled",
+                        "budget_tokens": n,
+                    });
+                    let cur_max = payload
+                        .get("max_tokens")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(4096);
+                    let needed = (n as u64).saturating_add(1024);
+                    if cur_max < needed {
+                        payload["max_tokens"] = json!(needed);
+                    }
+                }
+            }
+            _ => {}
         }
     }
 }
@@ -783,5 +839,132 @@ mod tests {
         let mut custom_body = json!({});
         custom_cap.apply(Reasoning::Effort("minimal"), &mut custom_body);
         assert_eq!(custom_body["reasoning_budget"], 1024);
+
+        // Dynamic thinking levels come from `models.dev/api.json` (not hardcoded model tables).
+        let catalog = crate::capabilities::ModelsDevCatalog::from_api_json_str(
+            r#"{
+              "google": {
+                "id": "google",
+                "models": {
+                  "gemini-helium": {
+                    "id": "gemini-helium",
+                    "reasoning": true,
+                    "reasoning_options": [
+                      { "type": "effort", "values": ["minimal", "low", "medium", "high", "xhigh"] }
+                    ]
+                  },
+                  "gemini-4-neon": {
+                    "id": "gemini-4-neon",
+                    "reasoning": true,
+                    "reasoning_options": [
+                      { "type": "effort", "values": ["low", "medium", "high", "xhigh"] }
+                    ]
+                  },
+                  "gemini-4-carbon": {
+                    "id": "gemini-4-carbon",
+                    "reasoning": true,
+                    "reasoning_options": [
+                      { "type": "effort", "values": ["low", "medium", "high"] }
+                    ]
+                  }
+                }
+              },
+              "anthropic": {
+                "id": "anthropic",
+                "models": {
+                  "claude-opus-4-7": {
+                    "id": "claude-opus-4-7",
+                    "reasoning": true,
+                    "reasoning_options": [
+                      { "type": "toggle" },
+                      { "type": "effort", "values": ["low", "medium", "high", "xhigh", "max"] }
+                    ]
+                  }
+                }
+              },
+              "openai": {
+                "id": "openai",
+                "models": {
+                  "gpt-4o": {
+                    "id": "gpt-4o",
+                    "reasoning": false
+                  }
+                }
+              }
+            }"#,
+            1_700_000_000,
+        )
+        .unwrap();
+
+        let resolve_cap = |kind: ProviderKind, endpoint: &str, model: &str| {
+            crate::capabilities::resolve_model_capabilities(
+                crate::capabilities::CapabilityResolveInput {
+                    kind,
+                    endpoint: Some(endpoint),
+                    model_id: model,
+                    catalog: Some(&catalog),
+                    ..Default::default()
+                },
+            )
+            .to_reasoning_capability(ReasoningWireOverride::Auto)
+        };
+
+        let helium = resolve_cap(
+            ProviderKind::Gemini,
+            "https://generativelanguage.googleapis.com",
+            "gemini-helium",
+        );
+        assert_eq!(
+            helium.slider_efforts(),
+            vec!["minimal", "low", "medium", "high", "xhigh"]
+        );
+        let mut gem_payload = json!({});
+        helium.apply_gemini(Reasoning::Effort("xhigh"), &mut gem_payload);
+        assert_eq!(
+            gem_payload["generationConfig"]["thinkingConfig"]["thinkingLevel"],
+            "xhigh"
+        );
+
+        let neon = resolve_cap(
+            ProviderKind::Gemini,
+            "https://generativelanguage.googleapis.com",
+            "models/gemini-4-neon",
+        );
+        assert_eq!(
+            neon.slider_efforts(),
+            vec!["low", "medium", "high", "xhigh"]
+        );
+
+        let carbon = resolve_cap(
+            ProviderKind::Gemini,
+            "https://generativelanguage.googleapis.com",
+            "gemini-4-carbon",
+        );
+        assert_eq!(carbon.slider_efforts(), vec!["low", "medium", "high"]);
+
+        let opus = resolve_cap(
+            ProviderKind::Anthropic,
+            "https://api.anthropic.com",
+            "claude-opus-4-7",
+        );
+        assert_eq!(
+            opus.slider_efforts(),
+            vec!["none", "low", "medium", "high", "xhigh", "max"]
+        );
+        let mut anth_on = json!({});
+        opus.apply_anthropic(Reasoning::Effort("xhigh"), &mut anth_on);
+        assert_eq!(anth_on["thinking"]["type"], "adaptive");
+        assert_eq!(anth_on["output_config"]["effort"], "xhigh");
+
+        let mut anth_off = json!({});
+        opus.apply_anthropic(Reasoning::Effort("none"), &mut anth_off);
+        assert_eq!(anth_off["thinking"]["type"], "disabled");
+
+        let gpt4o = resolve_cap(
+            ProviderKind::OpenAiCompatible,
+            "https://api.openai.com/v1",
+            "gpt-4o",
+        );
+        assert!(gpt4o.slider_efforts().is_empty());
     }
 }

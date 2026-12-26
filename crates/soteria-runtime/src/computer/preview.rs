@@ -23,14 +23,33 @@ impl Drop for Driver {
     }
 }
 #[derive(Clone)]
+enum PreviewBackend {
+    Subprocess {
+        updates: mpsc::Sender<Message>,
+        driver: Arc<Driver>,
+    },
+    /// Zero-subprocess in-process preview for `Soteria.app` Wingman mode (eliminates `--cu-hud`
+    /// cold-start latency and duplicate ObjC cursor windows while keeping window capture working).
+    InProcess { window_id: u32 },
+}
+
+#[derive(Clone)]
 pub(super) struct Preview {
     state: watch::Receiver<State>,
-    updates: mpsc::Sender<Message>,
-    driver: Arc<Driver>,
+    backend: PreviewBackend,
     offset: Option<(f64, f64)>,
 }
 
 impl Preview {
+    pub fn in_process(window_id: u32, offset: (f64, f64)) -> Self {
+        let (_signal, state) = watch::channel(State::default());
+        Self {
+            state,
+            backend: PreviewBackend::InProcess { window_id },
+            offset: Some(offset),
+        }
+    }
+
     pub async fn launch(browser: bool, cancel: &CancellationToken) -> Result<Self, String> {
         if !cfg!(target_os = "macos") {
             return Err("Computer controls require macOS".into());
@@ -98,28 +117,39 @@ impl Preview {
         });
         Ok(Self {
             state,
-            updates,
-            driver: Arc::new(Driver(task)),
+            backend: PreviewBackend::Subprocess {
+                updates,
+                driver: Arc::new(Driver(task)),
+            },
             offset: None,
         })
     }
     pub async fn call(&self, msg: Value) -> Result<Value, String> {
-        let (tx, rx) = oneshot::channel();
-        self.updates
-            .send((msg, Some(tx)))
-            .await
-            .map_err(|_| "Preview closed")?;
-        rx.await.map_err(|_| "Preview closed")?
+        match &self.backend {
+            PreviewBackend::Subprocess { updates, .. } => {
+                let (tx, rx) = oneshot::channel();
+                updates
+                    .send((msg, Some(tx)))
+                    .await
+                    .map_err(|_| "Preview closed")?;
+                rx.await.map_err(|_| "Preview closed")?
+            }
+            PreviewBackend::InProcess { .. } => Ok(json!({"ok": true})),
+        }
     }
-    pub async fn start(
+    pub async fn start_with_options(
         surface: &Surface,
         app: &str,
+        in_process: bool,
         cancel: &CancellationToken,
     ) -> Result<Self, String> {
         match surface {
             Surface::Browser(b) => Ok(b.preview.clone()),
             Surface::Native(n) => {
-                let w = &n.window;
+                let w = n.snapshot_window();
+                if in_process {
+                    return Ok(Self::in_process(w.window_id, (w.x, w.y)));
+                }
                 let mut ui = Self::launch(false, cancel).await?;
                 ui.offset = Some((w.x, w.y));
                 ui.call(json!({"type":"controls","title":format!("Soteria · {app}"),"detail":"Observing",
@@ -129,23 +159,48 @@ impl Preview {
         }
     }
     pub async fn capture(&self) -> Result<Shot, String> {
-        let image = self.call(json!({"type":"capture"})).await?;
-        Ok(Shot(
-            image["png"]
-                .as_str()
-                .filter(|v| !v.is_empty() && v.len() < 6 * 1024 * 1024)
-                .ok_or("Frame unavailable or too large")?
-                .to_string(),
-        ))
+        match &self.backend {
+            PreviewBackend::Subprocess { .. } => {
+                let image = self.call(json!({"type":"capture"})).await?;
+                Ok(Shot {
+                    base64: image["png"]
+                        .as_str()
+                        .filter(|v| !v.is_empty() && v.len() < 6 * 1024 * 1024)
+                        .ok_or("Frame unavailable or too large")?
+                        .to_string(),
+                    media_type: "image/png",
+                })
+            }
+            PreviewBackend::InProcess { window_id } => {
+                let wid = *window_id;
+                let jpg = tokio::task::spawn_blocking(move || capture_window_jpeg_base64(wid))
+                    .await
+                    .map_err(|e| e.to_string())??;
+                Ok(Shot {
+                    base64: jpg,
+                    media_type: "image/jpeg",
+                })
+            }
+        }
     }
     pub fn epoch(&self) -> u64 {
         self.state.borrow().epoch
     }
     pub fn current(&self, epoch: u64) -> bool {
         let state = self.state.borrow();
-        !state.paused && state.epoch == epoch && !self.driver.0.is_finished()
+        let alive = match &self.backend {
+            PreviewBackend::Subprocess { driver, .. } => !driver.0.is_finished(),
+            PreviewBackend::InProcess { .. } => true,
+        };
+        !state.paused && state.epoch == epoch && alive
     }
     pub async fn ready(&self, cancel: &CancellationToken) -> Result<(), String> {
+        if matches!(self.backend, PreviewBackend::InProcess { .. }) {
+            if cancel.is_cancelled() {
+                return Err("ComputerUse stopped".into());
+            }
+            return Ok(());
+        }
         let mut state = self.state.clone();
         tokio::select! {
             biased;
@@ -160,6 +215,9 @@ impl Preview {
         Ok(())
     }
     pub fn point(&self, state: &View, el: &Element, op: &str) {
+        if matches!(self.backend, PreviewBackend::InProcess { .. }) {
+            return;
+        }
         let [x, y, w, h] = el.rect;
         let x = x as f64 + w as f64 / 2.;
         let y = y as f64 + h as f64 / 2.;
@@ -173,6 +231,9 @@ impl Preview {
         );
     }
     pub fn point_xy(&self, x: f64, y: f64, width: f64, height: f64, op: &str, detail: &str) {
+        let PreviewBackend::Subprocess { updates, .. } = &self.backend else {
+            return;
+        };
         let mut update = json!({
             "type": "show",
             "title": "Soteria · ComputerUse",
@@ -186,6 +247,30 @@ impl Preview {
             update["cursor_x"] = (x + dx).into();
             update["cursor_y"] = (y + dy).into();
         }
-        let _ = self.updates.try_send((update, None));
+        let _ = updates.try_send((update, None));
     }
+}
+
+fn capture_window_jpeg_base64(window_id: u32) -> Result<String, String> {
+    use base64::Engine;
+    let tmp = std::env::temp_dir().join(format!(
+        "soteria-wingman-win-{window_id}-{}.jpg",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let wid_arg = window_id.to_string();
+    let status = std::process::Command::new("/usr/sbin/screencapture")
+        .args(["-x", "-o", "-t", "jpg", "-l", &wid_arg])
+        .arg(&tmp)
+        .status()
+        .map_err(|e| format!("screencapture failed: {e}"))?;
+    if !status.success() {
+        let _ = std::fs::remove_file(&tmp);
+        return Err("Window capture blocked (grant Screen Recording).".into());
+    }
+    let bytes = std::fs::read(&tmp).map_err(|e| format!("Failed reading window capture: {e}"))?;
+    let _ = std::fs::remove_file(&tmp);
+    if bytes.is_empty() || bytes.len() > 8 * 1024 * 1024 {
+        return Err("Window capture unavailable or too large.".into());
+    }
+    Ok(base64::engine::general_purpose::STANDARD.encode(bytes))
 }

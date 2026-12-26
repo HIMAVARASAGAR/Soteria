@@ -80,9 +80,158 @@ fn str_field<'a>(obj: &'a Value, key: &str) -> Option<&'a str> {
         .filter(|s| !s.is_empty())
 }
 
+/// Returns `true` when `command` consists solely of non-mutating, non-networked,
+/// injection-free inspection commands eligible for auto-approval in `PermissionMode::AllowBasic`
+/// (`ls`, `cat`, `rg`, `grep`, `find` without `-exec`/`-delete`, `git status`/`diff`/`log`, `cargo check`).
+pub fn is_safe_basic_shell_command(command: &str) -> bool {
+    let trimmed = command.trim();
+    if trimmed.is_empty()
+        || host_shell_denial(trimmed).is_some()
+        || destructive_shell(trimmed)
+        || PRIVILEGE_SHELL_RE.is_match(trimmed)
+        || NETWORK_SHELL_RE.is_match(trimmed)
+        || trimmed
+            .chars()
+            .any(|c| matches!(c, '>' | '<' | '`' | '$' | '\n' | '\r' | '(' | ')'))
+    {
+        return false;
+    }
+
+    // Split top-level `&&`, `||`, `;`, or `|` segments while honoring single/double quotes.
+    let mut segments: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let mut chars = trimmed.chars().peekable();
+    let mut in_single = false;
+    let mut in_double = false;
+    while let Some(c) = chars.next() {
+        match c {
+            '\'' if !in_double => {
+                in_single = !in_single;
+                cur.push(c);
+            }
+            '"' if !in_single => {
+                in_double = !in_double;
+                cur.push(c);
+            }
+            '\\' if !in_single => {
+                cur.push(c);
+                if let Some(next) = chars.next() {
+                    cur.push(next);
+                }
+            }
+            ';' if !in_single && !in_double => {
+                segments.push(std::mem::take(&mut cur));
+            }
+            '|' | '&' if !in_single && !in_double => {
+                if chars.peek().copied() == Some(c) {
+                    let _ = chars.next();
+                }
+                segments.push(std::mem::take(&mut cur));
+            }
+            _ => cur.push(c),
+        }
+    }
+    if in_single || in_double {
+        return false;
+    }
+    segments.push(cur);
+
+    segments.iter().all(|seg| {
+        let tokens: Vec<&str> = seg.split_ascii_whitespace().collect();
+        let Some(&first) = tokens.first() else {
+            return false;
+        };
+        if first.contains('=') || first.contains('/') {
+            return false;
+        }
+        match first {
+            "ls" | "cat" | "head" | "tail" | "wc" | "pwd" | "which" | "whoami" | "uname"
+            | "stat" | "file" => true,
+            "rg" | "grep" => !tokens.iter().any(|t| t.starts_with("--pre")),
+            "find" => !tokens.iter().any(|t| {
+                matches!(
+                    t.to_ascii_lowercase().as_str(),
+                    "-delete"
+                        | "-exec"
+                        | "-execdir"
+                        | "-ok"
+                        | "-okdir"
+                        | "-fls"
+                        | "-fprint"
+                        | "-fprint0"
+                        | "-fprintf"
+                )
+            }),
+            "git" => {
+                let mut idx = 1;
+                while idx < tokens.len() {
+                    match tokens[idx] {
+                        "--no-pager" => idx += 1,
+                        "-C" => idx += 2,
+                        sub => {
+                            return matches!(
+                                sub,
+                                "status"
+                                    | "diff"
+                                    | "log"
+                                    | "show"
+                                    | "branch"
+                                    | "rev-parse"
+                                    | "ls-files"
+                            );
+                        }
+                    }
+                }
+                false
+            }
+            "cargo" => {
+                matches!(
+                    tokens.get(1).copied(),
+                    Some("check" | "clippy" | "metadata" | "version" | "--version")
+                ) && !tokens.contains(&"--fix")
+            }
+            _ => false,
+        }
+    })
+}
+
+/// Extracts a normalized command prefix (e.g. `"cargo test"`, `"git status"`, `"ls"`)
+/// for session-scoped command-prefix whitelisting when safe.
+pub fn bash_command_prefix(command: &str) -> Option<String> {
+    let trimmed = command.trim();
+    if trimmed.is_empty()
+        || host_shell_denial(trimmed).is_some()
+        || PRIVILEGE_SHELL_RE.is_match(trimmed)
+        || destructive_shell(trimmed)
+        || NETWORK_SHELL_RE.is_match(trimmed)
+    {
+        return None;
+    }
+    let tokens: Vec<&str> = trimmed
+        .split(|c: char| c.is_ascii_whitespace() || matches!(c, ';' | '|' | '&'))
+        .filter(|s| !s.is_empty() && !s.contains('='))
+        .collect();
+    let first = (*tokens.first()?).rsplit('/').next()?;
+    if first.is_empty() {
+        return None;
+    }
+    let two_word = matches!(
+        first,
+        "git" | "cargo" | "swift" | "npm" | "pnpm" | "yarn" | "python" | "python3" | "uv" | "go"
+    );
+    if two_word
+        && let Some(&second) = tokens.get(1)
+        && !second.starts_with('-')
+    {
+        Some(format!("{first} {second}"))
+    } else {
+        Some(first.to_string())
+    }
+}
+
 /// Deterministic workspace tools and ComputerUse support reusable tool-scoped approvals for the active session.
 pub fn session_grant_key(tool: &str, input: &Value) -> Option<String> {
-    if matches!(tool, "Write" | "Edit" | "ComputerUse") {
+    if matches!(tool, "Write" | "Edit" | "ApplyPatch" | "ComputerUse") {
         return Some(format!("tool:{tool}"));
     }
     if tool == "Bash" {
@@ -316,4 +465,39 @@ fn destructive_phrase_boundaries_prevent_grant_reuse() {
     }
     assert!(!destructive_shell("platform -r"));
     assert!(!destructive_shell("git reset --harder"));
+}
+
+#[test]
+fn safe_basic_shell_commands_allow_readonly_and_reject_mutations_or_redirections() {
+    for safe in [
+        "ls -la",
+        "cat Cargo.toml",
+        "rg PermissionMode crates/",
+        "find crates -name '*.rs'",
+        "git status && git diff --stat",
+        "cargo check -p soteria-security",
+    ] {
+        assert!(is_safe_basic_shell_command(safe), "expected safe: {safe}");
+    }
+    for unsafe_cmd in [
+        "ls > out.txt",
+        "cat $(whoami)",
+        "find . -delete",
+        "find . -exec rm {} ;",
+        "git commit -m test",
+        "git push origin main",
+        "cargo clippy --fix",
+        "cargo build",
+        "rm foo.txt",
+        "python3 -c 'open(\"a\",\"w\")'",
+    ] {
+        assert!(
+            !is_safe_basic_shell_command(unsafe_cmd),
+            "expected unsafe: {unsafe_cmd}"
+        );
+    }
+    assert_eq!(
+        bash_command_prefix("cargo check --workspace"),
+        Some("cargo check".into())
+    );
 }

@@ -2,7 +2,6 @@
 //! tracks authentication state and capability boundaries (read vs write), and delegates lifecycle to McpManager.
 
 use crate::mcp::{McpConnectionStatus, McpManager, McpServerConfig, StoredOAuthToken};
-use crate::web_search::EXA_HOSTED_MCP_URL;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use tokio_util::sync::CancellationToken;
@@ -54,11 +53,11 @@ struct CatalogTemplate {
 
 const BUILTIN_CONNECTOR_CATALOG: &[CatalogTemplate] = &[
     CatalogTemplate {
-        id: "exa",
-        display_name: "Exa Hosted Web Search",
+        id: "embedded-browser",
+        display_name: "Native WebKit Browser",
         category: "Web & Research",
-        description: "Built-in hosted Streamable HTTP MCP web search & page extraction (WebSearch / WebFetch).",
-        endpoint: EXA_HOSTED_MCP_URL,
+        description: "Built-in native WebKit browser & headless HTTP web search / page extraction (WebSearch / WebFetch).",
+        endpoint: "soteria://browser",
         requires_auth: false,
     },
     CatalogTemplate {
@@ -117,7 +116,7 @@ impl ConnectorRegistry {
         let mut by_id: BTreeMap<String, ConnectorDescriptor> = BTreeMap::new();
 
         for tpl in BUILTIN_CONNECTOR_CATALOG {
-            let built_in_connected = tpl.id == "exa";
+            let built_in_connected = tpl.id == "embedded-browser";
             by_id.insert(
                 tpl.id.to_string(),
                 ConnectorDescriptor {

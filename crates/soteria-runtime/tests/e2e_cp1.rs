@@ -159,8 +159,8 @@ async fn e2e_read_only_allows_read_and_denies_edit_without_mutating_file() {
     let out = session
         .submit_user_turn("inspect sample.txt then edit beta")
         .await
-        .expect_err("the runtime terminates the denied turn");
-    assert!(out.starts_with("Blocked:") && out.contains("read-only"));
+        .expect("recoverable policy denial lets the model explain the restriction");
+    assert!(out.contains("read-only"), "unexpected output: {out}");
     assert_eq!(std::fs::read_to_string(&target).unwrap(), "alpha\nbeta\n");
 
     let replay = storage

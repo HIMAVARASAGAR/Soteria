@@ -302,7 +302,7 @@ pub fn find_window(
     }
 }
 
-pub(crate) fn launch_target(
+pub fn launch_target(
     app_query: &str,
     isolate_agent_browser: bool,
     url: Option<&str>,

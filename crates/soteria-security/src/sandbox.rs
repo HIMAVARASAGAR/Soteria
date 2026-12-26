@@ -155,6 +155,26 @@ pub fn build_hardened_container_args(cfg: &HardenedContainerConfig) -> Result<Ve
     Ok(out)
 }
 
+/// Generates a read-only computer-wide macOS Seatbelt profile that permits non-credential
+/// inspection across the machine while blocking all filesystem writes and network egress.
+pub fn build_readonly_computer_seatbelt_profile() -> String {
+    let denied = crate::trust::sensitive_credential_dirs();
+    let mut profile = String::from(
+        "(version 1)\n(deny default)\n(allow process-fork)\n(allow process-exec*)\n(allow sysctl-read)\n(allow file-read*)\n(deny file-write*)\n(allow file-write* (literal \"/dev/null\") (literal \"/dev/zero\"))\n(deny network*)\n",
+    );
+    for d in denied {
+        let escaped = d
+            .display()
+            .to_string()
+            .replace('\\', "\\\\")
+            .replace('"', "\\\"");
+        profile.push_str(&format!(
+            "(deny file-read* file-write* (subpath \"{escaped}\"))\n"
+        ));
+    }
+    profile
+}
+
 /// Generates a minimal macOS Seatbelt (`sandbox-exec -p`) profile confining writes to `writable_dir`
 /// and blocking outbound network when `allow_network == false`.
 pub fn build_macos_seatbelt_profile(writable_dir: Option<&Path>, allow_network: bool) -> String {

@@ -2687,6 +2687,7 @@ name = "soteria-cli"
 version = "0.19.0-beta.4"
 dependencies = [
  "anyhow",
+ "chrono",
  "clap",
  "serde",
  "serde_json",
@@ -2701,6 +2702,7 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "uuid",
 ]
 
 [[package]]

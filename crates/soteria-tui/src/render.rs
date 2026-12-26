@@ -161,6 +161,7 @@ fn render_header(
     let (mode, color) = match state.permission_mode {
         PermissionMode::ReadOnly => ("Read-only", theme.muted),
         PermissionMode::Ask => ("Ask", theme.muted),
+        PermissionMode::AllowBasic => ("Basic", theme.accent),
         PermissionMode::AllowEditsSession => ("Edits", theme.accent),
         PermissionMode::FullAccess => ("Full access", theme.warning),
     };

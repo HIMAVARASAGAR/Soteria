@@ -32,24 +32,24 @@ impl GeminiAdapter {
             .connect_timeout(std::time::Duration::from_secs(15))
             .build()
             .map_err(|e| ProviderError::Transport(e.to_string()))?;
-        let base_url = cfg
+        let raw_base = cfg
             .base_url
-            .clone()
-            .unwrap_or_else(|| "https://generativelanguage.googleapis.com".into())
-            .trim_end_matches('/')
-            .to_string();
+            .as_deref()
+            .unwrap_or("https://generativelanguage.googleapis.com");
+        let base_url =
+            crate::discovery::normalize_provider_base_url(ProviderKind::Gemini, raw_base);
         Ok(Self {
             client,
             base_url,
             api_key,
             model: cfg.model.clone(),
-            max_retries: 2,
+            max_retries: 1,
         })
     }
 
     fn build_payload(&self, req: &ProviderChatRequest) -> Value {
         let mut body = json!({
-            "contents":req.messages.iter().filter_map(turn).collect::<Vec<_>>(),
+            "contents":build_contents(&req.messages),
             "generationConfig":{"maxOutputTokens":req.max_tokens.unwrap_or(4096)}
         });
         let policy = crate::ReasoningCapability::for_model_resolved(
@@ -117,7 +117,19 @@ impl GeminiAdapter {
                 }
                 Err(error) => classify_network_error(&error, url),
             };
-            if !failure.retryable || retries >= self.max_retries {
+            let quota_exhausted = failure.status == Some(429)
+                && failure
+                    .raw_detail
+                    .as_deref()
+                    .or(Some(failure.message.as_str()))
+                    .is_some_and(|s| {
+                        let lower = s.to_ascii_lowercase();
+                        lower.contains("exceeded your current quota")
+                            || lower.contains("spending cap")
+                            || lower.contains("spend cap")
+                            || lower.contains("billing")
+                    });
+            if !failure.retryable || quota_exhausted || retries >= self.max_retries {
                 return Err(ProviderError::from_classified(failure));
             }
             let pause = compute_retry_delay(retries, failure.retry_after, 30_000);
@@ -160,6 +172,28 @@ fn schema(node: &Value) -> Value {
     Value::Object(fields.collect::<Map<_, _>>())
 }
 
+fn build_contents(messages: &[ProviderMessage]) -> Vec<Value> {
+    let mut out: Vec<Value> = Vec::new();
+    for msg in messages {
+        let Some(entry) = turn(msg) else { continue };
+        let is_fn_response = matches!(msg, ProviderMessage::Tool { .. });
+        if is_fn_response
+            && let Some(prev) = out.last_mut()
+            && prev["role"] == "user"
+            && prev["parts"]
+                .as_array()
+                .is_some_and(|arr| arr.iter().all(|p| p.get("functionResponse").is_some()))
+            && let (Some(prev_parts), Some(new_parts)) =
+                (prev["parts"].as_array_mut(), entry["parts"].as_array())
+        {
+            prev_parts.extend(new_parts.iter().cloned());
+            continue;
+        }
+        out.push(entry);
+    }
+    out
+}
+
 fn turn(message: &ProviderMessage) -> Option<Value> {
     use ProviderMessage::*;
     let (role, parts) = match message {
@@ -176,9 +210,13 @@ fn turn(message: &ProviderMessage) -> Option<Value> {
                 .iter()
                 .filter(|s| !s.is_empty())
                 .map(|s| json!({"text":s}));
-            let calls = tool_calls
-                .iter()
-                .map(|call| json!({"functionCall":{"name":call.name,"args":call.arguments}}));
+            let calls = tool_calls.iter().map(|call| {
+                let mut part = json!({"functionCall":{"name":call.name,"args":call.arguments}});
+                if let Some(sig) = call.thought_signature.as_deref().filter(|s| !s.is_empty()) {
+                    part["thoughtSignature"] = Value::String(sig.to_owned());
+                }
+                part
+            });
             ("model", prose.chain(calls).collect())
         }
         User { content } => ("user", vec![json!({"text":content})]),
@@ -219,10 +257,18 @@ impl Events {
         }
         let call = &part["functionCall"];
         if let Some(name) = call["name"].as_str() {
+            let thought_signature = part["thoughtSignature"]
+                .as_str()
+                .or_else(|| part["thought_signature"].as_str())
+                .or_else(|| call["thoughtSignature"].as_str())
+                .or_else(|| call["thought_signature"].as_str())
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
             let item = ToolCallItem {
                 arguments: call.get("args").cloned().unwrap_or_else(|| json!({})),
                 name: name.into(),
                 id: format!("gem_{}", Uuid::new_v4().simple()),
+                thought_signature,
             };
             let _ = self.sink.send(StreamChunk::ToolCall(item)).await;
         }
@@ -475,5 +521,126 @@ mod regression {
             Err(ProviderError::Http { status: 400, .. })
         ));
         assert!(rx.is_empty());
+    }
+
+    #[tokio::test]
+    async fn runtime_status_tool_round_trip_preserves_thought_signature_on_first_function_call() {
+        let adapter = GeminiAdapter::from_config(&ResolvedProviderConfig {
+            kind: ProviderKind::Gemini,
+            base_url: None,
+            api_key: Some("fixture".into()),
+            model: "gemini-4-carbon".into(),
+        })
+        .unwrap();
+
+        // Step 1: Incoming Gemini 4 SSE frame emits RuntimeStatus functionCall with thoughtSignature
+        // plus a parallel second functionCall without thoughtSignature.
+        let (sink, mut rx) = mpsc::channel(8);
+        let mut events = Events {
+            sink,
+            reason: "STOP".into(),
+        };
+        let sig = "EoYBCk4aTAorChkKBG5hbWUSEQoPUnVudGltZVN0YXR1cw==";
+        let sse_frame = json!({
+            "candidates": [{
+                "finishReason": "STOP",
+                "content": {
+                    "role": "model",
+                    "parts": [
+                        { "text": "Inspecting live Soteria runtime status...", "thought": true },
+                        {
+                            "functionCall": {
+                                "name": "RuntimeStatus",
+                                "args": { "section": "all" }
+                            },
+                            "thoughtSignature": sig
+                        },
+                        {
+                            "functionCall": {
+                                "name": "Read",
+                                "args": { "file_path": "Cargo.toml", "start_line": 1, "end_line": 20 }
+                            }
+                        }
+                    ]
+                }
+            }]
+        });
+        events
+            .accept(&format!("data: {sse_frame}"))
+            .await
+            .expect("SSE parse");
+
+        assert!(matches!(rx.try_recv(), Ok(StreamChunk::ThinkingDelta(_))));
+        let StreamChunk::ToolCall(first_call) = rx.try_recv().expect("first tool call") else {
+            panic!("expected first ToolCall");
+        };
+        let StreamChunk::ToolCall(second_call) = rx.try_recv().expect("second tool call") else {
+            panic!("expected second ToolCall");
+        };
+        assert_eq!(first_call.name, "RuntimeStatus");
+        assert_eq!(first_call.thought_signature.as_deref(), Some(sig));
+        assert_eq!(second_call.name, "Read");
+        assert_eq!(second_call.thought_signature, None);
+
+        // Step 2: Persist in conversation history and build the functionResponse follow-up request.
+        let req = ProviderChatRequest {
+            model: "gemini-4-carbon".into(),
+            messages: vec![
+                ProviderMessage::System {
+                    content: "Soteria test prompt".into(),
+                },
+                ProviderMessage::User {
+                    content: "What is your current runtime status?".into(),
+                },
+                ProviderMessage::Assistant {
+                    content: None,
+                    tool_calls: vec![first_call.clone(), second_call.clone()],
+                },
+                ProviderMessage::Tool {
+                    tool_call_id: first_call.id.clone(),
+                    name: "RuntimeStatus".into(),
+                    content: "Trust mode: Trusted".into(),
+                    is_error: false,
+                },
+                ProviderMessage::Tool {
+                    tool_call_id: second_call.id.clone(),
+                    name: "Read".into(),
+                    content: "   1 | [workspace]".into(),
+                    is_error: false,
+                },
+            ],
+            tools: vec![],
+            max_tokens: Some(2048),
+            reasoning: crate::Reasoning::Effort("medium"),
+            reasoning_override: None,
+        };
+        let payload = adapter.build_payload(&req);
+        let contents = payload["contents"].as_array().expect("contents array");
+        assert_eq!(contents.len(), 3, "user -> model(calls) -> user(responses)");
+        assert_eq!(contents[1]["role"], "model");
+        assert_eq!(
+            contents[1]["parts"][0]["functionCall"]["name"],
+            "RuntimeStatus"
+        );
+        assert_eq!(
+            contents[1]["parts"][0]["thoughtSignature"],
+            Value::String(sig.to_string()),
+            "thoughtSignature must echo back verbatim on the exact first functionCall part"
+        );
+        assert_eq!(contents[1]["parts"][1]["functionCall"]["name"], "Read");
+        assert!(
+            contents[1]["parts"][1].get("thoughtSignature").is_none(),
+            "unsigned parallel functionCall parts must not fabricate a thoughtSignature"
+        );
+        assert_eq!(contents[2]["role"], "user");
+        assert_eq!(
+            contents[2]["parts"].as_array().unwrap().len(),
+            2,
+            "parallel functionResponse parts must merge into one user turn"
+        );
+        assert_eq!(
+            contents[2]["parts"][0]["functionResponse"]["name"],
+            "RuntimeStatus"
+        );
     }
 }

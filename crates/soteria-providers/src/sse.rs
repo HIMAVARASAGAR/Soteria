@@ -103,6 +103,7 @@ pub(crate) struct PendingCall {
     pub id: String,
     pub name: String,
     pub arguments: String,
+    pub thought_signature: Option<String>,
 }
 impl PendingCall {
     pub fn complete(self, fallback: String) -> StreamChunk {
@@ -115,6 +116,7 @@ impl PendingCall {
             },
             name: self.name,
             arguments: args,
+            thought_signature: self.thought_signature,
         })
     }
 }

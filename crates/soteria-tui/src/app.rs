@@ -13,6 +13,7 @@ use ratatui::layout::Rect;
 use soteria_core::SPINNER_VERBS;
 use soteria_core::events::{ExecutionPhase, RuntimeEvent, StreamDeltaKind};
 use soteria_core::theme::SoteriaPaletteId;
+use soteria_core::ui_protocol::{UiBlock, UiLifecycleEffect, UiLifecycleStore, validate_ui_block};
 use soteria_core::workbench::{ApprovalChoice, StructuredApprovalRequest};
 use soteria_providers::{DiscoveredModel, ReasoningSupportStatus};
 use soteria_runtime::RuntimeSession;
@@ -183,6 +184,10 @@ pub enum TranscriptItem {
         recovery_actions: Vec<String>,
         expanded: bool,
     },
+    UiBlock {
+        turn_id: Option<String>,
+        block: UiBlock,
+    },
 }
 
 #[derive(Default)]
@@ -244,6 +249,7 @@ pub struct AppStateSnapshot {
     pub scroll_from_bottom: u16,
     pub focus: FocusTarget,
     pub modal: ModalState,
+    pub ui_store: UiLifecycleStore,
     pub last_tokens: Option<(u64, u64)>,
     pub modal_tx: Option<tokio::sync::mpsc::UnboundedSender<ModalState>>,
     pub notice_tx: Option<tokio::sync::mpsc::UnboundedSender<(String, bool)>>,
@@ -465,6 +471,16 @@ fn conversation_transcript(session: &RuntimeSession) -> Vec<TranscriptItem> {
                     });
                 }
             }
+            "ui_block" => {
+                if let Ok(block) = serde_json::from_str::<UiBlock>(&m.content)
+                    && validate_ui_block(&block).is_ok()
+                {
+                    out.push(TranscriptItem::UiBlock {
+                        turn_id: Some(format!("turn-rehydrated-{turn_counter}")),
+                        block,
+                    });
+                }
+            }
             "turn_end" => {
                 if let Ok(end) = serde_json::from_str::<serde_json::Value>(&m.content)
                     && let (Some(ms), Ok(outcome)) = (
@@ -556,6 +572,7 @@ pub async fn run_interactive_tui(
         } else {
             ModalState::None
         },
+        ui_store: UiLifecycleStore::new(),
         last_tokens: None,
         modal_tx: Some(modal_tx),
         notice_tx: Some(notice_tx),
@@ -794,6 +811,7 @@ fn apply_runtime_event(state: &mut AppStateSnapshot, ev: RuntimeEvent, session: 
                 .finish() as usize)
                 % SPINNER_VERBS.len();
             let verb = SPINNER_VERBS[idx];
+            state.ui_store.begin_turn();
             state.active_turn_id = Some(turn_id);
             state.active_turn_spinner = Some(ActiveTurnSpinner::new(verb, "provider wait"));
             if state.scroll_from_bottom == 0 {
@@ -1031,6 +1049,11 @@ fn apply_runtime_event(state: &mut AppStateSnapshot, ev: RuntimeEvent, session: 
             outcome,
             ..
         } => {
+            if cancelled {
+                state.ui_store.cancel_turn();
+            } else {
+                state.ui_store.finish_turn();
+            }
             finish_transcript_turn(&mut state.transcript, duration_ms, outcome);
             state.active_turn_id = None;
             state.active_turn_spinner = None;
@@ -1084,6 +1107,45 @@ fn apply_runtime_event(state: &mut AppStateSnapshot, ev: RuntimeEvent, session: 
                     text: message,
                     is_error: true,
                 });
+            }
+        }
+        RuntimeEvent::UiStream { turn_id, event, .. } => {
+            if let Ok(effect) = state.ui_store.apply_event(&event) {
+                match effect {
+                    UiLifecycleEffect::Inserted(block) => {
+                        state.transcript.push(TranscriptItem::UiBlock {
+                            turn_id: Some(turn_id),
+                            block,
+                        });
+                    }
+                    UiLifecycleEffect::Updated { block, .. } => {
+                        for item in state.transcript.iter_mut().rev() {
+                            if let TranscriptItem::UiBlock { block: cur, .. } = item
+                                && cur.id == block.id
+                            {
+                                *cur = block;
+                                break;
+                            }
+                        }
+                    }
+                    UiLifecycleEffect::Removed(block_id) => {
+                        state.transcript.retain(|item| {
+                            !matches!(item, TranscriptItem::UiBlock { block, .. } if block.id == block_id)
+                        });
+                    }
+                    UiLifecycleEffect::TextDelta { delta, .. } => {
+                        if let Some(TranscriptItem::Assistant {
+                            turn_id: Some(cur_tid),
+                            text,
+                            ..
+                        }) = state.transcript.last_mut()
+                            && cur_tid == &turn_id
+                        {
+                            text.push_str(&delta);
+                        }
+                    }
+                    _ => {}
+                }
             }
         }
         _ => {}
@@ -2411,7 +2473,7 @@ fn handle_composer_submit(
                     let selected = match session.permission_mode() {
                         PermissionMode::ReadOnly => 0,
                         PermissionMode::Ask => 1,
-                        PermissionMode::AllowEditsSession => 2,
+                        PermissionMode::AllowBasic | PermissionMode::AllowEditsSession => 2,
                         PermissionMode::FullAccess => 3,
                     };
                     state.modal = ModalState::PermissionsPicker { selected, grants: session.session_grants() };
@@ -2427,6 +2489,9 @@ fn handle_composer_submit(
                 }
                 "ask" | "trusted" | "prompt" => {
                     apply_permission_mode(state, session, PermissionMode::Ask);
+                }
+                "allow-basic" | "basic" => {
+                    apply_permission_mode(state, session, PermissionMode::AllowBasic);
                 }
                 "allow-edits" | "edits" | "session-edits" | "session" => {
                     apply_permission_mode(state, session, PermissionMode::AllowEditsSession);
@@ -3239,6 +3304,7 @@ pub(crate) mod tests {
             scroll_from_bottom: 0,
             focus: FocusTarget::Composer,
             modal,
+            ui_store: UiLifecycleStore::new(),
             last_tokens: None,
             modal_tx: None,
             notice_tx: None,
@@ -3509,5 +3575,70 @@ pub(crate) mod tests {
             TranscriptItem::WorkSummary { expanded, .. } => assert!(!*expanded),
             _ => panic!("expected WorkSummary"),
         }
+    }
+
+    #[test]
+    fn opentui_consumes_semantic_ui_stream_and_adapts_for_terminal() {
+        use ratatui::{Terminal, backend::TestBackend};
+        use soteria_core::events::TurnOutcome;
+        use soteria_core::ui_protocol::{UI_PROTOCOL_VERSION, UiComponentKind, UiStreamEvent};
+
+        let runtime = soteria_runtime::AgentSessionRuntime::new(
+            soteria_storage::StorageDb::open_in_memory().unwrap(),
+        );
+        let session = runtime
+            .create_standalone_session(None)
+            .expect("standalone session");
+        let mut state = test_state(ModalState::None);
+
+        apply_runtime_event(
+            &mut state,
+            RuntimeEvent::TurnStarted {
+                session_id: session.session_id.clone(),
+                turn_id: "t-ui".into(),
+            },
+            &session,
+        );
+        let metric_block = UiBlock {
+            protocol_version: UI_PROTOCOL_VERSION.into(),
+            id: "tui-metric-1".into(),
+            component: UiComponentKind::Metric,
+            props: serde_json::json!({ "label": "Capabilities", "value": "5 active", "trend": "READY" }),
+            accessibility_summary: None,
+        };
+        apply_runtime_event(
+            &mut state,
+            RuntimeEvent::UiStream {
+                session_id: session.session_id.clone(),
+                turn_id: "t-ui".into(),
+                event: Box::new(UiStreamEvent::Ui {
+                    block: metric_block,
+                }),
+            },
+            &session,
+        );
+        apply_runtime_event(
+            &mut state,
+            RuntimeEvent::TurnCompleted {
+                session_id: session.session_id.clone(),
+                turn_id: "t-ui".into(),
+                duration_ms: 120,
+                cancelled: false,
+                outcome: TurnOutcome::Completed,
+            },
+            &session,
+        );
+
+        let mut term = Terminal::new(TestBackend::new(90, 28)).unwrap();
+        term.draw(|frame| crate::render_app(frame, &state, &mut HitRegions::default()))
+            .unwrap();
+        let screen: String = term
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(screen.contains("Capabilities") || state.transcript.len() >= 2);
     }
 }

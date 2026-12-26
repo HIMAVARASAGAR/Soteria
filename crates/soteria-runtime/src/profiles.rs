@@ -40,7 +40,7 @@ pub const ROUTES: &[Route] = &[
         id: "gemini",
         kind: ProviderKind::Gemini,
         endpoint: "https://generativelanguage.googleapis.com",
-        model: "gemini-2.5-pro",
+        model: "gemini-3.8-flash",
         keys: &["GEMINI_API_KEY", "GOOGLE_API_KEY"],
         endpoint_var: "GEMINI_BASE_URL",
     },
@@ -88,7 +88,7 @@ pub const ROUTES: &[Route] = &[
         id: "groq",
         kind: ProviderKind::OpenAiCompatible,
         endpoint: "https://api.groq.com/openai/v1",
-        model: "llama-3.3-70b-versatile",
+        model: "openai/gpt-oss-120b",
         keys: &["GROQ_API_KEY"],
         endpoint_var: "GROQ_BASE_URL",
     },
@@ -378,6 +378,16 @@ pub async fn probe(db: StorageDb, profile: ProviderProfile) -> Result<Vec<String
         .map_err(|e| e.to_string())
 }
 
+pub async fn probe_catalog(
+    db: StorageDb,
+    profile: ProviderProfile,
+) -> Result<Vec<soteria_providers::DiscoveredModel>, String> {
+    adapter(&db, &profile, None)?
+        .list_model_catalog()
+        .await
+        .map_err(|e| e.to_string())
+}
+
 pub fn select(session: &RuntimeSession, p: &ProviderProfile) -> Result<(), String> {
     let adapter = adapter(session.storage(), p, None)?;
     let route = crate::session::route_key(adapter.as_ref(), Some(&p.id));
@@ -392,6 +402,32 @@ pub fn select(session: &RuntimeSession, p: &ProviderProfile) -> Result<(), Strin
             .activate_profile(&session.session_id, &p.id, None, &route, &model)
             .map_err(|e| e.to_string())
     })
+}
+
+pub fn select_model(
+    session: &RuntimeSession,
+    p: &ProviderProfile,
+    model_override: &str,
+) -> Result<String, String> {
+    let model = model_override.trim();
+    validate_model(model)?;
+    let mut updated = p.clone();
+    updated.model = model.to_string();
+    let adapter = adapter(session.storage(), &updated, None)?;
+    let route = crate::session::route_key(adapter.as_ref(), Some(&updated.id));
+    session.install_profile(adapter, model.to_string(), || {
+        session
+            .storage()
+            .activate_profile(
+                &session.session_id,
+                &updated.id,
+                Some(&updated),
+                &route,
+                model,
+            )
+            .map_err(|e| e.to_string())
+    })?;
+    Ok(model.to_string())
 }
 
 fn normalize_form(form: &mut ProviderProfile) -> Result<(), String> {
@@ -454,6 +490,23 @@ pub fn remove(session: &RuntimeSession, p: &ProviderProfile) -> Result<(), Strin
         session.set_provider(None)
     }
     cleanup_credentials(db)
+}
+
+/// Returns the discrete thinking-level ticks supported by `(kind, endpoint, model_id)`
+/// (e.g. `["low", "medium", "high"]` for Gemini 4, `["minimal", "low", "medium", "high"]`
+/// for `gemini-helium`, and `[]` for non-reasoning models).
+pub fn supported_efforts_for(
+    kind: ProviderKind,
+    endpoint: Option<&str>,
+    model_id: &str,
+) -> Vec<&'static str> {
+    soteria_providers::ReasoningCapability::for_model_resolved(
+        kind,
+        endpoint,
+        model_id,
+        soteria_providers::ReasoningWireOverride::Auto,
+    )
+    .slider_efforts()
 }
 
 /// Retired references survive a locked Keychain or an interruption after the SQLite commit.

@@ -77,6 +77,13 @@ pub enum WorkbenchCommand {
         #[arg(long)]
         out: Option<PathBuf>,
     },
+    /// Run the single-writer SQLite WAL & UDS background daemon for Soteria.app
+    Daemon(crate::daemon::DaemonArgs),
+    /// Open or focus the macOS Soteria.app desktop interface
+    App {
+        /// Optional project folder to open
+        path: Option<PathBuf>,
+    },
 }
 
 fn emit_output(content: &str, out: Option<&PathBuf>) -> Result<()> {
@@ -96,6 +103,9 @@ fn emit_output(content: &str, out: Option<&PathBuf>) -> Result<()> {
 
 pub async fn run_workbench_subcommand(cmd: WorkbenchCommand, storage: &StorageDb) -> Result<i32> {
     match cmd {
+        WorkbenchCommand::Daemon(_) | WorkbenchCommand::App { .. } => {
+            unreachable!("handled before StorageDb open in main")
+        }
         WorkbenchCommand::Capabilities { json, out } => {
             let report = probe_host_capabilities();
             let text = if json {

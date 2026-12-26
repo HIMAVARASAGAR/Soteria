@@ -18,9 +18,11 @@ pub mod skills;
 pub mod tasks;
 pub mod tools;
 pub mod web_search;
+pub mod wingman;
 pub mod worktree;
 
 pub use compact::{CompactionOutcome, compact_conversation_history};
+pub use computer::WingmanOperatingMode;
 pub use connectors::{ConnectorAuthState, ConnectorDescriptor, ConnectorRegistry, ConnectorStatus};
 pub use hooks::{HookEvent, HookExecutionOutcome, HookRegistry, HookRule, HookSourceKind};
 pub use loop_guard::{LoopGuardDecision, LoopGuardKind, ToolFailureLoopGuard};
@@ -38,8 +40,17 @@ pub use plugins::{
     LoadedPlugin, PluginAgentDef, PluginCommandDef, PluginManager, PluginManifest, PluginScope,
 };
 pub use scheduler::{ExecutionScheduler, SchedulerConfig, SchedulerDiagnostics, SchedulerError};
-pub use session::{AgentSessionRuntime, RuntimeSession};
+pub use session::{AgentSessionRuntime, LiveScreenTurnContext, RuntimeSession};
 pub use skills::{ActiveSkillRegistry, SkillDefinition, discover_skills_in_dir};
 pub use tasks::{TaskItem, TaskStatus, TaskStore};
-pub use web_search::{EXA_HOSTED_MCP_URL, WebFetchTool, WebSearchTool};
+pub use web_search::{
+    BrowserFetchResponse, BrowserLinkItem, BrowserSearchItem, BrowserSearchResponse,
+    HostBrowserBridge, WebFetchTool, WebSearchTool, active_host_browser_bridge,
+    register_host_browser_bridge,
+};
+pub use wingman::{
+    HostWingmanBridge, WingmanActionRequest, WingmanActionResponse, WingmanFlowEngine,
+    WingmanStreamEvent, WingmanTurnInput, active_host_wingman_bridge, register_host_wingman_bridge,
+    wingman_tool_specs,
+};
 pub use worktree::{WorktreeHandle, create_worktree, remove_worktree, validate_worktree_slug};

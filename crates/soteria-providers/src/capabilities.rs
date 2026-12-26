@@ -112,6 +112,7 @@ pub struct ResolvedModelInfo {
     pub canonical_id: Option<String>,
     pub name: Option<String>,
     pub family: Option<String>,
+    pub status: Option<String>,
     pub provider_kind: ProviderKind,
     pub endpoint: Option<String>,
     pub models_dev_provider_id: Option<String>,
@@ -142,49 +143,42 @@ impl ResolvedModelInfo {
             );
         }
 
-        // First honor explicit compatibility mappings for vendor templates where payload shape is
-        // verified differently from OpenAI's `reasoning_effort` (e.g. NVIDIA Nemotron chat_template_kwargs,
-        // DeepSeek Reasoner thinking object, Gemini budgets, Anthropic budgets).
-        let compat = ReasoningCapability::for_model_with_override(
-            self.provider_kind,
-            self.endpoint.as_deref(),
-            &self.id,
-            ReasoningWireOverride::Auto,
-        );
-        if self.reasoning.wire_hint == Some(VendorReasoningWire::NvidiaChatTemplate)
-            || matches!(
-                compat,
-                ReasoningCapability::Vendor {
-                    wire: VendorReasoningWire::NvidiaChatTemplate
-                        | VendorReasoningWire::EnableThinking
-                        | VendorReasoningWire::DeepSeekThinking
-                        | VendorReasoningWire::OpenRouterEffort,
-                    ..
-                } | ReasoningCapability::Budget { .. }
-                    | ReasoningCapability::ThinkingLevel(_)
-            )
-        {
-            if let Some(mask) = effort_mask_from_slice(&self.reasoning.effort_values)
-                && let ReasoningCapability::Vendor { wire, .. } = compat
-            {
-                return ReasoningCapability::EffortMask { wire, mask };
-            }
-            return compat;
+        if self.capabilities.reasoning == Some(false) || self.reasoning.supported == Some(false) {
+            return ReasoningCapability::Unavailable;
         }
 
-        if let Some(mask) = effort_mask_from_slice(&self.reasoning.effort_values) {
-            let wire = self.reasoning.wire_hint.unwrap_or_else(|| {
-                if self
-                    .endpoint
-                    .as_deref()
-                    .is_some_and(|ep| ep.contains("openrouter.ai"))
-                {
-                    VendorReasoningWire::OpenRouterEffort
-                } else {
-                    VendorReasoningWire::OpenAiEffort
+        let mut mask = effort_mask_from_slice(&self.reasoning.effort_values).unwrap_or(0);
+        if mask != 0 && self.reasoning.toggle_supported {
+            mask |= 1u8 << 0; // expose `"none"` (Off) when upstream catalog advertises `type: "toggle"`
+        }
+
+        if mask != 0 {
+            return match self.provider_kind {
+                ProviderKind::Gemini => ReasoningCapability::ThinkingLevelMask(mask),
+                ProviderKind::Anthropic => ReasoningCapability::EffortMask {
+                    wire: VendorReasoningWire::AnthropicAdaptiveEffort,
+                    mask,
+                },
+                _ => {
+                    let is_toggle_only = mask == ((1u8 << 0) | (1u8 << 4));
+                    let wire = match self.reasoning.wire_hint {
+                        Some(
+                            VendorReasoningWire::EnableThinking
+                            | VendorReasoningWire::DeepSeekThinking,
+                        ) if !is_toggle_only => VendorReasoningWire::OpenAiEffort,
+                        Some(w) => w,
+                        None if self
+                            .endpoint
+                            .as_deref()
+                            .is_some_and(|ep| ep.contains("openrouter.ai")) =>
+                        {
+                            VendorReasoningWire::OpenRouterEffort
+                        }
+                        None => VendorReasoningWire::OpenAiEffort,
+                    };
+                    ReasoningCapability::EffortMask { wire, mask }
                 }
-            });
-            return ReasoningCapability::EffortMask { wire, mask };
+            };
         }
 
         if let Some(b) = self.reasoning.budget {
@@ -192,26 +186,48 @@ impl ResolvedModelInfo {
             return ReasoningCapability::Budget {
                 min,
                 max: b.max,
-                disable: b.can_disable,
+                disable: b.can_disable || self.reasoning.toggle_supported,
             };
         }
 
-        if self.reasoning.toggle_supported
-            && matches!(
-                self.provider_kind,
-                ProviderKind::OpenAiCompatible | ProviderKind::Ollama | ProviderKind::GitHubModels
-            )
-        {
-            return ReasoningCapability::EffortMask {
-                wire: self
-                    .reasoning
-                    .wire_hint
-                    .unwrap_or(VendorReasoningWire::EnableThinking),
-                mask: effort_mask_from_slice(&["none".into(), "high".into()]).unwrap_or(0),
+        if self.reasoning.toggle_supported {
+            let toggle_mask = (1u8 << 0) | (1u8 << 4);
+            return match self.provider_kind {
+                ProviderKind::Gemini => ReasoningCapability::Budget {
+                    min: 1,
+                    max: 24576,
+                    disable: true,
+                },
+                ProviderKind::Anthropic => ReasoningCapability::EffortMask {
+                    wire: VendorReasoningWire::AnthropicAdaptiveEffort,
+                    mask: toggle_mask,
+                },
+                _ => {
+                    let wire = self.reasoning.wire_hint.unwrap_or_else(|| {
+                        if self
+                            .endpoint
+                            .as_deref()
+                            .is_some_and(|ep| ep.contains("api.deepseek.com"))
+                        {
+                            VendorReasoningWire::DeepSeekThinking
+                        } else {
+                            VendorReasoningWire::EnableThinking
+                        }
+                    });
+                    ReasoningCapability::EffortMask {
+                        wire,
+                        mask: toggle_mask,
+                    }
+                }
             };
         }
 
-        compat
+        ReasoningCapability::for_model_with_override(
+            self.provider_kind,
+            self.endpoint.as_deref(),
+            &self.id,
+            ReasoningWireOverride::Auto,
+        )
     }
 
     pub fn effective_support_status(
@@ -272,6 +288,7 @@ pub struct ModelsDevModelEntry {
     pub canonical_model_id: Option<String>,
     pub name: Option<String>,
     pub family: Option<String>,
+    pub status: Option<String>,
     pub attachment: Option<bool>,
     pub reasoning: Option<bool>,
     pub effort_values: Vec<String>,
@@ -356,10 +373,10 @@ impl ModelsDevCatalog {
             if ep.contains("integrate.api.nvidia.com") || ep.contains("nvidia.com") {
                 return Some("nvidia".into());
             }
-            if ep == "https://api.openai.com/v1" {
+            if ep.contains("api.openai.com") {
                 return Some("openai".into());
             }
-            if ep == "https://api.anthropic.com" {
+            if ep.contains("api.anthropic.com") {
                 return Some("anthropic".into());
             }
             if ep.contains("generativelanguage.googleapis.com") {
@@ -383,11 +400,14 @@ impl ModelsDevCatalog {
             if ep.contains("api.together.xyz") {
                 return Some("togetherai".into());
             }
-            if ep.contains("api.moonshot.ai") {
+            if ep.contains("api.moonshot.ai") || ep.contains("api.moonshot.cn") {
                 return Some("moonshotai".into());
             }
             if ep.contains("api.x.ai") {
                 return Some("xai".into());
+            }
+            if ep.contains("models.inference.ai.azure.com") || ep.contains("models.github.ai") {
+                return Some("github-models".into());
             }
             // Match any provider entry in Models.dev whose published API base URL matches cleanly.
             for (pid, p) in &self.providers {
@@ -404,6 +424,7 @@ impl ModelsDevCatalog {
             ProviderKind::Anthropic => Some("anthropic".into()),
             ProviderKind::Gemini => Some("google".into()),
             ProviderKind::Mistral => Some("mistral".into()),
+            ProviderKind::GitHubModels => Some("github-models".into()),
             _ => None,
         }
     }
@@ -416,15 +437,64 @@ impl ModelsDevCatalog {
     ) -> Option<(String, &ModelsDevModelEntry)> {
         let pid = self.resolve_provider_id(kind, endpoint)?;
         let provider = self.providers.get(&pid)?;
-        if let Some(entry) = provider.models.get(model_id) {
-            return Some((pid, entry));
+        let trimmed = model_id.trim();
+        let stripped = trimmed.strip_prefix("models/").unwrap_or(trimmed);
+        let base_no_tag = stripped.split(':').next().unwrap_or(stripped);
+
+        for candidate in [
+            trimmed,
+            stripped,
+            base_no_tag,
+            &format!("~{base_no_tag}-latest"),
+        ] {
+            if let Some(entry) = provider.models.get(candidate) {
+                return Some((pid, entry));
+            }
         }
-        // Gemini discovery prepends `models/` while Models.dev omits the prefix.
-        if let Some(stripped) = model_id.strip_prefix("models/")
-            && let Some(entry) = provider.models.get(stripped)
+
+        let lower_target = base_no_tag.to_ascii_lowercase();
+        for (k, entry) in &provider.models {
+            if k.eq_ignore_ascii_case(&lower_target)
+                || entry.id.eq_ignore_ascii_case(&lower_target)
+                || entry
+                    .canonical_model_id
+                    .as_deref()
+                    .is_some_and(|c| c.eq_ignore_ascii_case(&lower_target))
+            {
+                return Some((pid, entry));
+            }
+        }
+
+        // Multi-vendor routers (OpenRouter / GitHub Models) expose `<vendor>/<model>` IDs that
+        // may only be indexed under the upstream vendor namespace in `models.dev`.
+        if matches!(pid.as_str(), "openrouter" | "github-models")
+            && let Some((vendor_raw, submodel)) = base_no_tag.split_once('/')
         {
-            return Some((pid, entry));
+            let upstream_pid = match vendor_raw.to_ascii_lowercase().as_str() {
+                "google" | "gemini" => Some("google"),
+                "openai" => Some("openai"),
+                "anthropic" => Some("anthropic"),
+                "deepseek" | "deepseek-ai" => Some("deepseek"),
+                "x-ai" | "xai" => Some("xai"),
+                "mistralai" | "mistral" => Some("mistral"),
+                "moonshotai" => Some("moonshotai"),
+                _ => None,
+            };
+            if let Some(up_id) = upstream_pid
+                && let Some(up_prov) = self.providers.get(up_id)
+            {
+                if let Some(entry) = up_prov.models.get(submodel) {
+                    return Some((pid, entry));
+                }
+                let sub_lower = submodel.to_ascii_lowercase();
+                if let Some((_, entry)) = up_prov.models.iter().find(|(k, e)| {
+                    k.eq_ignore_ascii_case(&sub_lower) || e.id.eq_ignore_ascii_case(&sub_lower)
+                }) {
+                    return Some((pid, entry));
+                }
+            }
         }
+
         None
     }
 }
@@ -443,6 +513,10 @@ fn parse_models_dev_model(key: &str, val: &Value) -> Option<ModelsDevModelEntry>
     let name = obj.get("name").and_then(|v| v.as_str()).map(str::to_string);
     let family = obj
         .get("family")
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
+    let status = obj
+        .get("status")
         .and_then(|v| v.as_str())
         .map(str::to_string);
     let attachment = obj.get("attachment").and_then(|v| v.as_bool());
@@ -469,7 +543,13 @@ fn parse_models_dev_model(key: &str, val: &Value) -> Option<ModelsDevModelEntry>
                     if let Some(vals) = item.get("values").and_then(|v| v.as_array()) {
                         for v in vals {
                             if let Some(s) = v.as_str() {
-                                effort_values.push(s.to_string());
+                                let trimmed = s.trim();
+                                if !trimmed.is_empty()
+                                    && !trimmed.eq_ignore_ascii_case("default")
+                                    && !trimmed.eq_ignore_ascii_case("auto")
+                                {
+                                    effort_values.push(trimmed.to_string());
+                                }
                             }
                         }
                     }
@@ -497,6 +577,10 @@ fn parse_models_dev_model(key: &str, val: &Value) -> Option<ModelsDevModelEntry>
                 _ => {}
             }
         }
+    }
+
+    if toggle_supported && let Some(ref mut b) = budget {
+        b.can_disable = true;
     }
 
     let modalities = ModelModalities {
@@ -545,6 +629,7 @@ fn parse_models_dev_model(key: &str, val: &Value) -> Option<ModelsDevModelEntry>
         canonical_model_id,
         name,
         family,
+        status,
         attachment,
         reasoning,
         effort_values,
@@ -615,6 +700,11 @@ pub fn save_models_dev_catalog_to_dir(
     Ok(())
 }
 
+/// Convenience wrapper around `refresh_models_dev_cache_if_needed` with an uncancelled token.
+pub async fn ensure_models_dev_cache_fresh(force: bool) -> Result<ModelsDevCatalog, ProviderError> {
+    refresh_models_dev_cache_if_needed(force, CancellationToken::new()).await
+}
+
 /// Fetches `https://models.dev/api.json` when missing or stale (or when `force` is true),
 /// persists a compact indexed cache in `<cache_dir>/models-dev-cache.json`, and falls back cleanly
 /// to the last valid cached catalog on offline/network errors.
@@ -635,6 +725,7 @@ pub async fn refresh_models_dev_cache_if_needed(
     }
 
     let client = reqwest::Client::builder()
+        .user_agent(format!("Soteria/{}", env!("CARGO_PKG_VERSION")))
         .timeout(std::time::Duration::from_secs(12))
         .build()
         .map_err(|e| ProviderError::Transport(e.to_string()))?;
@@ -752,6 +843,7 @@ pub fn resolve_model_capabilities(input: CapabilityResolveInput<'_>) -> Resolved
         canonical_id: None,
         name: None,
         family: None,
+        status: None,
         provider_kind: input.provider_kind_norm(),
         endpoint: input.endpoint.map(str::to_string),
         models_dev_provider_id: None,
@@ -780,25 +872,34 @@ pub fn resolve_model_capabilities(input: CapabilityResolveInput<'_>) -> Resolved
             fetched_at_unix: None,
         });
     }
+    let md_match = catalog.and_then(|cat| {
+        cat.lookup(input.kind, input.endpoint, input.model_id)
+            .map(|(pid, md)| (cat.fetched_at_unix, pid, md))
+    });
+
     let compat_reasoning = ReasoningCapability::for_model_with_override(
         input.kind,
         input.endpoint,
         input.model_id,
         ReasoningWireOverride::Auto,
     );
-    if compat_reasoning != ReasoningCapability::Unavailable {
+    match compat_reasoning {
+        ReasoningCapability::Vendor { wire, .. } | ReasoningCapability::EffortMask { wire, .. } => {
+            info.reasoning.wire_hint = Some(wire);
+        }
+        _ => {}
+    }
+
+    // Only use offline compatibility reasoning fallbacks when `models.dev` has no entry for this model.
+    if md_match.is_none() && compat_reasoning != ReasoningCapability::Unavailable {
         info.reasoning.supported = Some(true);
         if info.capabilities.reasoning.is_none() {
             info.capabilities.reasoning = Some(true);
         }
         match compat_reasoning {
-            ReasoningCapability::Vendor { wire, levels } => {
-                info.reasoning.wire_hint = Some(wire);
-                if info.reasoning.effort_values.is_empty() {
-                    info.reasoning.effort_values = levels.iter().map(|s| (*s).into()).collect();
-                }
-            }
-            ReasoningCapability::Effort(levels) | ReasoningCapability::ThinkingLevel(levels) => {
+            ReasoningCapability::Vendor { levels, .. }
+            | ReasoningCapability::Effort(levels)
+            | ReasoningCapability::ThinkingLevel(levels) => {
                 info.reasoning.effort_values = levels.iter().map(|s| (*s).into()).collect();
             }
             ReasoningCapability::Budget { min, max, disable } => {
@@ -808,21 +909,19 @@ pub fn resolve_model_capabilities(input: CapabilityResolveInput<'_>) -> Resolved
                     can_disable: disable,
                 });
             }
-            ReasoningCapability::EffortMask { wire, .. } => {
-                info.reasoning.wire_hint = Some(wire);
-            }
-            ReasoningCapability::Unavailable => {}
+            ReasoningCapability::EffortMask { .. }
+            | ReasoningCapability::ThinkingLevelMask(_)
+            | ReasoningCapability::Unavailable => {}
         }
     }
 
     // 2. Provider-specific Models.dev catalog entry
-    if let Some(cat) = catalog
-        && let Some((pid, md)) = cat.lookup(input.kind, input.endpoint, input.model_id)
-    {
+    if let Some((fetched_at_unix, pid, md)) = md_match {
         info.models_dev_provider_id = Some(pid.clone());
         info.canonical_id = md.canonical_model_id.clone();
         info.name = md.name.clone();
         info.family = md.family.clone();
+        info.status = md.status.clone();
         info.attachment = md.attachment;
         info.structured_output = md.structured_output;
         info.sampling.temperature = md.temperature;
@@ -904,7 +1003,7 @@ pub fn resolve_model_capabilities(input: CapabilityResolveInput<'_>) -> Resolved
         info.provenances.push(CapabilityProvenance {
             source: CapabilitySourceKind::ModelsDevCatalog,
             detail: format!("models.dev provider `{pid}`"),
-            fetched_at_unix: Some(cat.fetched_at_unix),
+            fetched_at_unix: Some(fetched_at_unix),
         });
     }
 

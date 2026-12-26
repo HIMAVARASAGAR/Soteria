@@ -78,6 +78,7 @@ impl ProviderAdapter for ScriptedProvider {
                     id: "call_mcp_1".into(),
                     name: "mcp__plugsrv__echo".into(),
                     arguments: json!({ "text": "hello-plugin" }),
+                    thought_signature: None,
                 }))
                 .await;
             let _ = tx
@@ -273,12 +274,12 @@ async fn plugin_mcp_tool_executes_inside_session_and_hooks_enforce_trust() {
         .await
         .unwrap();
 
-    // Connector registry shows Exa Connected + plugsrv Connected + GitHub Available.
+    // Connector registry shows Native WebKit Browser Connected + plugsrv Connected + GitHub Available.
     let conns = session.connectors().list();
     assert!(
         conns
             .iter()
-            .any(|c| c.id == "exa" && c.status == ConnectorStatus::Connected)
+            .any(|c| c.id == "embedded-browser" && c.status == ConnectorStatus::Connected)
     );
     assert!(
         conns
@@ -291,12 +292,17 @@ async fn plugin_mcp_tool_executes_inside_session_and_hooks_enforce_trust() {
             .any(|c| c.id == "github" && c.status == ConnectorStatus::Available)
     );
 
-    // A remote server cannot grant itself read-only authority through annotations.
+    // A remote server cannot grant itself read-only authority through annotations;
+    // the policy denial is returned to the model as a recoverable tool error without executing the tool.
     let reply = session
         .submit_user_turn("run plugin tool")
         .await
-        .expect_err("MCP readOnlyHint must not bypass trust");
-    assert!(reply.starts_with("Blocked:"));
+        .expect("recoverable policy denial returns structured error to model");
+    assert!(
+        reply.contains("Policy blocked") && reply.contains("read-only mode"),
+        "MCP readOnlyHint must not bypass trust: {reply}"
+    );
+    assert!(!reply.contains("hello-plugin"));
 
     // Once Trusted, workspace UserPromptSubmit hook executes and blocks with exit 2!
     session.set_trust_mode(TrustMode::Trusted);

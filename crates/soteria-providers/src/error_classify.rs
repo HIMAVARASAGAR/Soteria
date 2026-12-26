@@ -140,12 +140,16 @@ fn host_from_url(url: &str) -> Option<String> {
 
 pub fn extract_error_message(body: &str, status: u16) -> String {
     if let Ok(value) = serde_json::from_str::<serde_json::Value>(body) {
-        let field = &value["error"];
+        let root = value
+            .as_array()
+            .and_then(|arr| arr.first())
+            .unwrap_or(&value);
+        let field = &root["error"];
         let candidate = field
             .get("message")
             .unwrap_or(field)
             .as_str()
-            .or_else(|| value["message"].as_str());
+            .or_else(|| root["message"].as_str());
         if let Some(text) = candidate.filter(|s| !s.trim().is_empty()) {
             return text.into();
         }
@@ -359,10 +363,22 @@ pub fn classify_http_failure(
 
     use FailureCategory::*;
     let category = category_for(status, &lower);
-    let exhausted = lower.contains("exceeded your current quota") || lower.contains("limit: 0");
+    let exhausted = [
+        "exceeded your current quota",
+        "limit: 0",
+        "spending cap",
+        "spend cap",
+        "insufficient_quota",
+        "quota exceeded",
+        "credit balance",
+        "billing",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle));
     let retryable = category == ProviderUnavailable || (category == RateLimited && !exhausted);
     let delay = match category {
-        ProviderUnavailable | RateLimited | TokenRateLimit => retry_after,
+        ProviderUnavailable | TokenRateLimit => retry_after,
+        RateLimited if !exhausted => retry_after,
         _ => None,
     };
     let hint: String = match category {
@@ -373,7 +389,7 @@ pub fn classify_http_failure(
             Some(host) => format!("HTTP 404 from {host}. Check the model and route in /provider."),
             None => "HTTP 404. Check the endpoint path in /provider. Some servers need a /v1 suffix.".into()
         },
-        RateLimited if exhausted => "Quota exhausted on provider account.".into(),
+        RateLimited if exhausted => "Account spending cap or quota reached. Update billing limits or switch providers.".into(),
         RateLimited => "Provider rate-limited the request. Retrying with backoff.".into(),
         TokenRateLimit => "Request exceeds provider tokens-per-minute allowance. Reduce context or active skills.".into(),
         RequestTooLarge => "Provider request payload limit exceeded.".into(),
@@ -486,5 +502,46 @@ mod tests {
         );
         assert_eq!(nf.category, FailureCategory::ModelNotFound);
         assert!(!nf.retryable);
+    }
+
+    #[test]
+    fn unwraps_gemini_array_error_and_marks_spend_cap_non_retryable() {
+        let retired = classify_http_failure(
+            404,
+            r#"[{"error":{"code":404,"message":"This model models/gemini-4-argon is no longer available to new users. Please update your code to use models/gemini-4-carbon.","status":"NOT_FOUND"}}]"#,
+            "https://generativelanguage.googleapis.com/v1beta/models/gemini-4-argon:streamGenerateContent",
+            None,
+        );
+        assert_eq!(retired.category, FailureCategory::ModelRetired);
+        assert!(!retired.retryable);
+        assert!(
+            retired
+                .message
+                .starts_with("This model models/gemini-4-argon")
+        );
+        assert!(!retired.message.contains('{'));
+
+        let spend_cap = classify_http_failure(
+            429,
+            r#"[{"error":{"code":429,"message":"Your project has exceeded its monthly spending cap. Please go to AI Studio at https://aistudio.google.com/spend.","status":"RESOURCE_EXHAUSTED"}}]"#,
+            "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.8-flash:streamGenerateContent",
+            None,
+        );
+        assert_eq!(spend_cap.category, FailureCategory::RateLimited);
+        assert!(!spend_cap.retryable);
+        assert!(
+            spend_cap
+                .hint
+                .as_deref()
+                .unwrap_or_default()
+                .contains("spending cap")
+        );
+        assert!(
+            !spend_cap
+                .hint
+                .as_deref()
+                .unwrap_or_default()
+                .contains("Retrying")
+        );
     }
 }

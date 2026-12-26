@@ -56,8 +56,19 @@ impl OpenAiCompatibleAdapter {
     }
 
     fn build_payload(&self, req: &ProviderChatRequest) -> Value {
-        let mut body = json!({"model":req.model,"messages":req.messages.iter().map(chat_turn).collect::<Vec<_>>(),
-            "stream":true,"stream_options":{"include_usage":true}});
+        let lower_base = self.base_url.to_ascii_lowercase();
+        let allow_google_extra =
+            !lower_base.contains("api.openai.com") && !lower_base.contains("api.groq.com");
+        let mut body = json!({
+            "model": req.model,
+            "messages": req
+                .messages
+                .iter()
+                .map(|m| chat_turn_with_google_sig(m, allow_google_extra))
+                .collect::<Vec<_>>(),
+            "stream": true,
+            "stream_options": {"include_usage": true}
+        });
         if !req.tools.is_empty() {
             body["tools"] = Value::Array(
                 req.tools
@@ -84,7 +95,7 @@ impl OpenAiCompatibleAdapter {
     }
 }
 
-fn chat_turn(message: &ProviderMessage) -> Value {
+fn chat_turn_with_google_sig(message: &ProviderMessage, allow_google_extra: bool) -> Value {
     use ProviderMessage::*;
     match message {
         Tool {
@@ -100,9 +111,32 @@ fn chat_turn(message: &ProviderMessage) -> Value {
         } => {
             let mut row = json!({"role":"assistant","content":content});
             if !tool_calls.is_empty() {
-                row["tool_calls"]=Value::Array(tool_calls.iter().map(|call|json!({
-                    "id":call.id,"type":"function","function":{"name":call.name,"arguments":call.arguments.to_string()}
-                })).collect());
+                row["tool_calls"] = Value::Array(
+                    tool_calls
+                        .iter()
+                        .map(|call| {
+                            let mut obj = json!({
+                                "id": call.id,
+                                "type": "function",
+                                "function": {
+                                    "name": call.name,
+                                    "arguments": call.arguments.to_string()
+                                }
+                            });
+                            if allow_google_extra
+                                && let Some(sig) =
+                                    call.thought_signature.as_deref().filter(|s| !s.is_empty())
+                            {
+                                obj["extra_content"] = json!({
+                                    "google": {
+                                        "thought_signature": sig
+                                    }
+                                });
+                            }
+                            obj
+                        })
+                        .collect(),
+                );
             }
             row
         }
@@ -165,6 +199,19 @@ impl Responses {
         let new_id = part["id"].as_str();
         if let Some(id) = new_id {
             pending.id = id.into();
+        }
+        if let Some(sig) = part
+            .pointer("/extra_content/google/thought_signature")
+            .and_then(Value::as_str)
+            .or_else(|| {
+                part.pointer("/extra_content/google/thoughtSignature")
+                    .and_then(Value::as_str)
+            })
+            .or_else(|| part.get("thought_signature").and_then(Value::as_str))
+            .or_else(|| part.get("thoughtSignature").and_then(Value::as_str))
+            .filter(|s| !s.is_empty())
+        {
+            pending.thought_signature = Some(sig.to_owned());
         }
         let function = &part["function"];
         let suffix = function["name"].as_str().unwrap_or_default();
@@ -327,6 +374,68 @@ mod stream_tests {
         assert!(matches!(metering(&v),Some(StreamChunk::Usage(u)) if u.input_tokens==4));
         v["usage"] = Value::Null;
         assert!(metering(&v).is_none());
+    }
+
+    #[test]
+    fn openai_compat_gemini_round_trip_preserves_extra_content_thought_signature() {
+        let mut stream = Responses::default();
+        let sig = "sig_google_oai_compat_99";
+        let _ = stream.fragment(&json!({
+            "index": 0,
+            "id": "call_rt_1",
+            "type": "function",
+            "function": {
+                "name": "RuntimeStatus",
+                "arguments": "{\"section\":\"all\"}"
+            },
+            "extra_content": {
+                "google": {
+                    "thought_signature": sig
+                }
+            }
+        }));
+        let finished = stream.finish();
+        let StreamChunk::ToolCall(tc) = &finished[0] else {
+            panic!("expected ToolCall");
+        };
+        assert_eq!(tc.thought_signature.as_deref(), Some(sig));
+
+        let adapter = OpenAiCompatibleAdapter::new(
+            "https://generativelanguage.googleapis.com/v1beta/openai",
+            Some("test-key".into()),
+            "gemini-4-carbon",
+            ProviderKind::OpenAiCompatible,
+        )
+        .unwrap();
+        let req = ProviderChatRequest {
+            model: "gemini-4-carbon".into(),
+            messages: vec![
+                ProviderMessage::User {
+                    content: "status".into(),
+                },
+                ProviderMessage::Assistant {
+                    content: None,
+                    tool_calls: vec![tc.clone()],
+                },
+                ProviderMessage::Tool {
+                    tool_call_id: tc.id.clone(),
+                    name: "RuntimeStatus".into(),
+                    content: "ok".into(),
+                    is_error: false,
+                },
+            ],
+            tools: vec![],
+            max_tokens: Some(1024),
+            reasoning: crate::Reasoning::Effort("medium"),
+            reasoning_override: None,
+        };
+        let payload = adapter.build_payload(&req);
+        assert_eq!(
+            payload
+                .pointer("/messages/1/tool_calls/0/extra_content/google/thought_signature")
+                .and_then(Value::as_str),
+            Some(sig)
+        );
     }
 }
 #[cfg(test)]

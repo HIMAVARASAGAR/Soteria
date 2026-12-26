@@ -1,0 +1,900 @@
+import AppKit
+import SwiftUI
+
+/// Analytic, non-self-intersecting 6-lobed scalloped cloud contour with optional inner
+/// negative-space rounded-pointer cutout (used for both the monochrome sidebar launcher icon
+/// and the 3D translucent sky-blue floating Cloud Orb).
+public struct WingmanScallopedCloudShape: Shape {
+    public var includePointerCutout: Bool
+
+    public init(includePointerCutout: Bool = false) {
+        self.includePointerCutout = includePointerCutout
+    }
+
+    public static func makeCloudCGPath(in rect: CGRect, includePointerCutout: Bool) -> CGPath {
+        let s = min(rect.width, rect.height)
+        guard s > 2 else {
+            return CGPath(ellipseIn: rect, transform: nil)
+        }
+        let cx = rect.midX
+        let cy = rect.midY
+
+        // 6 overlapping circular lobes solved analytically at their exact outer intersections
+        // so the outer perimeter is a single simple closed curve with zero internal overlaps.
+        let lobeCount = 6
+        let ringR = s * 0.205
+        let lobeR = s * 0.268
+        let baseRotation: CGFloat = -0.24 // subtle organic tilt (~ -13.7 deg)
+
+        var centers: [CGPoint] = []
+        centers.reserveCapacity(lobeCount)
+        for i in 0..<lobeCount {
+            let theta = baseRotation + CGFloat(i) * (.pi * 2.0 / CGFloat(lobeCount))
+            centers.append(CGPoint(
+                x: cx + ringR * cos(theta),
+                y: cy + ringR * sin(theta)
+            ))
+        }
+
+        // Exact outer intersection valley V[i] between circle i and circle (i + 1) % 6
+        var valleys: [CGPoint] = []
+        valleys.reserveCapacity(lobeCount)
+        for i in 0..<lobeCount {
+            let c0 = centers[i]
+            let c1 = centers[(i + 1) % lobeCount]
+            let mx = (c0.x + c1.x) * 0.5
+            let my = (c0.y + c1.y) * 0.5
+            let halfChord = hypot(c1.x - c0.x, c1.y - c0.y) * 0.5
+            let h = sqrt(max(0, lobeR * lobeR - halfChord * halfChord))
+            let dx = mx - cx
+            let dy = my - cy
+            let dLen = max(0.0001, hypot(dx, dy))
+            valleys.append(CGPoint(
+                x: mx + (dx / dLen) * h,
+                y: my + (dy / dLen) * h
+            ))
+        }
+
+        let path = CGMutablePath()
+        for i in 0..<lobeCount {
+            let c = centers[i]
+            let vPrev = valleys[(i + lobeCount - 1) % lobeCount]
+            let vNext = valleys[i]
+            let startAngle = atan2(vPrev.y - c.y, vPrev.x - c.x)
+            let endAngle = atan2(vNext.y - c.y, vNext.x - c.x)
+            if i == 0 {
+                path.move(to: vPrev)
+            }
+            path.addArc(
+                center: c,
+                radius: lobeR,
+                startAngle: startAngle,
+                endAngle: endAngle,
+                clockwise: false
+            )
+        }
+        path.closeSubpath()
+
+        if includePointerCutout {
+            // Miniature rounded bulbous cursor triangle cut out in negative space at the center
+            let tip = CGPoint(x: cx - s * 0.145, y: cy - s * 0.160)
+            let rightLobe = CGPoint(x: cx + s * 0.185, y: cy - s * 0.035)
+            let innerNotch = CGPoint(x: cx + s * 0.045, y: cy + s * 0.045)
+            let bottomLobe = CGPoint(x: cx - s * 0.040, y: cy + s * 0.190)
+
+            let startMid = CGPoint(
+                x: (bottomLobe.x + tip.x) * 0.5,
+                y: (bottomLobe.y + tip.y) * 0.5
+            )
+            let rOuter = s * 0.042
+            let rInner = s * 0.048
+
+            let cutout = CGMutablePath()
+            cutout.move(to: startMid)
+            cutout.addArc(tangent1End: tip, tangent2End: rightLobe, radius: rOuter)
+            cutout.addArc(tangent1End: rightLobe, tangent2End: innerNotch, radius: rOuter)
+            cutout.addArc(tangent1End: innerNotch, tangent2End: bottomLobe, radius: rInner)
+            cutout.addArc(tangent1End: bottomLobe, tangent2End: tip, radius: rOuter)
+            cutout.closeSubpath()
+
+            path.addPath(cutout)
+        }
+
+        return path
+    }
+
+    public func path(in rect: CGRect) -> Path {
+        Path(Self.makeCloudCGPath(in: rect, includePointerCutout: includePointerCutout))
+    }
+}
+
+/// Monochrome / tinted 6-lobed scalloped cloud icon with negative-space rounded pointer cutout
+/// (used in the bottom-left sidebar launcher and navigation items).
+public struct WingmanCloudGlyph: View {
+    public var size: CGFloat = 20
+    public var color: Color = Color(hex: 0x7E8189)
+
+    public init(size: CGFloat = 20, color: Color = Color(hex: 0x7E8189)) {
+        self.size = size
+        self.color = color
+    }
+
+    public var body: some View {
+        WingmanScallopedCloudShape(includePointerCutout: true)
+            .fill(color, style: FillStyle(eoFill: true))
+            .frame(width: size, height: size)
+    }
+}
+
+/// Luminous 3D translucent scalloped sky-cloud orb emblem for Wingman — pearlescent periwinkle/sky-blue
+/// glass lobes with organic breathing motion and audio-reactive ripples.
+public struct WingmanBadgeIcon: View {
+    var size: CGFloat = 24
+    var isActive: Bool = false
+    var isVoiceLive: Bool = false
+    var isWorking: Bool = false
+    var audioLevel: CGFloat = 0
+
+    @State private var breathe: Bool = false
+
+    public init(
+        size: CGFloat = 24,
+        isActive: Bool = false,
+        isVoiceLive: Bool = false,
+        isWorking: Bool = false,
+        audioLevel: CGFloat = 0
+    ) {
+        self.size = size
+        self.isActive = isActive
+        self.isVoiceLive = isVoiceLive
+        self.isWorking = isWorking
+        self.audioLevel = audioLevel
+    }
+
+    public var body: some View {
+        let boost = isVoiceLive ? min(1.0, max(0.08, audioLevel)) : 0
+        let cloudShape = WingmanScallopedCloudShape(includePointerCutout: false)
+
+        ZStack {
+            // Audio-reactive or active outer sky halo
+            if isVoiceLive || isWorking || isActive {
+                Circle()
+                    .fill(
+                        RadialGradient(
+                            colors: [
+                                Color(hex: 0x5CC0FF).opacity(isVoiceLive ? (0.46 + 0.28 * boost) : 0.30),
+                                Color(hex: 0x1D74FF).opacity(0.0),
+                            ],
+                            center: .center,
+                            startRadius: size * 0.18,
+                            endRadius: size * (0.74 + 0.22 * boost)
+                        )
+                    )
+                    .frame(width: size * 1.44, height: size * 1.44)
+                    .scaleEffect(breathe ? 1.07 : 0.94)
+            }
+
+            // Main 3D translucent 6-lobed scalloped sky-cloud body
+            cloudShape
+                .fill(
+                    RadialGradient(
+                        colors: [
+                            Color(hex: 0xE2F6FF), // Pearlescent ice highlight
+                            Color(hex: 0x8ED1FF), // Luminous sky blue
+                            Color(hex: 0x4599FF), // Periwinkle azure
+                            Color(hex: 0x226BE8), // Deep sky rim
+                        ],
+                        center: UnitPoint(x: 0.34, y: 0.28),
+                        startRadius: size * 0.03,
+                        endRadius: size * 0.62
+                    )
+                )
+                .frame(width: size, height: size)
+                // Inner volumetric cloud lobe sheen
+                .overlay {
+                    cloudShape
+                        .fill(
+                            LinearGradient(
+                                colors: [
+                                    Color.white.opacity(0.58),
+                                    Color(hex: 0xA8E2FF).opacity(0.14),
+                                    Color.clear,
+                                ],
+                                startPoint: .topLeading,
+                                endPoint: .bottomTrailing
+                            )
+                        )
+                        .scaleEffect(0.76)
+                        .rotationEffect(.degrees(28))
+                        .blur(radius: max(0.5, size * 0.035))
+                }
+                // Pearlescent scalloped rim highlight
+                .overlay(
+                    cloudShape
+                        .stroke(
+                            LinearGradient(
+                                colors: [
+                                    Color.white.opacity(0.90),
+                                    Color(hex: 0xA6E3FF).opacity(0.55),
+                                    Color(hex: 0x1659D6).opacity(0.42),
+                                ],
+                                startPoint: .topLeading,
+                                endPoint: .bottomTrailing
+                            ),
+                            lineWidth: max(0.9, size * 0.045)
+                        )
+                )
+                .shadow(
+                    color: Color(hex: 0x1E78FF).opacity(isActive || isVoiceLive || isWorking ? 0.42 : 0.22),
+                    radius: isActive || isVoiceLive || isWorking ? 7 : 3,
+                    x: 0,
+                    y: 2.5
+                )
+                .scaleEffect(isVoiceLive ? (1.0 + 0.10 * boost) : ((isWorking || isActive) && breathe ? 1.04 : 1.0))
+        }
+        .frame(width: size, height: size)
+        .onAppear {
+            withAnimation(.easeInOut(duration: 1.65).repeatForever(autoreverses: true)) {
+                breathe = true
+            }
+        }
+    }
+}
+
+/// True masked behind-window AppKit `NSVisualEffectView` for soft Liquid Frosted Glass capsules & circles.
+/// Uses a pixel-exact alpha `maskImage` matching `bounds.height / 2` so macOS WindowServer clips the
+/// backdrop blur strictly to the stadium/circle contour with ZERO rectangular `NSPanel` corner boxes.
+public final class MaskedLiquidGlassEffectView: NSVisualEffectView {
+    private var lastMaskSize: CGSize = .zero
+
+    public override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        configureGlass()
+    }
+
+    public required init?(coder: NSCoder) {
+        super.init(coder: coder)
+        configureGlass()
+    }
+
+    private func configureGlass() {
+        blendingMode = .behindWindow
+        material = .hudWindow
+        state = .active
+        isEmphasized = false
+        appearance = NSAppearance(named: .aqua)
+        wantsLayer = true
+        layer?.backgroundColor = CGColor.clear
+    }
+
+    public override func layout() {
+        super.layout()
+        updateCapsuleMaskIfNeeded()
+    }
+
+    public override func setFrameSize(_ newSize: NSSize) {
+        super.setFrameSize(newSize)
+        updateCapsuleMaskIfNeeded()
+    }
+
+    private func updateCapsuleMaskIfNeeded() {
+        let size = bounds.size
+        guard size.width >= 2, size.height >= 2 else { return }
+        guard abs(size.width - lastMaskSize.width) > 0.5 || abs(size.height - lastMaskSize.height) > 0.5 else {
+            return
+        }
+        lastMaskSize = size
+        let radius = min(size.width, size.height) * 0.5
+        let img = NSImage(size: size, flipped: false) { rect in
+            NSColor.clear.setFill()
+            rect.fill()
+            NSColor.black.setFill()
+            NSBezierPath(roundedRect: rect, xRadius: radius, yRadius: radius).fill()
+            return true
+        }
+        img.capInsets = NSEdgeInsets(top: 0, left: radius, bottom: 0, right: radius)
+        img.resizingMode = .stretch
+        maskImage = img
+    }
+}
+
+/// SwiftUI wrapper around `MaskedLiquidGlassEffectView` producing true soft translucent Liquid Frosted Glass.
+public struct LiquidFrostedGlassSurface: NSViewRepresentable {
+    public init() {}
+
+    public func makeNSView(context: Context) -> MaskedLiquidGlassEffectView {
+        MaskedLiquidGlassEffectView(frame: .zero)
+    }
+
+    public func updateNSView(_ nsView: MaskedLiquidGlassEffectView, context: Context) {
+        nsView.state = .active
+    }
+}
+
+/// Top-center morphing Wingman HUD (`KeyableWingmanPanel` content):
+/// - **Soft Liquid Frosted Glass Stadium Capsule**: `|Control computer   🎙️  [■]` (auto-expands horizontally as you type!)
+/// - **Compact Floating 3D Cloud Orb + Dark `Listening ⦿` Pill**: unobtrusive hands-free voice/working mode below the menu bar.
+/// - Standalone non-chat system: never creates chat sessions; records deletable work history items only.
+public struct WingmanHUDView: View {
+    @EnvironmentObject var state: AppState
+    @ObservedObject var privacy: PrivacyPermissionChecker
+    @ObservedObject var overlay: DesktopOverlayEngine
+    @ObservedObject var screenStream: LiveScreenStreamEngine
+    @FocusState private var promptFocused: Bool
+
+    public init(
+        privacy: PrivacyPermissionChecker,
+        overlay: DesktopOverlayEngine,
+        screenStream: LiveScreenStreamEngine
+    ) {
+        self.privacy = privacy
+        self.overlay = overlay
+        self.screenStream = screenStream
+    }
+
+    private static let skyBorderBlue = Color(hex: 0x1A73FF)
+    private static let capsuleInk = Color(hex: 0x10141C)
+    private static let capsulePlaceholderInk = Color(hex: 0x1C2331).opacity(0.60)
+
+    private var permissionsReady: Bool {
+        privacy.screenRecordingGranted && privacy.accessibilityGranted
+    }
+
+    private var hasDraft: Bool {
+        !state.wingmanDraftPrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    /// Computes the dynamic auto-expanding stadium width:
+    /// starts compact at `332pt` (`|Control computer  🎙️ [■]`) and glides smoothly up to `556pt` as text grows.
+    public static func preferredCapsuleWidth(for draftText: String) -> CGFloat {
+        let trimmed = draftText
+        guard !trimmed.isEmpty else { return 332 }
+        let measured = (trimmed as NSString).size(
+            withAttributes: [.font: NSFont.systemFont(ofSize: 15.5, weight: .regular)]
+        ).width
+        return min(556, max(332, ceil(measured) + 196))
+    }
+
+    private var capsuleWidth: CGFloat {
+        Self.preferredCapsuleWidth(for: state.wingmanDraftPrompt)
+    }
+
+    private var isCollapsedVoiceCircle: Bool {
+        state.wingmanCompactOrbMode && !hasDraft
+    }
+
+    private var hasAttachedDrawer: Bool {
+        !permissionsReady || state.wingmanPendingApproval != nil || state.showWingmanWorkLog
+    }
+
+    public var body: some View {
+        VStack(alignment: .center, spacing: 10) {
+            morphingLiquidGlassHUD
+
+            if hasAttachedDrawer {
+                attachedCardsStack
+                    .frame(width: 424)
+                    .transition(.opacity.combined(with: .move(edge: .top)))
+            }
+        }
+        .padding(.horizontal, 18)
+        .padding(.vertical, 16)
+        .onChange(of: state.wingmanDraftPrompt) { _, _ in
+            DispatchQueue.main.async {
+                state.refreshWingmanPanelLayout(focusInput: false)
+            }
+        }
+        .onChange(of: state.wingmanCompactOrbMode) { _, isCompact in
+            DispatchQueue.main.async {
+                state.refreshWingmanPanelLayout(focusInput: !isCompact)
+                if !isCompact {
+                    promptFocused = true
+                }
+            }
+        }
+        .onAppear {
+            if !state.wingmanCompactOrbMode {
+                promptFocused = true
+            }
+        }
+    }
+
+    // MARK: - Morphing Liquid Frosted Glass HUD (44x44 Circular Voice Icon <-> Full Control Pill)
+
+    private var showStopCircleInCapsule: Bool {
+        !hasDraft || state.isWingmanStreaming || state.isDictating
+    }
+
+    private var morphingLiquidGlassHUD: some View {
+        let collapsed = isCollapsedVoiceCircle
+        let targetW: CGFloat = collapsed ? 44 : capsuleWidth
+        let targetH: CGFloat = collapsed ? 44 : 48
+
+        return ZStack {
+            if collapsed {
+                Button {
+                    state.muteAndExpandWingmanBar()
+                } label: {
+                    ZStack {
+                        if state.isWingmanStreaming && !state.isDictating {
+                            WingmanCircularWorkingGlyph()
+                                .transition(.opacity.combined(with: .scale(scale: 0.84)))
+                        } else {
+                            WingmanCircularWaveformGlyph(
+                                audioLevel: state.dictationAudioLevel,
+                                isListening: state.isDictating
+                            )
+                            .transition(.opacity.combined(with: .scale(scale: 0.84)))
+                        }
+                    }
+                    .frame(width: 44, height: 44)
+                    .contentShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .help("Click to mute and type")
+                .transition(.opacity.combined(with: .scale(scale: 0.86)))
+            } else {
+                HStack(spacing: 10) {
+                    ZStack(alignment: .leading) {
+                        if state.wingmanDraftPrompt.isEmpty {
+                            Text(capsulePlaceholder)
+                                .font(.system(size: 15.5, weight: .regular))
+                                .foregroundStyle(Self.capsulePlaceholderInk)
+                                .lineLimit(1)
+                                .allowsHitTesting(false)
+                        }
+
+                        TextField("", text: $state.wingmanDraftPrompt)
+                            .textFieldStyle(.plain)
+                            .font(.system(size: 15.5, weight: .regular))
+                            .foregroundStyle(Self.capsuleInk)
+                            .tint(Color(hex: 0x0A62FF))
+                            .focused($promptFocused)
+                            .onSubmit {
+                                Task { await state.sendWingmanPrompt() }
+                            }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+
+                    if screenStream.redactedWindowCount > 0 {
+                        Image(systemName: "lock.shield.fill")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(Self.capsuleInk.opacity(0.62))
+                            .help("\(screenStream.redactedWindowCount) sensitive window(s) masked from live screen feed")
+                    }
+
+                    // Clean outline microphone icon (`🎙️`) -> collapses into single 44x44 circular voice icon
+                    Button {
+                        if state.isDictating {
+                            state.muteAndExpandWingmanBar()
+                        } else {
+                            state.startWingmanVoice(collapseToCompactOrb: true)
+                        }
+                    } label: {
+                        Image(systemName: state.isDictating ? "waveform" : "mic")
+                            .font(.system(size: 16.5, weight: .medium))
+                            .foregroundStyle(Self.capsuleInk.opacity(0.84))
+                            .frame(width: 28, height: 32)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .help("Speak to Wingman")
+
+                    // Solid black circular stop / collapse button (`[■]`)
+                    if showStopCircleInCapsule {
+                        Button {
+                            if state.isWingmanStreaming {
+                                Task { await state.cancelWingmanTurn() }
+                            } else if state.isDictating {
+                                state.muteAndExpandWingmanBar()
+                            } else {
+                                state.exitWingman(expandMainWindow: true)
+                            }
+                        } label: {
+                            ZStack {
+                                Circle()
+                                    .fill(Color(hex: 0x0E1014))
+                                    .frame(width: 33, height: 33)
+                                RoundedRectangle(cornerRadius: 2.3, style: .continuous)
+                                    .fill(Color.white)
+                                    .frame(width: 10.5, height: 10.5)
+                            }
+                        }
+                        .buttonStyle(.plain)
+                        .help(state.isWingmanStreaming ? "Stop Wingman (Esc × 2)" : "Stop & close Wingman")
+                        .transition(.scale(scale: 0.85).combined(with: .opacity))
+                    }
+                }
+                .padding(.leading, 21)
+                .padding(.trailing, showStopCircleInCapsule ? 8 : 16)
+                .transition(.opacity)
+            }
+        }
+        .frame(width: targetW, height: targetH)
+        .background {
+            ZStack {
+                LiquidFrostedGlassSurface()
+                Capsule()
+                    .fill(
+                        LinearGradient(
+                            colors: [
+                                Color.white.opacity(0.46),
+                                Color.white.opacity(0.24),
+                                Color.white.opacity(0.34),
+                            ],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )
+                    )
+            }
+            .clipShape(Capsule())
+        }
+        .overlay(
+            Capsule()
+                .inset(by: 0.9)
+                .strokeBorder(Color.white.opacity(0.34), lineWidth: 0.8)
+        )
+        .overlay(
+            Capsule()
+                .strokeBorder(
+                    LinearGradient(
+                        colors: [
+                            Color.white.opacity(0.84),
+                            Color.white.opacity(0.42),
+                            Color.white.opacity(0.60),
+                        ],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    ),
+                    lineWidth: 1.05
+                )
+        )
+        .shadow(color: Color.black.opacity(0.18), radius: 13, x: 0, y: 5)
+        .animation(.spring(response: 0.28, dampingFraction: 0.82), value: collapsed)
+        .animation(.spring(response: 0.24, dampingFraction: 0.86), value: capsuleWidth)
+        .animation(.easeOut(duration: 0.16), value: showStopCircleInCapsule)
+        .animation(.easeInOut(duration: 0.20), value: state.isWingmanStreaming)
+    }
+
+    private var capsulePlaceholder: String {
+        if !permissionsReady {
+            return "Enable permissions below…"
+        }
+        if state.isOverlayPaused {
+            return "Paused — type to resume…"
+        }
+        return "Control computer"
+    }
+
+    // MARK: - Attached Contextual Cards (Permissions, Approval, Deletable Recorded Work)
+
+    @ViewBuilder
+    private var attachedCardsStack: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if !permissionsReady {
+                VStack(alignment: .leading, spacing: 7) {
+                    wingmanPermissionRow(
+                        icon: "rectangle.dashed.badge.record",
+                        title: "Screen Recording",
+                        subtitle: "Lets Wingman see your screen smoothly",
+                        granted: privacy.screenRecordingGranted,
+                        primaryTitle: "Enable",
+                        onPrimary: { privacy.requestScreenRecording() }
+                    )
+
+                    wingmanPermissionRow(
+                        icon: "hand.point.up.left",
+                        title: "Accessibility",
+                        subtitle: "Lets Wingman's cursor click & type in the background",
+                        granted: privacy.accessibilityGranted,
+                        primaryTitle: "Enable",
+                        onPrimary: { privacy.requestAccessibility() },
+                        secondaryTitle: "Reset TCC",
+                        onSecondary: { privacy.resetAndRequestAccessibility() }
+                    )
+                }
+                .padding(12)
+                .background(Color.white.opacity(0.96), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 16, style: .continuous)
+                        .strokeBorder(Color.black.opacity(0.08), lineWidth: 1)
+                )
+                .shadow(color: Color.black.opacity(0.18), radius: 16, x: 0, y: 6)
+            }
+
+            if let approval = state.wingmanPendingApproval {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 6) {
+                        Image(systemName: "hand.raised.fill")
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(SoteriaTheme.amber)
+                        Text(approval.headline)
+                            .font(.system(size: 12.5, weight: .semibold))
+                            .foregroundStyle(Color(hex: 0x111318))
+                            .lineLimit(1)
+                    }
+                    if !approval.targetPreview.isEmpty {
+                        Text(approval.targetPreview)
+                            .font(.system(size: 11, design: .monospaced))
+                            .foregroundStyle(Color(hex: 0x454B57))
+                            .lineLimit(2)
+                    }
+                    HStack(spacing: 7) {
+                        Button("Allow") {
+                            Task { await state.respondToWingmanApproval(choice: "allow_once") }
+                        }
+                        .buttonStyle(SoteriaPrimaryButtonStyle())
+
+                        if approval.allowSession {
+                            Button("Always Allow") {
+                                Task { await state.respondToWingmanApproval(choice: approval.sessionChoice) }
+                            }
+                            .buttonStyle(SoteriaSecondaryButtonStyle())
+                        }
+
+                        Button("Deny") {
+                            Task { await state.respondToWingmanApproval(choice: "deny") }
+                        }
+                        .buttonStyle(SoteriaSecondaryButtonStyle())
+                        Spacer()
+                    }
+                }
+                .padding(12)
+                .background(Color.white.opacity(0.97), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 16, style: .continuous)
+                        .strokeBorder(SoteriaTheme.amber.opacity(0.45), lineWidth: 1.2)
+                )
+                .shadow(color: Color.black.opacity(0.18), radius: 16, x: 0, y: 6)
+            }
+
+            if state.showWingmanWorkLog {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 6) {
+                        Text("Recorded Work")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(Color(hex: 0x111318))
+
+                        Text("Standalone · Not saved in chats")
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(Color(hex: 0x6A707C))
+
+                        Spacer()
+
+                        if !state.wingmanWorkRecords.isEmpty {
+                            Button {
+                                state.clearAllWingmanWorkRecords()
+                                DispatchQueue.main.async {
+                                    state.refreshWingmanPanelLayout(focusInput: false)
+                                }
+                            } label: {
+                                HStack(spacing: 3.5) {
+                                    Image(systemName: "trash")
+                                        .font(.system(size: 10, weight: .semibold))
+                                    Text("Clear All")
+                                        .font(.system(size: 10.5, weight: .semibold))
+                                }
+                                .foregroundStyle(Color(hex: 0xC93329))
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3.5)
+                                .background(Color(hex: 0xC93329).opacity(0.11), in: Capsule())
+                            }
+                            .buttonStyle(.plain)
+                        }
+
+                        Button {
+                            state.showWingmanWorkLog = false
+                            DispatchQueue.main.async {
+                                state.refreshWingmanPanelLayout(focusInput: false)
+                            }
+                        } label: {
+                            Image(systemName: "xmark")
+                                .font(.system(size: 10, weight: .bold))
+                                .foregroundStyle(Color(hex: 0x6A707C))
+                                .frame(width: 20, height: 20)
+                                .background(Color(hex: 0xEEF1F5), in: Circle())
+                        }
+                        .buttonStyle(.plain)
+                    }
+
+                    if state.wingmanWorkRecords.isEmpty {
+                        Text("No recorded work yet. Tasks Wingman performs for you are listed here and can be deleted anytime.")
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(Color(hex: 0x6A707C))
+                            .padding(.vertical, 6)
+                    } else {
+                        ScrollView(.vertical, showsIndicators: true) {
+                            VStack(alignment: .leading, spacing: 6) {
+                                ForEach(state.wingmanWorkRecords) { item in
+                                    wingmanWorkRow(item)
+                                }
+                            }
+                        }
+                        .frame(maxHeight: 196)
+                    }
+                }
+                .padding(12)
+                .background(Color.white.opacity(0.97), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 16, style: .continuous)
+                        .strokeBorder(Color.black.opacity(0.08), lineWidth: 1)
+                )
+                .shadow(color: Color.black.opacity(0.20), radius: 18, x: 0, y: 7)
+            }
+        }
+    }
+
+    private func wingmanWorkRow(_ item: WingmanWorkRecord) -> some View {
+        HStack(alignment: .top, spacing: 8) {
+            VStack(alignment: .leading, spacing: 2.5) {
+                HStack(spacing: 6) {
+                    Text(item.instruction)
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(Color(hex: 0x111318))
+                        .lineLimit(1)
+
+                    Spacer(minLength: 4)
+
+                    Text(AppState.relativeTimestamp(for: item.createdAtISO))
+                        .font(.system(size: 10, design: .monospaced))
+                        .foregroundStyle(Color(hex: 0x767C89))
+                }
+
+                if !item.actions.isEmpty || !item.appsUsed.isEmpty {
+                    let badgeText: String = {
+                        let apps = item.appsUsed.joined(separator: ", ")
+                        let count = item.actions.count
+                        if !apps.isEmpty && count > 0 {
+                            return "\(apps) · \(count) action\(count == 1 ? "" : "s")"
+                        } else if !apps.isEmpty {
+                            return apps
+                        } else {
+                            return "\(count) action\(count == 1 ? "" : "s")"
+                        }
+                    }()
+                    Text(badgeText)
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundStyle(Self.skyBorderBlue)
+                        .lineLimit(1)
+                }
+
+                if !item.reply.isEmpty {
+                    Text(item.reply)
+                        .font(.system(size: 11))
+                        .foregroundStyle(Color(hex: 0x454B57))
+                        .lineLimit(2)
+                }
+            }
+
+            Button {
+                state.deleteWingmanWorkRecord(id: item.id)
+                DispatchQueue.main.async {
+                    state.refreshWingmanPanelLayout(focusInput: false)
+                }
+            } label: {
+                Image(systemName: "trash")
+                    .font(.system(size: 10.5, weight: .medium))
+                    .foregroundStyle(Color(hex: 0x6A707C))
+                    .frame(width: 22, height: 22)
+                    .background(Color.white, in: Circle())
+            }
+            .buttonStyle(.plain)
+            .help("Delete this work record")
+        }
+        .padding(.horizontal, 9)
+        .padding(.vertical, 7)
+        .background(Color(hex: 0xF4F6F9), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+    }
+
+    private func wingmanPermissionRow(
+        icon: String,
+        title: String,
+        subtitle: String,
+        granted: Bool,
+        primaryTitle: String,
+        onPrimary: @escaping () -> Void,
+        secondaryTitle: String? = nil,
+        onSecondary: (() -> Void)? = nil
+    ) -> some View {
+        HStack(spacing: 9) {
+            Image(systemName: granted ? "checkmark.circle.fill" : icon)
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(granted ? SoteriaTheme.success : SoteriaTheme.vermilion)
+                .frame(width: 18)
+
+            VStack(alignment: .leading, spacing: 1) {
+                Text(title)
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(Color(hex: 0x111318))
+                Text(subtitle)
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(Color(hex: 0x6A707C))
+                    .lineLimit(1)
+            }
+
+            Spacer(minLength: 6)
+
+            if granted {
+                Text("Ready")
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundStyle(SoteriaTheme.success)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(SoteriaTheme.successWash, in: Capsule())
+            } else {
+                if let secondaryTitle, let onSecondary {
+                    Button(secondaryTitle, action: onSecondary)
+                        .buttonStyle(SoteriaSecondaryButtonStyle())
+                }
+                Button(primaryTitle, action: onPrimary)
+                    .buttonStyle(SoteriaPrimaryButtonStyle())
+            }
+        }
+    }
+}
+
+/// 4 clean monochrome rounded vertical waveform bars driven live by `audioLevel`
+/// with gentle idle breathing when quiet and reactive bounce when speaking.
+private struct WingmanCircularWaveformGlyph: View {
+    let audioLevel: CGFloat
+    let isListening: Bool
+
+    private static let weights: [CGFloat] = [0.62, 1.0, 0.86, 0.58]
+    private static let phaseOffsets: [Double] = [0.0, 1.15, 2.35, 3.55]
+
+    var body: some View {
+        TimelineView(.animation(minimumInterval: 1.0 / 30.0)) { context in
+            let t = context.date.timeIntervalSinceReferenceDate
+            let level = isListening ? min(1.0, max(0.0, audioLevel)) : 0.0
+            HStack(spacing: 3.0) {
+                ForEach(0..<4, id: \.self) { idx in
+                    let breath = 0.5 + 0.5 * sin(t * 3.1 + Self.phaseOffsets[idx])
+                    let reactive = level * (0.65 + 0.35 * sin(t * 9.5 + Self.phaseOffsets[idx] * 1.4))
+                    let normalized = min(1.0, 0.16 + 0.18 * breath + 0.78 * reactive) * Self.weights[idx]
+                    let height = max(5.0, min(19.0, 4.5 + normalized * 15.5))
+                    Capsule(style: .continuous)
+                        .fill(Color(hex: 0x10141C).opacity(0.84))
+                        .frame(width: 2.7, height: height)
+                }
+            }
+            .animation(.easeOut(duration: 0.08), value: audioLevel)
+        }
+    }
+}
+
+/// Subtle monochrome frosted-glass activity indicator for the circular HUD while Wingman is executing:
+/// rotating translucent monochrome arc + 3 minimal rhythmic dots (zero blue/neon accents, zero status text).
+private struct WingmanCircularWorkingGlyph: View {
+    var body: some View {
+        TimelineView(.animation(minimumInterval: 1.0 / 30.0)) { context in
+            let t = context.date.timeIntervalSinceReferenceDate
+            let angle = (t * 210.0).truncatingRemainder(dividingBy: 360.0)
+            ZStack {
+                Circle()
+                    .trim(from: 0.08, to: 0.62)
+                    .stroke(
+                        AngularGradient(
+                            colors: [
+                                Color(hex: 0x10141C).opacity(0.04),
+                                Color(hex: 0x10141C).opacity(0.55),
+                            ],
+                            center: .center
+                        ),
+                        style: StrokeStyle(lineWidth: 1.8, lineCap: .round)
+                    )
+                    .frame(width: 28, height: 28)
+                    .rotationEffect(.degrees(angle))
+
+                HStack(spacing: 3.0) {
+                    ForEach(0..<3, id: \.self) { idx in
+                        let wave = 0.5 + 0.5 * sin(t * 5.4 - Double(idx) * 0.85)
+                        Circle()
+                            .fill(Color(hex: 0x10141C).opacity(0.32 + 0.52 * wave))
+                            .frame(width: 3.6, height: 3.6)
+                            .scaleEffect(0.82 + 0.28 * wave)
+                    }
+                }
+            }
+        }
+    }
+}

@@ -72,6 +72,40 @@ pub struct DiscoveredModel {
     pub metadata_source: &'static str,
 }
 
+pub fn normalize_provider_base_url(kind: ProviderKind, raw: &str) -> String {
+    let mut base = raw.trim().trim_end_matches('/');
+    let strip_ci = |s: &str, suffix: &str| -> Option<usize> {
+        if s.len() >= suffix.len() && s[s.len() - suffix.len()..].eq_ignore_ascii_case(suffix) {
+            Some(s.len() - suffix.len())
+        } else {
+            None
+        }
+    };
+    let suffixes: &[&str] = match kind {
+        ProviderKind::Ollama => &["/v1/models", "/v1/chat/completions", "/v1"],
+        ProviderKind::Anthropic => &["/v1/messages", "/v1/models", "/v1"],
+        ProviderKind::Gemini => &[
+            "/v1beta/openai/chat/completions",
+            "/v1beta/openai/models",
+            "/v1beta/openai",
+            "/v1beta/models",
+            "/v1beta",
+            "/v1",
+        ],
+        ProviderKind::OpenAiCompatible | ProviderKind::Mistral | ProviderKind::GitHubModels => {
+            &["/chat/completions", "/models"]
+        }
+        ProviderKind::DeterministicOnly => &[],
+    };
+    for suffix in suffixes {
+        if let Some(len) = strip_ci(base, suffix) {
+            base = base[..len].trim_end_matches('/');
+            break;
+        }
+    }
+    base.to_string()
+}
+
 fn request(
     client: &Client,
     cfg: &ResolvedProviderConfig,
@@ -90,18 +124,15 @@ fn request(
         OpenAiCompatible => ("https://api.openai.com/v1", "/models"),
         DeterministicOnly => return Err(ProviderError::Unconfigured),
     };
-    let base = cfg
-        .base_url
-        .as_deref()
-        .unwrap_or(default)
-        .trim_end_matches('/');
-    let base = if cfg.kind == Ollama {
-        base.strip_suffix("/v1").unwrap_or(base)
-    } else {
-        base
-    };
+    let raw_base = cfg.base_url.as_deref().unwrap_or(default);
+    let base = normalize_provider_base_url(cfg.kind, raw_base);
     let mut url = url::Url::parse(&format!("{base}{suffix}"))
         .map_err(|_| ProviderError::Protocol("Invalid model discovery endpoint".into()))?;
+    if cfg.kind == Gemini {
+        url.query_pairs_mut().append_pair("pageSize", "1000");
+    } else if cfg.kind == Anthropic {
+        url.query_pairs_mut().append_pair("limit", "100");
+    }
     if let Some(token) = cursor {
         url.query_pairs_mut().append_pair(
             if cfg.kind == Anthropic {
@@ -331,6 +362,10 @@ fn capabilities_from_metadata(
                 _ => {}
             }
         }
+    }
+
+    if let Some(thinking) = row.get("thinking").and_then(|v| v.as_bool()) {
+        out.reasoning = Some(thinking);
     }
 
     if kind == ProviderKind::Anthropic && row.get("type").and_then(|v| v.as_str()) == Some("model")
@@ -576,8 +611,12 @@ fn models_page(
                 ReasoningSupportStatus::Unknown | ReasoningSupportStatus::ProviderControlled
             ) {
                 if capabilities.reasoning == Some(true)
-                    && ReasoningCapability::for_model(kind, cfg.base_url.as_deref(), id)
-                        != ReasoningCapability::Unavailable
+                    && ReasoningCapability::for_model_resolved(
+                        kind,
+                        cfg.base_url.as_deref(),
+                        id,
+                        crate::ReasoningWireOverride::Auto,
+                    ) != ReasoningCapability::Unavailable
                 {
                     reasoning_support = ReasoningSupportStatus::Supported;
                 } else if capabilities.reasoning == Some(true) {
@@ -756,8 +795,26 @@ mod tests {
             .build()
             .unwrap();
         assert_eq!(req.headers()["x-goog-api-key"], "test-marker");
-        assert_eq!(req.url().query(), Some("pageToken=next"));
+        assert_eq!(req.url().query(), Some("pageSize=1000&pageToken=next"));
         assert!(!format!("{cfg:?}").contains("test-marker"));
+        assert_eq!(
+            normalize_provider_base_url(
+                ProviderKind::Gemini,
+                "https://generativelanguage.googleapis.com/v1beta/openai/"
+            ),
+            "https://generativelanguage.googleapis.com"
+        );
+        assert_eq!(
+            normalize_provider_base_url(ProviderKind::Anthropic, "https://api.anthropic.com/v1/"),
+            "https://api.anthropic.com"
+        );
+        assert_eq!(
+            normalize_provider_base_url(
+                ProviderKind::OpenAiCompatible,
+                "https://api.groq.com/openai/v1/models"
+            ),
+            "https://api.groq.com/openai/v1"
+        );
         let (models, next) = models_page(
             &cfg,
             &json!({

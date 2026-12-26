@@ -23,7 +23,7 @@ fn request_scope_and_typed_operations_are_closed() {
         assert!(browser::destination(url).is_err(), "{url}");
     }
     let tools = specs().collect::<Vec<_>>();
-    assert_eq!(tools.len(), 8);
+    assert_eq!(tools.len(), 9);
     for args in [
         json!({"element":1,"view_id":"123","javascript":"alert(1)"}),
         json!({"element":"1","view_id":"123"}),
@@ -75,6 +75,110 @@ fn native_input_requires_exact_opt_in_and_a_supported_element() {
     }
     c.reset();
     assert!(c.approval("type", &invalid).is_err());
+
+    // Wildcard "*" desktop control (Wingman / Soteria.app) enables cross-app native input
+    // and friendly human app name resolution without requiring --control-app CLI flags.
+    assert_eq!(resolve_app_target("Safari").unwrap(), "com.apple.Safari");
+    assert_eq!(
+        resolve_app_target("Apple Notes").unwrap(),
+        "com.apple.Notes"
+    );
+    assert_eq!(resolve_app_target("desktop").unwrap(), "desktop");
+    assert!(resolve_app_target("Soteria").is_err());
+
+    let view2: View = serde_json::from_value(json!({
+        "title":"Notes","width":900,"height":700,
+        "elements":[{"uid":"n1","role":"AXButton","rect":[20,30,80,28],
+        "enabled":true,"actions":["click"],"label":"New Note","value":null}]
+    }))
+    .unwrap();
+    let wingman = Controller {
+        target: "com.apple.Notes".into(),
+        id: "v2".into(),
+        view: Some(view2.clone()),
+        control: vec!["*".into()],
+        operating_mode: WingmanOperatingMode::SecondCursor,
+        ..Default::default()
+    };
+    assert!(
+        wingman
+            .approval("click", &json!({"view_id":"v2","element":0}))
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        wingman
+            .approval(
+                "annotate",
+                &json!({"kind":"highlight","view_id":"v2","element":0,"label":"Click New Note"})
+            )
+            .unwrap()
+            .is_none()
+    );
+
+    // Guide and Dry-Run modes convert click/type intents into non-mutating visual guidance without requiring mutation approval.
+    assert_eq!(
+        WingmanOperatingMode::from_wire(Some("guide"), true),
+        WingmanOperatingMode::Guide
+    );
+    assert_eq!(
+        WingmanOperatingMode::from_wire(Some("dry_run"), true),
+        WingmanOperatingMode::DryRun
+    );
+    assert_eq!(
+        WingmanOperatingMode::from_wire(Some("drive"), true),
+        WingmanOperatingMode::Drive
+    );
+    assert!(!WingmanOperatingMode::Drive.prefer_background());
+    assert!(WingmanOperatingMode::SecondCursor.prefer_background());
+    for non_mut in [WingmanOperatingMode::Guide, WingmanOperatingMode::DryRun] {
+        let guide_ctrl = Controller {
+            target: "com.apple.Notes".into(),
+            id: "v2".into(),
+            view: Some(view2.clone()),
+            control: Vec::new(),
+            operating_mode: non_mut,
+            ..Default::default()
+        };
+        assert!(
+            guide_ctrl
+                .approval("click", &json!({"view_id":"v2","element":0}))
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    // 1-Step Wingman Fast-Path: allows direct target_app + label / key / text actions without a prior observe round-trip,
+    // while keeping closed-world failure when control_apps is empty.
+    let fast_wingman = Controller::for_wingman(vec!["*".into()]);
+    let fast_click = fast_wingman
+        .approval("click", &json!({"target_app":"Notes","label":"New Note"}))
+        .unwrap()
+        .unwrap();
+    assert_eq!(fast_click["target_app"], "com.apple.Notes");
+    assert!(
+        fast_click["control_reason"]
+            .as_str()
+            .unwrap()
+            .contains("New Note")
+    );
+    assert!(
+        fast_wingman
+            .approval("click", &json!({"target_app":"Notes"}))
+            .is_err(),
+        "click without label, element, or (x, y) must be rejected"
+    );
+    let fast_type = fast_wingman
+        .approval(
+            "type",
+            &json!({"target_app":"Safari","label":"Search","text":"rust async","enter":true}),
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(fast_type["target_app"], "com.apple.Safari");
+    assert_eq!(view2.resolve_label_for_op("new note", "click").unwrap(), 0);
+    assert_eq!(view2.resolve_label_for_op("New", "click").unwrap(), 0);
+    assert!(view2.resolve_label_for_op("Nonexistent", "click").is_err());
 }
 
 #[cfg(target_os = "macos")]
@@ -370,6 +474,7 @@ async fn local_webkit_chat_flow() {
                 id: format!("mock-{step}"),
                 name: name.into(),
                 arguments,
+                thought_signature: None,
             }))
             .await
             .unwrap();

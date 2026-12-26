@@ -1,0 +1,739 @@
+import AppKit
+import ApplicationServices
+import CoreGraphics
+import CoreMedia
+import CoreVideo
+import Foundation
+import ScreenCaptureKit
+
+/// Continuous, change-gated ~12 FPS macOS desktop frame buffer using `ScreenCaptureKit` (`SCStream`).
+/// Encodes 1:1 logical-point JPEG (`0.72` quality) frames + pre-extracted frontmost AX controls
+/// with automatic sensitive-window redaction (1Password, Bitwarden, Keychain, Passwords, SecurityAgent)
+/// and on-demand force-encode post-action frame synchronization.
+@MainActor
+public final class LiveScreenStreamEngine: NSObject, ObservableObject {
+    @Published public private(set) var isStreaming: Bool = false
+    @Published public private(set) var latestFrameJPEGBase64: String?
+    @Published public private(set) var latestCapturedAt: Date?
+    @Published public private(set) var latestDesktopSummary: String = ""
+    @Published public private(set) var redactedWindowCount: Int = 0
+    @Published public private(set) var imageToQuartzScale: Double = 1.0
+    @Published public private(set) var frameSequence: UInt64 = 0
+    @Published public var shieldSensitiveWindows: Bool = true
+
+    private var stream: SCStream?
+    private var streamOutput: FrameSampleHandler?
+    private let captureQueue = DispatchQueue(
+        label: "in.himavarasagar.soteria.wingman.screenstream",
+        qos: .utility
+    )
+    private var metadataTimer: Timer?
+
+    public override init() {
+        super.init()
+    }
+
+    // MARK: - Pure Privacy & Desktop Metadata Inspection
+
+    public struct VisibleWindowSnapshot: Equatable, Sendable {
+        public let ownerName: String
+        public let ownerPID: pid_t
+        public let windowTitle: String
+        public let boundsQuartz: CGRect
+        public let isSensitive: Bool
+    }
+
+    private nonisolated static let sensitiveOwnerTokens: [String] = [
+        "1password",
+        "bitwarden",
+        "keychain access",
+        "passwords",
+        "lastpass",
+        "dashlane",
+        "proton pass",
+        "keepass",
+        "keepassxc",
+        "enpass",
+        "nordpass",
+        "securityagent",
+        "coreautha"
+    ]
+
+    private nonisolated static let sensitiveTitleTokens: [String] = [
+        "master password",
+        "1password",
+        "bitwarden",
+        "passkey",
+        "private key",
+        "secret key",
+        "recovery phrase",
+        "seed phrase",
+        "api key",
+        "keychain"
+    ]
+
+    private nonisolated static let interactiveAXRoles: Set<String> = [
+        "AXButton",
+        "AXTextField",
+        "AXSearchField",
+        "AXTextArea",
+        "AXComboBox",
+        "AXPopUpButton",
+        "AXCheckBox",
+        "AXRadioButton",
+        "AXTab",
+        "AXRadioGroup",
+        "AXMenuItem",
+        "AXMenuButton",
+        "AXLink"
+    ]
+
+    /// Pure classifier for password managers, macOS auth prompts, and credential vaults.
+    public nonisolated static func isSensitiveWindow(
+        ownerName: String,
+        bundleID: String? = nil,
+        windowTitle: String? = nil
+    ) -> Bool {
+        let ownerLower = ownerName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let bundleLower = (bundleID ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if ownerLower == "soteria" || bundleLower == "in.himavarasagar.soteria" {
+            return false
+        }
+        if sensitiveOwnerTokens.contains(where: { ownerLower.contains($0) || bundleLower.contains($0) }) {
+            return true
+        }
+        let titleLower = (windowTitle ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if !titleLower.isEmpty,
+           sensitiveTitleTokens.contains(where: { titleLower.contains($0) }) {
+            return true
+        }
+        return false
+    }
+
+    /// Fast (<10ms), timeout-guarded Accessibility control pre-snapshot for the frontmost target app
+    /// so any connected LLM can execute 1-step `computer_click` / `computer_type` immediately on Turn 1.
+    public nonisolated static func snapshotFrontmostAXControls(
+        pid: pid_t,
+        maxItems: Int = 18
+    ) -> [String] {
+        guard pid > 0, AXIsProcessTrusted() else { return [] }
+        let appElem = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(appElem, 0.08)
+        _ = AXUIElementSetAttributeValue(appElem, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue)
+
+        var winRef: CFTypeRef?
+        var err = AXUIElementCopyAttributeValue(appElem, kAXFocusedWindowAttribute as CFString, &winRef)
+        if err != .success || winRef == nil {
+            err = AXUIElementCopyAttributeValue(appElem, kAXMainWindowAttribute as CFString, &winRef)
+        }
+        guard err == .success, let rootObj = winRef else { return [] }
+        let rootElem = unsafeBitCast(rootObj, to: AXUIElement.self)
+        AXUIElementSetMessagingTimeout(rootElem, 0.06)
+
+        var results: [String] = []
+        var seenKeys = Set<String>()
+        var queue: [(AXUIElement, Int)] = [(rootElem, 0)]
+        var visited = 0
+
+        while !queue.isEmpty && results.count < maxItems && visited < 130 {
+            let (elem, depth) = queue.removeFirst()
+            visited += 1
+
+            var roleRef: CFTypeRef?
+            let role: String = {
+                if AXUIElementCopyAttributeValue(elem, kAXRoleAttribute as CFString, &roleRef) == .success,
+                   let r = roleRef as? String {
+                    return r
+                }
+                return ""
+            }()
+
+            if role == "AXSecureTextField" {
+                continue
+            }
+
+            if interactiveAXRoles.contains(role) {
+                var enabledRef: CFTypeRef?
+                let isEnabled: Bool = {
+                    if AXUIElementCopyAttributeValue(elem, kAXEnabledAttribute as CFString, &enabledRef) == .success,
+                       let flag = enabledRef as? Bool {
+                        return flag
+                    }
+                    return true
+                }()
+
+                if isEnabled,
+                   let label = extractAXLabel(from: elem),
+                   let frame = extractAXFrame(from: elem),
+                   frame.width >= 8, frame.height >= 8,
+                   frame.width <= 1600, frame.height <= 900 {
+                    let cx = Int(frame.midX.rounded())
+                    let cy = Int(frame.midY.rounded())
+                    let shortRole = role.hasPrefix("AX") ? String(role.dropFirst(2)) : role
+                    let dedupKey = "\(shortRole)|\(label.lowercased())|\(cx / 12)|\(cy / 12)"
+                    if seenKeys.insert(dedupKey).inserted {
+                        results.append("  • [\(shortRole)] \"\(label)\" @(\(cx), \(cy))")
+                    }
+                }
+            }
+
+            if depth < 5 {
+                var childrenRef: CFTypeRef?
+                if AXUIElementCopyAttributeValue(elem, kAXChildrenAttribute as CFString, &childrenRef) == .success,
+                   let children = childrenRef as? [AXUIElement] {
+                    for child in children.prefix(24) {
+                        queue.append((child, depth + 1))
+                        if queue.count >= 160 { break }
+                    }
+                }
+            }
+        }
+        return results
+    }
+
+    private nonisolated static func extractAXLabel(from elem: AXUIElement) -> String? {
+        let attrs: [String] = [
+            kAXTitleAttribute as String,
+            kAXDescriptionAttribute as String,
+            "AXPlaceholderValue",
+            kAXHelpAttribute as String
+        ]
+        for attr in attrs {
+            var valRef: CFTypeRef?
+            if AXUIElementCopyAttributeValue(elem, attr as CFString, &valRef) == .success,
+               let raw = valRef as? String {
+                let cleaned = raw
+                    .replacingOccurrences(of: "\n", with: " ")
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                if !cleaned.isEmpty {
+                    return String(cleaned.prefix(48))
+                }
+            }
+        }
+        return nil
+    }
+
+    private nonisolated static func extractAXFrame(from elem: AXUIElement) -> CGRect? {
+        var posRef: CFTypeRef?
+        var sizeRef: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(elem, kAXPositionAttribute as CFString, &posRef) == .success,
+              AXUIElementCopyAttributeValue(elem, kAXSizeAttribute as CFString, &sizeRef) == .success,
+              let pObj = posRef,
+              let sObj = sizeRef,
+              CFGetTypeID(pObj) == AXValueGetTypeID(),
+              CFGetTypeID(sObj) == AXValueGetTypeID() else {
+            return nil
+        }
+        let axPos = unsafeBitCast(pObj, to: AXValue.self)
+        let axSize = unsafeBitCast(sObj, to: AXValue.self)
+        var pt = CGPoint.zero
+        var sz = CGSize.zero
+        guard AXValueGetValue(axPos, .cgPoint, &pt),
+              AXValueGetValue(axSize, .cgSize, &sz) else {
+            return nil
+        }
+        return CGRect(origin: pt, size: sz)
+    }
+
+    /// Snapshots visible macOS windows in Quartz coordinates, excluding Soteria's own windows.
+    public nonisolated static func snapshotVisibleWindows(includeAXControls: Bool = false) -> (
+        windows: [VisibleWindowSnapshot],
+        summary: String,
+        sensitiveRects: [CGRect]
+    ) {
+        let selfPID = ProcessInfo.processInfo.processIdentifier
+        let rawList = (CGWindowListCopyWindowInfo(
+            [.optionOnScreenOnly, .excludeDesktopElements],
+            kCGNullWindowID
+        ) as? [[String: Any]]) ?? []
+
+        var snapshots: [VisibleWindowSnapshot] = []
+        var sensitiveRects: [CGRect] = []
+        var seenApps: [String] = []
+
+        for entry in rawList {
+            guard let layer = entry[kCGWindowLayer as String] as? Int, layer >= 0, layer <= 25 else {
+                continue
+            }
+            let pid = (entry[kCGWindowOwnerPID as String] as? pid_t) ?? 0
+            if pid == selfPID { continue }
+            let alpha = (entry[kCGWindowAlpha as String] as? Double) ?? 1.0
+            if alpha <= 0.05 { continue }
+
+            let owner = (entry[kCGWindowOwnerName as String] as? String)?
+                .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            if owner.isEmpty || owner == "Window Server" || owner == "Dock" || owner == "Control Center" || owner == "Notification Center" {
+                continue
+            }
+
+            var rect = CGRect.zero
+            if let boundsDict = entry[kCGWindowBounds as String] as? NSDictionary,
+               let parsed = CGRect(dictionaryRepresentation: boundsDict) {
+                rect = parsed
+            }
+            if rect.width < 48 || rect.height < 36 { continue }
+
+            let rawTitle = (entry[kCGWindowName as String] as? String)?
+                .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let bundleID = NSRunningApplication(processIdentifier: pid)?.bundleIdentifier
+            let sensitive = isSensitiveWindow(ownerName: owner, bundleID: bundleID, windowTitle: rawTitle)
+            if sensitive {
+                sensitiveRects.append(rect)
+            }
+            if !seenApps.contains(owner) {
+                seenApps.append(owner)
+            }
+            if snapshots.count < 8 {
+                snapshots.append(
+                    VisibleWindowSnapshot(
+                        ownerName: owner,
+                        ownerPID: pid,
+                        windowTitle: sensitive ? "[REDACTED SENSITIVE WINDOW]" : rawTitle,
+                        boundsQuartz: rect,
+                        isSensitive: sensitive
+                    )
+                )
+            }
+        }
+
+        let frontApp = NSWorkspace.shared.frontmostApplication
+        var targetPIDForAX: pid_t = 0
+        var targetAppIsSensitive = false
+        let effectiveFrontName: String = {
+            if let front = frontApp,
+               front.processIdentifier != selfPID,
+               let name = front.localizedName,
+               !name.isEmpty {
+                targetPIDForAX = front.processIdentifier
+                targetAppIsSensitive = isSensitiveWindow(
+                    ownerName: name,
+                    bundleID: front.bundleIdentifier,
+                    windowTitle: snapshots.first(where: { $0.ownerPID == front.processIdentifier })?.windowTitle
+                )
+                return "\(name) (\(front.bundleIdentifier ?? "app"))"
+            }
+            if let first = snapshots.first {
+                targetPIDForAX = first.ownerPID
+                targetAppIsSensitive = first.isSensitive
+                return first.ownerName
+            }
+            return "Desktop"
+        }()
+
+        let mainBounds = CGDisplayBounds(CGMainDisplayID())
+        var lines: [String] = []
+        lines.append("Display logical size: \(Int(mainBounds.width))x\(Int(mainBounds.height)) (1:1 image pixels = logical Quartz coordinates)")
+        lines.append("Active target app: \(effectiveFrontName)")
+        if !seenApps.isEmpty {
+            lines.append("Visible apps: \(seenApps.prefix(8).joined(separator: ", "))")
+        }
+        if !snapshots.isEmpty {
+            let winLines = snapshots.prefix(5).map { snap -> String in
+                let b = snap.boundsQuartz
+                let rectText = "[\(Int(b.origin.x)), \(Int(b.origin.y)), \(Int(b.width))x\(Int(b.height))]"
+                if snap.isSensitive {
+                    return "  • \(snap.ownerName): [REDACTED] \(rectText)"
+                } else if snap.windowTitle.isEmpty {
+                    return "  • \(snap.ownerName) \(rectText)"
+                } else {
+                    let clipped = String(snap.windowTitle.prefix(64))
+                    return "  • \(snap.ownerName) — \"\(clipped)\" \(rectText)"
+                }
+            }
+            lines.append("Windows (Quartz coords):\n" + winLines.joined(separator: "\n"))
+        }
+
+        if includeAXControls && targetPIDForAX > 0 && !targetAppIsSensitive {
+            let controls = snapshotFrontmostAXControls(pid: targetPIDForAX, maxItems: 18)
+            if !controls.isEmpty {
+                lines.append("Frontmost UI controls (1-step label / screen_coords):\n" + controls.joined(separator: "\n"))
+            }
+        }
+
+        return (snapshots, lines.joined(separator: "\n"), sensitiveRects)
+    }
+
+    public func refreshDesktopMetadataNow(includeAXControls: Bool = false) {
+        let snap = Self.snapshotVisibleWindows(includeAXControls: includeAXControls)
+        latestDesktopSummary = snap.summary
+        redactedWindowCount = snap.sensitiveRects.count
+    }
+
+    // MARK: - Lifecycle
+
+    public func startStreaming() {
+        refreshDesktopMetadataNow(includeAXControls: false)
+        startMetadataTimer()
+        guard !isStreaming else { return }
+        guard CGPreflightScreenCaptureAccess() else { return }
+
+        let shieldFlag = shieldSensitiveWindows
+        Task { [weak self] in
+            guard let self else { return }
+            do {
+                let content = try await SCShareableContent.excludingDesktopWindows(
+                    false,
+                    onScreenWindowsOnly: true
+                )
+                guard let display = Self.pickActiveDisplay(from: content.displays) else {
+                    return
+                }
+                let selfPID = ProcessInfo.processInfo.processIdentifier
+                let excludedApps = content.applications.filter { $0.processID == selfPID }
+                let filter = SCContentFilter(
+                    display: display,
+                    excludingApplications: excludedApps,
+                    exceptingWindows: []
+                )
+
+                let config = SCStreamConfiguration()
+                let logicalW = max(Double(display.frame.width), 640.0)
+                let logicalH = max(Double(display.frame.height), 400.0)
+                // Capture at 1:1 logical display points (up to 2560px) so every image pixel (x, y)
+                // maps directly to logical Quartz screen coordinates with zero coordinate drift.
+                let downscale = min(1.0, 2560.0 / logicalW)
+                let streamW = max(640, Int((logicalW * downscale).rounded()))
+                let streamH = max(360, Int((logicalH * downscale).rounded()))
+                let coordScale = logicalW / Double(streamW)
+                config.width = streamW
+                config.height = streamH
+                config.minimumFrameInterval = CMTime(value: 1, timescale: 12) // ~12 FPS (~83ms) for crisp post-action sync
+                config.queueDepth = 2
+                config.pixelFormat = kCVPixelFormatType_32BGRA
+                config.showsCursor = false
+
+                await MainActor.run {
+                    self.imageToQuartzScale = coordScale
+                }
+
+                let displayFrame = display.frame
+                let handler = FrameSampleHandler(
+                    displayFrameQuartz: displayFrame,
+                    shieldProvider: { [weak self] in
+                        let _ = self
+                        return shieldFlag
+                    },
+                    onFrameEncoded: { [weak self] base64, summary, redactedCount in
+                        Task { @MainActor [weak self] in
+                            guard let self else { return }
+                            self.latestFrameJPEGBase64 = base64
+                            self.latestCapturedAt = Date()
+                            self.latestDesktopSummary = summary
+                            self.redactedWindowCount = redactedCount
+                            self.frameSequence &+= 1
+                        }
+                    }
+                )
+
+                let scStream = SCStream(filter: filter, configuration: config, delegate: handler)
+                try scStream.addStreamOutput(
+                    handler,
+                    type: .screen,
+                    sampleHandlerQueue: self.captureQueue
+                )
+                try await scStream.startCapture()
+                await MainActor.run {
+                    self.streamOutput = handler
+                    self.stream = scStream
+                    self.isStreaming = true
+                }
+            } catch {
+                await MainActor.run {
+                    self.isStreaming = false
+                }
+            }
+        }
+    }
+
+    public func stopStreaming() {
+        metadataTimer?.invalidate()
+        metadataTimer = nil
+        let existing = stream
+        stream = nil
+        streamOutput = nil
+        isStreaming = false
+        latestFrameJPEGBase64 = nil
+        latestCapturedAt = nil
+        latestDesktopSummary = ""
+        redactedWindowCount = 0
+        frameSequence = 0
+        if let existing {
+            Task {
+                try? await existing.stopCapture()
+            }
+        }
+    }
+
+    /// Returns a fresh Turn-0 JPEG snapshot + pre-extracted frontmost AX controls for instant 1-step execution.
+    public func currentTurnContext(maxAgeSeconds: TimeInterval = 15.0) -> (jpegBase64: String?, summary: String) {
+        refreshDesktopMetadataNow(includeAXControls: true)
+        let freshFrame: String? = {
+            guard let b64 = latestFrameJPEGBase64,
+                  let ts = latestCapturedAt,
+                  Date().timeIntervalSince(ts) <= maxAgeSeconds else {
+                return nil
+            }
+            return b64
+        }()
+        return (freshFrame, latestDesktopSummary)
+    }
+
+    /// Waits briefly for target UI changes to settle, forces at least one fresh `SCStream` frame encode
+    /// (bypassing coarse fingerprint skipping so subtle caret/text updates are never missed, up to `maxWaitMs`),
+    /// refreshes metadata, and returns the post-action frame.
+    public func captureFreshTurnContext(
+        settleMs: Int = 60,
+        requireNewFrame: Bool = true,
+        maxWaitMs: Int = 260
+    ) async -> (jpegBase64: String?, summary: String) {
+        let baselineSeq = frameSequence
+        if settleMs > 0 {
+            try? await Task.sleep(for: .milliseconds(min(600, settleMs)))
+        }
+
+        if isStreaming, requireNewFrame, let output = streamOutput {
+            output.requestImmediateEncode()
+            let deadline = ContinuousClock.now + .milliseconds(max(40, min(600, maxWaitMs)))
+            while frameSequence == baselineSeq && ContinuousClock.now < deadline {
+                try? await Task.sleep(for: .milliseconds(16))
+            }
+        }
+        return currentTurnContext(maxAgeSeconds: 30.0)
+    }
+
+    public func seedFrameForTesting(jpegBase64: String, summary: String = "Test Desktop") {
+        latestFrameJPEGBase64 = jpegBase64
+        latestCapturedAt = Date()
+        latestDesktopSummary = summary
+        frameSequence &+= 1
+    }
+
+    private func startMetadataTimer() {
+        metadataTimer?.invalidate()
+        metadataTimer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.refreshDesktopMetadataNow(includeAXControls: false)
+            }
+        }
+    }
+
+    private nonisolated static func pickActiveDisplay(from displays: [SCDisplay]) -> SCDisplay? {
+        guard !displays.isEmpty else { return nil }
+        let mouseAppKit = NSEvent.mouseLocation
+        if let screen = NSScreen.screens.first(where: { NSMouseInRect(mouseAppKit, $0.frame, false) }) ?? NSScreen.main,
+           let num = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber {
+            let did = CGDirectDisplayID(num.uint32Value)
+            if let match = displays.first(where: { $0.displayID == did }) {
+                return match
+            }
+        }
+        return displays.first
+    }
+}
+
+// MARK: - Background Change-Gated Sample Handler & Privacy Redactor
+
+private final class FrameSampleHandler: NSObject, SCStreamOutput, SCStreamDelegate {
+    private let displayFrameQuartz: CGRect
+    private let shieldProvider: @Sendable () -> Bool
+    private let onFrameEncoded: @Sendable (String, String, Int) -> Void
+
+    private var lastFingerprint: UInt64 = 0
+    private var lastEncodeTime: TimeInterval = 0
+    private let forceLock = NSLock()
+    private var forceNextEncode: Bool = false
+
+    func requestImmediateEncode() {
+        forceLock.lock()
+        forceNextEncode = true
+        forceLock.unlock()
+    }
+
+    private func consumeImmediateEncodeRequest() -> Bool {
+        forceLock.lock()
+        let shouldForce = forceNextEncode
+        forceNextEncode = false
+        forceLock.unlock()
+        return shouldForce
+    }
+
+    init(
+        displayFrameQuartz: CGRect,
+        shieldProvider: @escaping @Sendable () -> Bool,
+        onFrameEncoded: @escaping @Sendable (String, String, Int) -> Void
+    ) {
+        self.displayFrameQuartz = displayFrameQuartz
+        self.shieldProvider = shieldProvider
+        self.onFrameEncoded = onFrameEncoded
+        super.init()
+    }
+
+    func stream(
+        _ stream: SCStream,
+        didOutputSampleBuffer sampleBuffer: CMSampleBuffer,
+        of type: SCStreamOutputType
+    ) {
+        guard type == .screen,
+              CMSampleBufferIsValid(sampleBuffer),
+              let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else {
+            return
+        }
+
+        CVPixelBufferLockBaseAddress(pixelBuffer, .readOnly)
+        defer { CVPixelBufferUnlockBaseAddress(pixelBuffer, .readOnly) }
+
+        let width = CVPixelBufferGetWidth(pixelBuffer)
+        let height = CVPixelBufferGetHeight(pixelBuffer)
+        let bytesPerRow = CVPixelBufferGetBytesPerRow(pixelBuffer)
+        guard width >= 64, height >= 64,
+              let baseAddress = CVPixelBufferGetBaseAddress(pixelBuffer) else {
+            return
+        }
+
+        // Fast 16x16 sparse pixel fingerprint so unchanged static frames don't re-encode JPEGs,
+        // unless an explicit post-action force-encode was requested (catching subtle caret/typing updates).
+        let forceEncode = consumeImmediateEncodeRequest()
+        let fp = Self.computeFingerprint(
+            base: baseAddress,
+            width: width,
+            height: height,
+            bytesPerRow: bytesPerRow
+        )
+        let now = ProcessInfo.processInfo.systemUptime
+        if !forceEncode && fp == lastFingerprint && (now - lastEncodeTime) < 4.0 {
+            return
+        }
+        lastFingerprint = fp
+        lastEncodeTime = now
+
+        let winSnap = LiveScreenStreamEngine.snapshotVisibleWindows(includeAXControls: false)
+        let shouldShield = shieldProvider()
+        let redactRects = shouldShield ? winSnap.sensitiveRects : []
+
+        guard let jpegBase64 = Self.encodeBGRAFrameToJPEGBase64(
+            baseAddress: baseAddress,
+            width: width,
+            height: height,
+            bytesPerRow: bytesPerRow,
+            displayFrameQuartz: displayFrameQuartz,
+            redactionRectsQuartz: redactRects
+        ) else {
+            return
+        }
+
+        onFrameEncoded(jpegBase64, winSnap.summary, redactRects.count)
+    }
+
+    private static func computeFingerprint(
+        base: UnsafeMutableRawPointer,
+        width: Int,
+        height: Int,
+        bytesPerRow: Int
+    ) -> UInt64 {
+        let ptr = base.assumingMemoryBound(to: UInt8.self)
+        var hash: UInt64 = 1469598103934665603
+        let stepX = max(1, width / 16)
+        let stepY = max(1, height / 16)
+        var y = stepY / 2
+        while y < height {
+            let row = y * bytesPerRow
+            var x = stepX / 2
+            while x < width {
+                let offset = row + x * 4
+                let b = UInt64(ptr[offset] >> 4)
+                let g = UInt64(ptr[offset + 1] >> 4)
+                let r = UInt64(ptr[offset + 2] >> 4)
+                let packed = (r << 8) | (g << 4) | b
+                hash ^= packed
+                hash &*= 1099511628211
+                x += stepX
+            }
+            y += stepY
+        }
+        return hash
+    }
+
+    private static func encodeBGRAFrameToJPEGBase64(
+        baseAddress: UnsafeMutableRawPointer,
+        width: Int,
+        height: Int,
+        bytesPerRow: Int,
+        displayFrameQuartz: CGRect,
+        redactionRectsQuartz: [CGRect]
+    ) -> String? {
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        let bitmapInfo = CGBitmapInfo.byteOrder32Little.rawValue
+            | CGImageAlphaInfo.premultipliedFirst.rawValue
+
+        guard let ctx = CGContext(
+            data: nil,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: width * 4,
+            space: colorSpace,
+            bitmapInfo: bitmapInfo
+        ) else {
+            return nil
+        }
+
+        guard let provider = CGDataProvider(
+            dataInfo: nil,
+            data: baseAddress,
+            size: height * bytesPerRow,
+            releaseData: { _, _, _ in }
+        ),
+        let srcImage = CGImage(
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bitsPerPixel: 32,
+            bytesPerRow: bytesPerRow,
+            space: colorSpace,
+            bitmapInfo: CGBitmapInfo(rawValue: bitmapInfo),
+            provider: provider,
+            decode: nil,
+            shouldInterpolate: true,
+            intent: .defaultIntent
+        ) else {
+            return nil
+        }
+
+        let canvasRect = CGRect(x: 0, y: 0, width: width, height: height)
+        ctx.draw(srcImage, in: canvasRect)
+
+        // Mask out sensitive password manager / credential windows in CGContext bottom-left coordinates.
+        if !redactionRectsQuartz.isEmpty && displayFrameQuartz.width > 0 && displayFrameQuartz.height > 0 {
+            let scaleX = CGFloat(width) / displayFrameQuartz.width
+            let scaleY = CGFloat(height) / displayFrameQuartz.height
+            ctx.setFillColor(CGColor(red: 0.07, green: 0.08, blue: 0.11, alpha: 1.0))
+            ctx.setStrokeColor(CGColor(red: 0.22, green: 0.62, blue: 0.98, alpha: 0.85))
+            ctx.setLineWidth(2.0)
+
+            for qRect in redactionRectsQuartz {
+                let localX = (qRect.origin.x - displayFrameQuartz.origin.x) * scaleX
+                let localTopY = (qRect.origin.y - displayFrameQuartz.origin.y) * scaleY
+                let rw = qRect.width * scaleX
+                let rh = qRect.height * scaleY
+                let cgY = CGFloat(height) - localTopY - rh
+                let maskRect = CGRect(x: localX, y: cgY, width: rw, height: rh)
+                    .insetBy(dx: -2, dy: -2)
+                    .intersection(canvasRect)
+                if !maskRect.isNull && maskRect.width > 4 && maskRect.height > 4 {
+                    ctx.fill(maskRect)
+                    ctx.stroke(maskRect)
+                }
+            }
+        }
+
+        guard let outCG = ctx.makeImage() else { return nil }
+        let rep = NSBitmapImageRep(cgImage: outCG)
+        guard let jpegData = rep.representation(
+            using: .jpeg,
+            properties: [.compressionFactor: NSNumber(value: 0.72)]
+        ) else {
+            return nil
+        }
+        return jpegData.base64EncodedString()
+    }
+}

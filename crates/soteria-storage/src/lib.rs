@@ -2,12 +2,22 @@
 
 pub mod memory;
 mod profiles;
+pub mod usage;
 mod workspace_trust;
 pub use profiles::ProviderProfile;
+pub use usage::{
+    DailyUsage, ModelUsageRow, ProjectUsageRow, ProviderUsageRow, TurnReliabilitySummary,
+    UsageSummary,
+};
 
 pub use memory::{
     MemoryCategory, MemoryIngestItem, MemoryStats, RetrievedMemoryHit, VirtualConversationMemory,
 };
+
+/// Reserved non-chat session identifier for Wingman's standalone desktop coworker lane.
+/// Never persisted as a user chat session or returned in `workspace.list`.
+pub const WINGMAN_STANDALONE_SESSION_ID: &str = "__wingman_standalone__";
+pub const WINGMAN_EPHEMERAL_TAG: &str = "wingman_ephemeral";
 
 use chrono::Utc;
 use rusqlite::{Connection, OptionalExtension, params};
@@ -37,6 +47,8 @@ pub enum StorageError {
 pub struct SessionRecord {
     pub id: String,
     pub cwd: String,
+    #[serde(default)]
+    pub workspace_root: Option<String>,
     pub model: Option<String>,
     pub provider: Option<String>,
     pub trust_mode: String,
@@ -49,10 +61,19 @@ pub struct SessionRecord {
     pub tag: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectGroup {
+    pub root: String,
+    pub name: String,
+    pub sessions: Vec<SessionRecord>,
+}
+
 fn session_record(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionRecord> {
     Ok(SessionRecord {
         id: row.get(0)?,
         cwd: row.get(1)?,
+        workspace_root: row.get(10).ok().flatten(),
         model: row.get(2)?,
         provider: row.get(3)?,
         trust_mode: row.get(4)?,
@@ -220,6 +241,8 @@ pub struct GlobalPreferences {
     pub custom_theme: Option<SoteriaThemeDefinition>,
     pub onboarding_completed: bool,
     pub trusted_workspaces: BTreeMap<String, bool>,
+    #[serde(default)]
+    pub default_permission_mode: Option<String>,
 }
 
 /// Resolves config directory with strict override isolation (`SOTERIA_CONFIG_DIR` or `CLAUDE_CONFIG_DIR`).
@@ -256,6 +279,7 @@ impl StorageDb {
         let db_path = dir.join("soteria.db");
         let conn = Connection::open(&db_path)?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
+        conn.pragma_update(None, "synchronous", "NORMAL")?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
         conn.busy_timeout(std::time::Duration::from_millis(5000))?;
         Self::init_schema(&conn)?;
@@ -325,6 +349,7 @@ impl StorageDb {
             CREATE TABLE IF NOT EXISTS sessions (
                 id TEXT PRIMARY KEY,
                 cwd TEXT NOT NULL,
+                workspace_root TEXT,
                 model TEXT,
                 provider TEXT,
                 trust_mode TEXT NOT NULL,
@@ -367,6 +392,15 @@ impl StorageDb {
         )?;
         let _ = conn.execute("ALTER TABLE sessions ADD COLUMN title TEXT", []);
         let _ = conn.execute("ALTER TABLE sessions ADD COLUMN tag TEXT", []);
+        if conn
+            .execute("ALTER TABLE sessions ADD COLUMN workspace_root TEXT", [])
+            .is_ok()
+        {
+            let _ = conn.execute(
+                "UPDATE sessions SET workspace_root = cwd WHERE workspace_root IS NULL AND trim(cwd) <> ''",
+                [],
+            );
+        }
         let _ = conn.execute("ALTER TABLE messages ADD COLUMN provider TEXT", []);
         let _ = conn.execute("ALTER TABLE messages ADD COLUMN model TEXT", []);
         Ok(())
@@ -397,9 +431,11 @@ impl StorageDb {
     pub fn upsert_session(&self, rec: &SessionRecord) -> Result<(), StorageError> {
         let conn = self.conn.lock().expect("db mutex poisoned");
         conn.execute(
-            "INSERT INTO sessions (id, cwd, model, provider, trust_mode, status, created_at, updated_at, title, tag)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+            "INSERT INTO sessions (id, cwd, workspace_root, model, provider, trust_mode, status, created_at, updated_at, title, tag)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
              ON CONFLICT(id) DO UPDATE SET
+               cwd = excluded.cwd,
+               workspace_root = COALESCE(excluded.workspace_root, sessions.workspace_root),
                model = excluded.model,
                provider = excluded.provider,
                trust_mode = excluded.trust_mode,
@@ -410,6 +446,7 @@ impl StorageDb {
             params![
                 rec.id,
                 rec.cwd,
+                rec.workspace_root,
                 rec.model,
                 rec.provider,
                 rec.trust_mode,
@@ -592,9 +629,50 @@ impl StorageDb {
         Ok(())
     }
 
+    pub fn attach_session_workspace(
+        &self,
+        id: &str,
+        workspace_root: &Path,
+    ) -> Result<(), StorageError> {
+        let root_str = workspace_root.display().to_string();
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        conn.execute(
+            "UPDATE sessions SET workspace_root = ?2, cwd = ?2, updated_at = ?3 WHERE id = ?1",
+            params![id, root_str, Utc::now().to_rfc3339()],
+        )?;
+        Ok(())
+    }
+
+    pub fn detach_session_workspace(&self, id: &str) -> Result<(), StorageError> {
+        let fallback_cwd = resolve_config_dir().display().to_string();
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        conn.execute(
+            "UPDATE sessions SET workspace_root = NULL, cwd = ?2, updated_at = ?3 WHERE id = ?1",
+            params![id, fallback_cwd, Utc::now().to_rfc3339()],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_session(&self, id: &str) -> Result<bool, StorageError> {
+        let mut conn = self.conn.lock().expect("db mutex poisoned");
+        let tx = conn.transaction()?;
+        tx.execute("DELETE FROM model_preferences WHERE session_id = ?1", [id])?;
+        tx.execute("DELETE FROM reasoning_preferences WHERE session = ?1", [id])?;
+        tx.execute("DELETE FROM provider_assignments WHERE scope = ?1", [id])?;
+        let deleted = tx.execute("DELETE FROM sessions WHERE id = ?1", [id])?;
+        tx.commit()?;
+        Ok(deleted > 0)
+    }
+
     pub fn session(&self, id: &str) -> Result<Option<SessionRecord>, StorageError> {
         let conn = self.conn.lock().expect("db mutex poisoned");
-        Ok(conn.query_row("SELECT id, cwd, model, provider, trust_mode, status, created_at, updated_at, title, tag FROM sessions WHERE id = ?1", [id], session_record).optional()?)
+        Ok(conn
+            .query_row(
+                "SELECT id, cwd, model, provider, trust_mode, status, created_at, updated_at, title, tag, workspace_root FROM sessions WHERE id = ?1",
+                [id],
+                session_record,
+            )
+            .optional()?)
     }
 
     pub fn workspace_sessions(
@@ -603,7 +681,10 @@ impl StorageDb {
         excluding: &str,
     ) -> Result<Vec<SessionRecord>, StorageError> {
         let conn = self.conn.lock().expect("db mutex poisoned");
-        let mut stmt = conn.prepare("SELECT id, cwd, model, provider, trust_mode, status, created_at, updated_at, title, tag FROM sessions WHERE cwd = ?1 AND id <> ?2 ORDER BY updated_at DESC, id")?;
+        let mut stmt = conn.prepare(
+            "SELECT id, cwd, model, provider, trust_mode, status, created_at, updated_at, title, tag, workspace_root
+             FROM sessions WHERE workspace_root = ?1 AND id <> ?2 ORDER BY updated_at DESC, id",
+        )?;
         Ok(stmt
             .query_map(params![cwd.to_string_lossy(), excluding], session_record)?
             .collect::<Result<_, _>>()?)
@@ -612,13 +693,144 @@ impl StorageDb {
     pub fn list_recent_sessions(&self, limit: usize) -> Result<Vec<SessionRecord>, StorageError> {
         let conn = self.conn.lock().expect("db mutex poisoned");
         let mut stmt = conn.prepare(
-            "SELECT id, cwd, model, provider, trust_mode, status, created_at, updated_at, title, tag
-             FROM sessions ORDER BY updated_at DESC LIMIT ?1",
+            "SELECT id, cwd, model, provider, trust_mode, status, created_at, updated_at, title, tag, workspace_root
+             FROM sessions
+             WHERE id <> '__wingman_standalone__' AND COALESCE(tag, '') <> 'wingman_ephemeral'
+             ORDER BY updated_at DESC LIMIT ?1",
         )?;
         let rows = stmt
             .query_map(params![limit as i64], session_record)?
             .collect::<Result<Vec<_>, _>>()?;
         Ok(rows)
+    }
+
+    pub fn list_project_groups(&self, limit: usize) -> Result<Vec<ProjectGroup>, StorageError> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT s.id, s.cwd, s.model, s.provider, s.trust_mode, s.status, s.created_at, s.updated_at,
+                    COALESCE(
+                        NULLIF(trim(s.title), ''),
+                        (SELECT trim(substr(replace(trim(m.content), char(10), ' '), 1, 56))
+                         FROM messages m
+                         WHERE m.session_id = s.id AND m.role = 'user' AND trim(m.content) <> ''
+                         ORDER BY m.seq ASC LIMIT 1)
+                    ) AS title,
+                    s.tag, s.workspace_root
+             FROM sessions s
+             WHERE s.workspace_root IS NOT NULL AND trim(s.workspace_root) <> ''
+               AND s.id <> '__wingman_standalone__'
+               AND COALESCE(s.tag, '') <> 'wingman_ephemeral'
+             ORDER BY s.updated_at DESC LIMIT ?1",
+        )?;
+        let rows = stmt
+            .query_map(params![limit as i64], session_record)?
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut groups: BTreeMap<String, Vec<SessionRecord>> = BTreeMap::new();
+        for rec in rows {
+            if let Some(root) = rec.workspace_root.clone() {
+                groups.entry(root).or_default().push(rec);
+            }
+        }
+        let mut out: Vec<ProjectGroup> = groups
+            .into_iter()
+            .map(|(root, sessions)| {
+                let name = Path::new(&root)
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(&root)
+                    .to_string();
+                ProjectGroup {
+                    root,
+                    name,
+                    sessions,
+                }
+            })
+            .collect();
+        out.sort_by(|a, b| {
+            let a_ts = a
+                .sessions
+                .first()
+                .map(|s| s.updated_at.as_str())
+                .unwrap_or("");
+            let b_ts = b
+                .sessions
+                .first()
+                .map(|s| s.updated_at.as_str())
+                .unwrap_or("");
+            b_ts.cmp(a_ts).then_with(|| a.name.cmp(&b.name))
+        });
+        Ok(out)
+    }
+
+    pub fn list_standalone_sessions(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<SessionRecord>, StorageError> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT s.id, s.cwd, s.model, s.provider, s.trust_mode, s.status, s.created_at, s.updated_at,
+                    COALESCE(
+                        NULLIF(trim(s.title), ''),
+                        (SELECT trim(substr(replace(trim(m.content), char(10), ' '), 1, 56))
+                         FROM messages m
+                         WHERE m.session_id = s.id AND m.role = 'user' AND trim(m.content) <> ''
+                         ORDER BY m.seq ASC LIMIT 1)
+                    ) AS title,
+                    s.tag, s.workspace_root
+             FROM sessions s
+             WHERE (s.workspace_root IS NULL OR trim(s.workspace_root) = '')
+               AND s.id <> '__wingman_standalone__'
+               AND COALESCE(s.tag, '') <> 'wingman_ephemeral'
+               AND (
+                   EXISTS (
+                       SELECT 1 FROM messages m
+                       WHERE m.session_id = s.id AND m.role = 'user' AND trim(m.content) <> ''
+                   )
+                   OR (
+                       NULLIF(trim(s.title), '') IS NOT NULL
+                       AND lower(trim(s.title)) <> 'new chat'
+                   )
+               )
+             ORDER BY s.updated_at DESC LIMIT ?1",
+        )?;
+        let rows = stmt
+            .query_map(params![limit as i64], session_record)?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// Finds an existing unused standalone session (no user messages and untitled / "New chat")
+    /// so repeated New chat or settings RPC calls reuse it instead of accumulating empty rows.
+    pub fn find_empty_standalone_session(&self) -> Result<Option<SessionRecord>, StorageError> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        Ok(conn
+            .query_row(
+                "SELECT s.id, s.cwd, s.model, s.provider, s.trust_mode, s.status, s.created_at, s.updated_at, s.title, s.tag, s.workspace_root
+                 FROM sessions s
+                 WHERE (s.workspace_root IS NULL OR trim(s.workspace_root) = '')
+                   AND s.id <> '__wingman_standalone__'
+                   AND COALESCE(s.tag, '') <> 'wingman_ephemeral'
+                   AND (s.title IS NULL OR trim(s.title) = '' OR lower(trim(s.title)) = 'new chat')
+                   AND NOT EXISTS (
+                       SELECT 1 FROM messages m
+                       WHERE m.session_id = s.id AND m.role = 'user' AND trim(m.content) <> ''
+                   )
+                 ORDER BY s.updated_at DESC LIMIT 1",
+                [],
+                session_record,
+            )
+            .optional()?)
+    }
+
+    /// Ensures no ephemeral Wingman session rows or chat transcripts ever linger in SQLite.
+    pub fn purge_wingman_ephemeral_session(&self) -> Result<(), StorageError> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        conn.execute(
+            "DELETE FROM sessions WHERE id = ?1 OR COALESCE(tag, '') = ?2",
+            params![WINGMAN_STANDALONE_SESSION_ID, WINGMAN_EPHEMERAL_TAG],
+        )?;
+        Ok(())
     }
 
     pub fn append_message(
@@ -817,6 +1029,7 @@ mod tests {
         db.upsert_session(&SessionRecord {
             id: "sess-1".into(),
             cwd: "/tmp/repo".into(),
+            workspace_root: Some("/tmp/repo".into()),
             model: Some("gpt-4o".into()),
             provider: Some("openai".into()),
             trust_mode: "trusted".into(),
@@ -877,6 +1090,7 @@ mod tests {
         db.upsert_session(&SessionRecord {
             id: "sess-2".into(),
             cwd: "/tmp/repo".into(),
+            workspace_root: Some("/tmp/repo".into()),
             model: Some("gpt-4o".into()),
             provider: Some("openai".into()),
             trust_mode: "trusted".into(),
@@ -893,5 +1107,31 @@ mod tests {
             db.load_messages("sess-2").unwrap()[0].content,
             "check src/app.ts"
         );
+
+        db.upsert_session(&SessionRecord {
+            id: "chat-solo".into(),
+            cwd: "/tmp/scratch".into(),
+            workspace_root: None,
+            model: Some("gpt-4o".into()),
+            provider: Some("openai".into()),
+            trust_mode: "read_only".into(),
+            status: "idle".into(),
+            created_at: Utc::now().to_rfc3339(),
+            updated_at: Utc::now().to_rfc3339(),
+            title: Some("Quick question".into()),
+            tag: None,
+        })
+        .unwrap();
+        let groups = db.list_project_groups(20).unwrap();
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].root, "/tmp/repo");
+        assert_eq!(groups[0].sessions.len(), 2);
+        let standalone = db.list_standalone_sessions(20).unwrap();
+        assert_eq!(standalone.len(), 1);
+        assert_eq!(standalone[0].id, "chat-solo");
+        db.attach_session_workspace("chat-solo", Path::new("/tmp/repo"))
+            .unwrap();
+        assert!(db.list_standalone_sessions(20).unwrap().is_empty());
+        assert_eq!(db.list_project_groups(20).unwrap()[0].sessions.len(), 3);
     }
 }

@@ -11,9 +11,9 @@ pub use capabilities::{
     BudgetRange, CapabilityConflict, CapabilityProvenance, CapabilityResolveInput,
     CapabilitySourceKind, ModelLimits, ModelModalities, ModelPricing, ModelsDevCatalog,
     ModelsDevModelEntry, ModelsDevProviderEntry, ResolvedModelInfo, ResolvedReasoningProfile,
-    ResolvedSamplingProfile, cached_models_dev_snapshot, install_in_memory_models_dev_catalog,
-    refresh_models_dev_cache_if_needed, resolve_model_capabilities, save_models_dev_catalog_to_dir,
-    set_models_dev_cache_dir,
+    ResolvedSamplingProfile, cached_models_dev_snapshot, ensure_models_dev_cache_fresh,
+    install_in_memory_models_dev_catalog, refresh_models_dev_cache_if_needed,
+    resolve_model_capabilities, save_models_dev_catalog_to_dir, set_models_dev_cache_dir,
 };
 pub use discovery::{DiscoveredModel, ModelCapabilities, ModelCategory, discover_model_catalog};
 pub use reasoning::{

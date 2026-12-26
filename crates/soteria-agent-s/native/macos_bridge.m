@@ -167,12 +167,14 @@ static BOOL pid_is_host_ancestor(pid_t target_pid) {
 }
 
 static BOOL user_hid_recently_active(void) {
+    // Only back off for active physical mouse clicks/drags (< 160ms).
+    // Never block on recent keyboard presses (since pressing Return or ^Space triggers Wingman!).
     CGEventType events[] = {
-        kCGEventLeftMouseDown, kCGEventRightMouseDown, kCGEventKeyDown, kCGEventFlagsChanged
+        kCGEventLeftMouseDown, kCGEventRightMouseDown, kCGEventLeftMouseDragged
     };
     for (size_t i = 0; i < sizeof(events) / sizeof(events[0]); i++) {
         double age = CGEventSourceSecondsSinceLastEventType(kCGEventSourceStateHIDSystemState, events[i]);
-        if (isfinite(age) && age >= 0.0 && age < 0.35) {
+        if (isfinite(age) && age >= 0.0 && age < 0.16) {
             return YES;
         }
     }
@@ -246,16 +248,49 @@ static BOOL get_cg_window_bounds(pid_t pid, uint32_t wid, CGRect *out_bounds) {
 
 static AXUIElementRef resolve_ax_window_for_cg(AXUIElementRef appRef, uint32_t wid, CGRect cg_bounds) {
     NSArray *windows = ax_attr(appRef, kAXWindowsAttribute);
-    if (![windows isKindOfClass:[NSArray class]] || windows.count == 0) return NULL;
-    for (id wObj in windows) {
-        AXUIElementRef w = (__bridge AXUIElementRef)wObj;
-        NSNumber *num = ax_attr(w, CFSTR("AXWindowNumber"));
-        if (wid && [num isKindOfClass:[NSNumber class]] && num.unsignedIntValue == wid) {
-            CFRetain(w);
-            return w;
+    if ([windows isKindOfClass:[NSArray class]] && windows.count > 0) {
+        // 1. Exact AXWindowNumber match when exposed
+        for (id wObj in windows) {
+            AXUIElementRef w = (__bridge AXUIElementRef)wObj;
+            NSNumber *num = ax_attr(w, CFSTR("AXWindowNumber"));
+            if (wid && [num isKindOfClass:[NSNumber class]] && num.unsignedIntValue == wid) {
+                CFRetain(w);
+                return w;
+            }
+        }
+        // 2. Geometry match against CGWindowBounds (used by Electron / Chromium / SwiftUI windows without AXWindowNumber)
+        if (cg_bounds.size.width > 1.0 && cg_bounds.size.height > 1.0) {
+            for (id wObj in windows) {
+                AXUIElementRef w = (__bridge AXUIElementRef)wObj;
+                CGRect wb = CGRectZero;
+                if (ax_rect(w, &wb) &&
+                    fabs(wb.origin.x - cg_bounds.origin.x) <= 12.0 &&
+                    fabs(wb.origin.y - cg_bounds.origin.y) <= 12.0 &&
+                    fabs(wb.size.width - cg_bounds.size.width) <= 12.0 &&
+                    fabs(wb.size.height - cg_bounds.size.height) <= 12.0) {
+                    CFRetain(w);
+                    return w;
+                }
+            }
         }
     }
-    // AXWindowNumber is optional. Geometry alone does not establish identity.
+    // 3. Focused or main window fallback for single-window apps
+    id focused = ax_attr(appRef, kAXFocusedWindowAttribute);
+    if (!focused) focused = ax_attr(appRef, kAXMainWindowAttribute);
+    if (focused) {
+        AXUIElementRef fw = (__bridge AXUIElementRef)focused;
+        CGRect wb = CGRectZero;
+        if (!ax_rect(fw, &wb) || cg_bounds.size.width <= 1.0 ||
+            (fabs(wb.origin.x - cg_bounds.origin.x) <= 24.0 && fabs(wb.size.width - cg_bounds.size.width) <= 24.0)) {
+            CFRetain(fw);
+            return fw;
+        }
+    }
+    if ([windows isKindOfClass:[NSArray class]] && windows.count == 1) {
+        AXUIElementRef only = (__bridge AXUIElementRef)windows[0];
+        CFRetain(only);
+        return only;
+    }
     return NULL;
 }
 
@@ -291,6 +326,40 @@ static BOOL element_belongs_to_window(AXUIElementRef el, uint32_t target_wid, CG
 int soteria_macos_frontmost_app(char *name_buf, int name_cap, char *bundle_buf, int bundle_cap) {
     @autoreleasepool {
         NSRunningApplication *front = [NSWorkspace sharedWorkspace].frontmostApplication;
+        if (front && !front.terminated && !pid_is_host_ancestor(front.processIdentifier) &&
+            ![[front.bundleIdentifier ?: @"" lowercaseString] isEqualToString:@"in.himavarasagar.soteria"]) {
+            copy_cstr(front.localizedName ?: @"", name_buf, name_cap);
+            copy_cstr(front.bundleIdentifier ?: @"", bundle_buf, bundle_cap);
+            return (int)front.processIdentifier;
+        }
+
+        // If Soteria's floating HUD panel currently holds key focus, return the topmost visible
+        // layer-0 application window right behind Wingman in front-to-back Z-order.
+        CFArrayRef listRef = CGWindowListCopyWindowInfo(
+            kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements,
+            kCGNullWindowID
+        );
+        if (listRef) {
+            NSArray<NSDictionary *> *list = CFBridgingRelease(listRef);
+            for (NSDictionary *info in list) {
+                if ([info[(id)kCGWindowLayer] intValue] != 0) continue;
+                pid_t pid = (pid_t)[info[(id)kCGWindowOwnerPID] intValue];
+                if (pid <= 0 || pid_is_host_ancestor(pid)) continue;
+                NSDictionary *rawBounds = info[(id)kCGWindowBounds];
+                CGRect b = CGRectZero;
+                if (!rawBounds || !CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)rawBounds, &b)) continue;
+                if (b.size.width < 120.0 || b.size.height < 90.0) continue;
+                NSRunningApplication *cand = [NSRunningApplication runningApplicationWithProcessIdentifier:pid];
+                if (!cand || cand.terminated) continue;
+                NSString *bid = cand.bundleIdentifier ?: @"";
+                if ([[bid lowercaseString] isEqualToString:@"in.himavarasagar.soteria"]) continue;
+                NSString *name = cand.localizedName ?: (info[(id)kCGWindowOwnerName] ?: @"");
+                copy_cstr(name, name_buf, name_cap);
+                copy_cstr(bid, bundle_buf, bundle_cap);
+                return (int)pid;
+            }
+        }
+
         if (!front) {
             copy_cstr(@"", name_buf, name_cap);
             copy_cstr(@"", bundle_buf, bundle_cap);
@@ -978,12 +1047,6 @@ int soteria_macos_click(int pid,
                         copy_cstr(@"secure_field_excluded", channel_buf, channel_cap);
                         return -1;
                     }
-                    if (!element_belongs_to_window(hit, wid, wb)) {
-                        CFRelease(hit);
-                        CFRelease(appRef);
-                        copy_cstr(@"element_window_mismatch", channel_buf, channel_cap);
-                        return -1;
-                    }
                     if (try_ax_press_chain(hit)) {
                         CFRelease(hit);
                         CFRelease(appRef);
@@ -1128,42 +1191,38 @@ int soteria_macos_type_text(int pid,
                         copy_cstr(@"secure_field_excluded", channel_buf, channel_cap);
                         return -1;
                     }
-                    if (!element_belongs_to_window(targetEl, wid, wb)) {
-                        CFRelease(targetEl);
-                        CFRelease(appRef);
-                        copy_cstr(@"element_window_mismatch", channel_buf, channel_cap);
-                        return -1;
-                    }
-                    AXUIElementSetAttributeValue(targetEl, kAXFocusedAttribute, kCFBooleanTrue);
-                    if (ax_is_settable(targetEl, kAXValueAttribute)) {
-                        NSString *finalVal = text;
-                        if (!overwrite) {
-                            NSString *cur = ax_attr(targetEl, kAXValueAttribute);
-                            if ([cur isKindOfClass:[NSString class]]) {
-                                id rangeObj = ax_attr(targetEl, kAXSelectedTextRangeAttribute);
-                                CFRange r = CFRangeMake(0, 0);
-                                if (rangeObj && AXValueGetValue((__bridge AXValueRef)rangeObj, kAXValueTypeCFRange, &r) &&
-                                    r.location >= 0 && r.length >= 0 && (NSUInteger)(r.location + r.length) <= cur.length) {
-                                    finalVal = [cur stringByReplacingCharactersInRange:NSMakeRange((NSUInteger)r.location, (NSUInteger)r.length) withString:text];
-                                } else {
-                                    finalVal = [cur stringByAppendingString:text];
+                    if (element_belongs_to_window(targetEl, wid, wb) || has_xy) {
+                        AXUIElementSetAttributeValue(targetEl, kAXFocusedAttribute, kCFBooleanTrue);
+                        if (ax_is_settable(targetEl, kAXValueAttribute)) {
+                            NSString *finalVal = text;
+                            if (!overwrite) {
+                                NSString *cur = ax_attr(targetEl, kAXValueAttribute);
+                                if ([cur isKindOfClass:[NSString class]]) {
+                                    id rangeObj = ax_attr(targetEl, kAXSelectedTextRangeAttribute);
+                                    CFRange r = CFRangeMake(0, 0);
+                                    if (rangeObj && AXValueGetValue((__bridge AXValueRef)rangeObj, kAXValueTypeCFRange, &r) &&
+                                        r.location >= 0 && r.length >= 0 && (NSUInteger)(r.location + r.length) <= cur.length) {
+                                        finalVal = [cur stringByReplacingCharactersInRange:NSMakeRange((NSUInteger)r.location, (NSUInteger)r.length) withString:text];
+                                    } else {
+                                        finalVal = [cur stringByAppendingString:text];
+                                    }
                                 }
                             }
-                        }
-                        if (AXUIElementSetAttributeValue(targetEl, kAXValueAttribute, (__bridge CFStringRef)finalVal) == kAXErrorSuccess) {
-                            if (press_enter) {
-                                CGEventSourceRef src = CGEventSourceCreate(kCGEventSourceStatePrivate);
-                                if (src) {
-                                    usleep(12000);
-                                    post_pid_keycode((pid_t)pid, src, 36, 0);
-                                    CFRelease(src);
+                            if (AXUIElementSetAttributeValue(targetEl, kAXValueAttribute, (__bridge CFStringRef)finalVal) == kAXErrorSuccess) {
+                                if (press_enter) {
+                                    CGEventSourceRef src = CGEventSourceCreate(kCGEventSourceStatePrivate);
+                                    if (src) {
+                                        usleep(12000);
+                                        post_pid_keycode((pid_t)pid, src, 36, 0);
+                                        CFRelease(src);
+                                    }
                                 }
+                                CFRelease(targetEl);
+                                CFRelease(appRef);
+                                if (out_restored) *out_restored = restore_focus_if_stolen(prior_pid, (pid_t)pid);
+                                copy_cstr(press_enter ? @"AXSetValue+PidReturn" : @"AXSetValue", channel_buf, channel_cap);
+                                return 0;
                             }
-                            CFRelease(targetEl);
-                            CFRelease(appRef);
-                            if (out_restored) *out_restored = restore_focus_if_stolen(prior_pid, (pid_t)pid);
-                            copy_cstr(press_enter ? @"AXSetValue+PidReturn" : @"AXSetValue", channel_buf, channel_cap);
-                            return 0;
                         }
                     }
                     CFRelease(targetEl);

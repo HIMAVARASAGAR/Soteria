@@ -723,6 +723,11 @@ pub enum RuntimeEvent {
         session_id: String,
         queued_prompts: Vec<String>,
     },
+    UiStream {
+        session_id: String,
+        turn_id: String,
+        event: Box<crate::ui_protocol::UiStreamEvent>,
+    },
     SessionDisposed {
         session_id: String,
     },

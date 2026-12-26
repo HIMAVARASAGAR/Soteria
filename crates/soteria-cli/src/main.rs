@@ -1,5 +1,6 @@
 //! Soteria CLI binary entrypoint wiring authoritative runtime, storage, provider, and Ratatui TUI.
 
+mod daemon;
 mod workbench_cli;
 
 use anyhow::{Context, Result};
@@ -81,7 +82,31 @@ async fn main() -> Result<()> {
         .with_writer(std::io::stderr)
         .init();
 
+    // Backwards-compatible argv[0] dispatch if invoked via a `soteria-daemon` symlink.
+    if std::env::args()
+        .next()
+        .as_deref()
+        .and_then(|p| std::path::Path::new(p).file_name())
+        .and_then(|n| n.to_str())
+        == Some("soteria-daemon")
+    {
+        #[derive(Parser)]
+        struct LegacyDaemonCli {
+            #[command(flatten)]
+            args: daemon::DaemonArgs,
+        }
+        let legacy = LegacyDaemonCli::parse();
+        return daemon::run_daemon(legacy.args, None).await;
+    }
+
     let cli = Cli::parse();
+
+    if let Some(WorkbenchCommand::Daemon(daemon_args)) = cli.command {
+        return daemon::run_daemon(daemon_args, cli.config_dir).await;
+    }
+    if let Some(WorkbenchCommand::App { path }) = cli.command {
+        return launch_macos_app(path.or(cli.cwd));
+    }
 
     let cwd = match cli.cwd {
         Some(p) => p,
@@ -253,4 +278,66 @@ async fn main() -> Result<()> {
     .context("interactive TUI failed")?;
 
     Ok(())
+}
+
+fn launch_macos_app(workspace: Option<PathBuf>) -> Result<()> {
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = workspace;
+        anyhow::bail!("Soteria.app is only available on macOS");
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let mut bundle: Option<PathBuf> = None;
+        if let Ok(exe) = std::env::current_exe() {
+            let resolved = std::fs::canonicalize(&exe).unwrap_or(exe);
+            for ancestor in resolved.ancestors() {
+                if ancestor.extension().and_then(|e| e.to_str()) == Some("app") && ancestor.is_dir()
+                {
+                    bundle = Some(ancestor.to_path_buf());
+                    break;
+                }
+            }
+            if bundle.is_none() {
+                // Check sibling target/macos/Soteria.app for dev builds
+                for ancestor in resolved.ancestors() {
+                    let candidate = ancestor.join("target/macos/Soteria.app");
+                    if candidate.is_dir() {
+                        bundle = Some(candidate);
+                        break;
+                    }
+                }
+            }
+        }
+        if bundle.is_none() {
+            for candidate in [
+                PathBuf::from("/Applications/Soteria.app"),
+                std::env::var_os("HOME")
+                    .map(PathBuf::from)
+                    .unwrap_or_default()
+                    .join("Applications/Soteria.app"),
+            ] {
+                if candidate.is_dir() {
+                    bundle = Some(candidate);
+                    break;
+                }
+            }
+        }
+
+        let mut cmd = std::process::Command::new("/usr/bin/open");
+        if let Some(app_path) = bundle {
+            cmd.arg("-a").arg(app_path);
+        } else {
+            cmd.args(["-b", "in.himavarasagar.soteria"]);
+        }
+        if let Some(ws) = workspace {
+            let resolved_ws = std::fs::canonicalize(&ws).unwrap_or(ws);
+            cmd.arg(resolved_ws);
+        }
+        let status = cmd.status().context("launch Soteria.app via open")?;
+        if !status.success() {
+            anyhow::bail!("Could not launch Soteria.app (exit {status})");
+        }
+        Ok(())
+    }
 }

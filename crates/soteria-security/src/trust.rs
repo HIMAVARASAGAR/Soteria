@@ -19,22 +19,50 @@ pub enum TrustMode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PermissionMode {
-    /// Strict inspection only (maps to TrustMode::ReadOnly).
+    /// Auto-approve read-only inspection across the machine; deny all writes and mutating shell commands.
     ReadOnly,
-    /// Prompt before workspace writes, edits, and shell commands (default when Trusted).
+    /// Pause for approval on every mutating tool call and shell command (default when Trusted).
     #[default]
     Ask,
-    /// Auto-approve Write and Edit inside the workspace for this session.
+    /// Auto-approve reads and safe read-only commands (`ls`, `cat`, `rg`, `find`, `git status`, `git diff`, `cargo check`);
+    /// pause for approval on file writes and arbitrary shell commands.
+    #[serde(alias = "allow_basic_approve_writes")]
+    AllowBasic,
+    /// Auto-approve Write and Edit inside the workspace for this session (CLI/TUI preset).
     AllowEditsSession,
-    /// Auto-approve workspace Write, Edit, and Bash inside the workspace for this session.
+    /// Auto-approve workspace reads, writes, and routine shell commands scoped inside the active workspace root.
     FullAccess,
 }
 
 impl PermissionMode {
+    pub fn as_wire(self) -> &'static str {
+        match self {
+            Self::FullAccess => "full_access",
+            Self::ReadOnly => "read_only",
+            Self::AllowBasic => "allow_basic",
+            Self::Ask => "ask",
+            Self::AllowEditsSession => "allow_edits_session",
+        }
+    }
+
+    pub fn from_wire(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "full_access" | "full-access" | "full" => Some(Self::FullAccess),
+            "read_only" | "read-only" | "readonly" | "read_only_computer" => Some(Self::ReadOnly),
+            "allow_basic" | "allow-basic" | "basic" | "allow_basic_approve_writes" => {
+                Some(Self::AllowBasic)
+            }
+            "ask" | "ask_every_time" | "ask-every-time" | "prompt" => Some(Self::Ask),
+            "allow_edits_session" | "allow-edits" | "edits" => Some(Self::AllowEditsSession),
+            _ => None,
+        }
+    }
+
     pub fn label(self) -> &'static str {
         match self {
-            Self::ReadOnly => "Read-only",
+            Self::ReadOnly => "Read-only (computer)",
             Self::Ask => "Ask every time",
+            Self::AllowBasic => "Allow basic + approve writes",
             Self::AllowEditsSession => "Allow edits for session",
             Self::FullAccess => "Full access (workspace)",
         }
@@ -42,10 +70,17 @@ impl PermissionMode {
 
     pub fn description(self) -> &'static str {
         match self {
-            Self::ReadOnly => "Inspect only. No edits or shell commands.",
-            Self::Ask => "Ask before Write, Edit and Bash.",
+            Self::ReadOnly => {
+                "Auto-approve read-only inspection across the machine; deny all writes and mutating shell commands."
+            }
+            Self::Ask => "Pause for approval on every mutating tool call and shell command.",
+            Self::AllowBasic => {
+                "Auto-approve reads and safe read-only commands (ls, cat, rg, find, git status/diff, cargo check); ask for writes and other commands."
+            }
             Self::AllowEditsSession => "Allow Write and Edit. Ask for Bash.",
-            Self::FullAccess => "Allow Write, Edit and routine Bash.",
+            Self::FullAccess => {
+                "Auto-approve reads, writes, and routine shell commands inside the workspace root."
+            }
         }
     }
 }
@@ -106,6 +141,7 @@ impl WorkspaceTrustPolicy {
                 self.permission_mode = PermissionMode::ReadOnly;
             }
             PermissionMode::Ask
+            | PermissionMode::AllowBasic
             | PermissionMode::AllowEditsSession
             | PermissionMode::FullAccess => {
                 self.trust_mode = TrustMode::Trusted;
@@ -148,8 +184,11 @@ impl WorkspaceTrustPolicy {
                         "Mutations outside the authorized workspace boundary are strictly prohibited (workspace trust never overrides outside-workspace read-only policy).",
                     );
                 }
-                if self.is_read_only() {
+                if self.trust_mode == TrustMode::UntrustedReadOnly {
                     return ToolAuthorization::Deny("Path outside authorized workspace scope");
+                }
+                if self.trust_mode == TrustMode::ReadOnly {
+                    return ToolAuthorization::Allow;
                 }
                 return ToolAuthorization::NeedsApproval;
             }
@@ -161,14 +200,19 @@ impl WorkspaceTrustPolicy {
 
         match self.effective_permission_mode() {
             PermissionMode::ReadOnly => ToolAuthorization::Deny(
-                "Tool blocked in read-only mode. Trust this workspace and select a mode that permits commands or edits.",
+                "Tool blocked in read-only mode. Select a workspace write mode to run commands or edits.",
             ),
             PermissionMode::FullAccess
-                if matches!(tool_name, "Write" | "Edit" | "Bash" | "ComputerUse") =>
+                if matches!(
+                    tool_name,
+                    "Write" | "Edit" | "ApplyPatch" | "Bash" | "ComputerUse"
+                ) =>
             {
                 ToolAuthorization::Allow
             }
-            PermissionMode::AllowEditsSession if matches!(tool_name, "Write" | "Edit") => {
+            PermissionMode::AllowEditsSession
+                if matches!(tool_name, "Write" | "Edit" | "ApplyPatch") =>
+            {
                 ToolAuthorization::Allow
             }
             _ => ToolAuthorization::NeedsApproval,
@@ -180,7 +224,7 @@ impl WorkspaceTrustPolicy {
     }
 
     pub fn granted_tools(&self) -> Vec<&'static str> {
-        ["Write", "Edit", "Bash", "ComputerUse"]
+        ["Write", "Edit", "ApplyPatch", "Bash", "ComputerUse"]
             .into_iter()
             .filter(|name| self.has_session_grant(&format!("tool:{name}")))
             .collect()

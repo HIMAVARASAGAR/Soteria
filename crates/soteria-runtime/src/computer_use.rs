@@ -610,6 +610,7 @@ mod tests {
             canonical_id: None,
             name: None,
             family: None,
+            status: None,
             provider_kind: ProviderKind::OpenAiCompatible,
             endpoint: Some("https://integrate.api.nvidia.com/v1".into()),
             models_dev_provider_id: Some("nvidia".into()),

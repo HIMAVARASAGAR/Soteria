@@ -15,6 +15,9 @@ pub enum LoopGuardKind {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LoopGuardDecision {
     Allow,
+    Warn {
+        message: String,
+    },
     Tripped {
         kind: LoopGuardKind,
         threshold: usize,
@@ -147,10 +150,10 @@ impl ToolFailureLoopGuard {
         }
     }
 
-    fn count(&mut self, key: Counter) -> bool {
+    fn count(&mut self, key: Counter) -> usize {
         let n = self.totals.entry(key).or_insert(0);
         *n += 1;
-        *n >= self.limit
+        *n
     }
 
     pub fn record_step(&mut self, outcomes: &[StepToolOutcome<'_>]) -> LoopGuardDecision {
@@ -165,26 +168,56 @@ impl ToolFailureLoopGuard {
 
         // Delay lower-priority decisions while still recording subsequent failures.
         let mut pending = None;
+        let mut warning: Option<String> = None;
+        let warn_at = (self.limit >= 3).then_some(self.limit - 1);
+
         for failure in outcomes.iter().filter(|item| item.is_error) {
             let Some(error) = fingerprint(failure.output) else {
                 continue;
             };
             let name = failure.tool_name;
-            if self.count(Counter::Operation(name.into(), error.clone())) {
+            let op_count = self.count(Counter::Operation(name.into(), error.clone()));
+            if op_count >= self.limit {
                 return self.stop(
                     LoopGuardKind::Signature,
                     format!("Check the arguments for {name} ({error})."),
                 );
             }
+            if warn_at == Some(op_count) {
+                warning.get_or_insert_with(|| {
+                    format!(
+                        "Warning: `{name}` failed {op_count}/{} times with the same error ({error}). Change approach, re-read the target file, or inspect the error before retrying—one more identical failure will stop this turn.",
+                        self.limit
+                    )
+                });
+            }
             if let Some(file) = target(failure.arguments)
                 && !progress.files.contains(file)
-                && self.count(Counter::File(file.into()))
-                && !matches!(pending, Some(Counter::File(_)))
             {
-                pending = Some(Counter::File(file.into()));
+                let file_count = self.count(Counter::File(file.into()));
+                if file_count >= self.limit && !matches!(pending, Some(Counter::File(_))) {
+                    pending = Some(Counter::File(file.into()));
+                } else if warn_at == Some(file_count) {
+                    warning.get_or_insert_with(|| {
+                        format!(
+                            "Warning: operations on `{file}` have failed {file_count}/{} times. Re-read `{file}` to verify its exact contents before retrying.",
+                            self.limit
+                        )
+                    });
+                }
             }
-            if stalled && self.count(Counter::Streak(error.clone())) {
-                pending.get_or_insert(Counter::Streak(error));
+            if stalled {
+                let streak_count = self.count(Counter::Streak(error.clone()));
+                if streak_count >= self.limit {
+                    pending.get_or_insert(Counter::Streak(error));
+                } else if warn_at == Some(streak_count) {
+                    warning.get_or_insert_with(|| {
+                        format!(
+                            "Warning: repeated tool failure ({streak_count}/{}) ({error}). Change approach before retrying.",
+                            self.limit
+                        )
+                    });
+                }
             }
         }
         match pending {
@@ -196,7 +229,10 @@ impl ToolFailureLoopGuard {
                 LoopGuardKind::Category,
                 format!("The tools reported the same error ({error})."),
             ),
-            _ => LoopGuardDecision::Allow,
+            _ => match warning {
+                Some(message) => LoopGuardDecision::Warn { message },
+                None => LoopGuardDecision::Allow,
+            },
         }
     }
 }
@@ -210,17 +246,22 @@ mod tests {
     fn trips_after_threshold_identical_tool_failures() {
         let mut guard = ToolFailureLoopGuard::with_threshold(3);
         let args = json!({"file_path": "missing.rs"});
-        for _ in 0..2 {
-            assert_eq!(
-                guard.record_step(&[StepToolOutcome {
-                    tool_name: "Read",
-                    arguments: &args,
-                    output: "No such file or directory",
-                    is_error: true,
-                }]),
-                LoopGuardDecision::Allow
-            );
-        }
+        assert_eq!(
+            guard.record_step(&[StepToolOutcome {
+                tool_name: "Read",
+                arguments: &args,
+                output: "No such file or directory",
+                is_error: true,
+            }]),
+            LoopGuardDecision::Allow
+        );
+        let warn = guard.record_step(&[StepToolOutcome {
+            tool_name: "Read",
+            arguments: &args,
+            output: "No such file or directory",
+            is_error: true,
+        }]);
+        assert!(matches!(warn, LoopGuardDecision::Warn { .. }));
         let d = guard.record_step(&[StepToolOutcome {
             tool_name: "Read",
             arguments: &args,
@@ -237,17 +278,24 @@ mod tests {
         let b = json!({"file_path": "b.rs"});
         let c = json!({"file_path": "c.rs"});
         let d = json!({"file_path": "d.rs"});
-        for p in [&a, &b] {
-            assert_eq!(
-                guard.record_step(&[StepToolOutcome {
-                    tool_name: "Read",
-                    arguments: p,
-                    output: "missing",
-                    is_error: true,
-                }]),
-                LoopGuardDecision::Allow
-            );
-        }
+        assert_eq!(
+            guard.record_step(&[StepToolOutcome {
+                tool_name: "Read",
+                arguments: &a,
+                output: "missing",
+                is_error: true,
+            }]),
+            LoopGuardDecision::Allow
+        );
+        assert!(matches!(
+            guard.record_step(&[StepToolOutcome {
+                tool_name: "Read",
+                arguments: &b,
+                output: "missing",
+                is_error: true,
+            }]),
+            LoopGuardDecision::Warn { .. }
+        ));
         assert_eq!(
             guard.record_step(&[StepToolOutcome {
                 tool_name: "Read",
@@ -258,17 +306,24 @@ mod tests {
             LoopGuardDecision::Allow
         );
         // Two more failures on new paths must not trip because persistent signature counter reset on success.
-        for p in [&c, &d] {
-            assert_eq!(
-                guard.record_step(&[StepToolOutcome {
-                    tool_name: "Read",
-                    arguments: p,
-                    output: "missing",
-                    is_error: true,
-                }]),
-                LoopGuardDecision::Allow
-            );
-        }
+        assert_eq!(
+            guard.record_step(&[StepToolOutcome {
+                tool_name: "Read",
+                arguments: &c,
+                output: "missing",
+                is_error: true,
+            }]),
+            LoopGuardDecision::Allow
+        );
+        assert!(matches!(
+            guard.record_step(&[StepToolOutcome {
+                tool_name: "Read",
+                arguments: &d,
+                output: "missing",
+                is_error: true,
+            }]),
+            LoopGuardDecision::Warn { .. }
+        ));
     }
 
     #[test]

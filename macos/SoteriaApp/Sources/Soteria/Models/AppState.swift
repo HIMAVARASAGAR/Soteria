@@ -1,0 +1,3970 @@
+import AppKit
+import Foundation
+import SwiftUI
+
+public struct SessionItem: Identifiable, Hashable {
+    public let id: String
+    public let cwd: String
+    public let workspaceRoot: String?
+    public let title: String
+    public let model: String?
+    public let provider: String?
+    public let updatedAt: String
+
+    public var isStandalone: Bool {
+        workspaceRoot == nil || workspaceRoot?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == true
+    }
+}
+
+public struct DiffLineItem: Identifiable, Equatable {
+    public let id: String
+    public let kind: String
+    public let oldLine: Int?
+    public let newLine: Int?
+    public let text: String
+}
+
+public struct DiffHunkItem: Identifiable, Equatable {
+    public let id: String
+    public let header: String
+    public let lines: [DiffLineItem]
+}
+
+public struct DiffFileItem: Identifiable, Equatable {
+    public var id: String { path }
+    public let path: String
+    public let status: String
+    public let added: Int
+    public let removed: Int
+    public let hunks: [DiffHunkItem]
+}
+
+public struct WorkspaceDiffReport: Equatable {
+    public let isGit: Bool
+    public let root: String
+    public let branch: String?
+    public let baseBranch: String?
+    public let scope: String
+    public let totalAdded: Int
+    public let totalRemoved: Int
+    public let fileCount: Int
+    public let untrackedCount: Int
+    public let truncated: Bool
+    public let files: [DiffFileItem]
+}
+
+public struct ProjectFolder: Identifiable, Hashable {
+    public var id: String { root }
+    public let root: String
+    public let name: String
+    public let branch: String?
+    public let diffAdded: Int
+    public let diffRemoved: Int
+    public let diffFiles: Int
+    public let sessions: [SessionItem]
+}
+
+public struct SlashCommandItem: Identifiable, Hashable {
+    public var id: String { slash }
+    public let slash: String
+    public let arguments: String
+    public let label: String
+    public let category: String
+    public let aliases: [String]
+    public let isLocalUI: Bool
+
+    public init(
+        slash: String,
+        arguments: String = "",
+        label: String,
+        category: String = "General",
+        aliases: [String] = [],
+        isLocalUI: Bool = false
+    ) {
+        self.slash = slash
+        self.arguments = arguments
+        self.label = label
+        self.category = category
+        self.aliases = aliases
+        self.isLocalUI = isLocalUI
+    }
+}
+
+public struct ModelCatalogItem: Identifiable, Equatable {
+    public let id: String
+    public let label: String
+    public let vision: Bool
+    public let reasoning: Bool
+    public let tools: Bool
+    public let active: Bool
+    public let unavailable: Bool
+    public let retired: Bool
+    public let supportedEfforts: [String]
+
+    public init(
+        id: String,
+        label: String,
+        vision: Bool,
+        reasoning: Bool,
+        tools: Bool,
+        active: Bool,
+        unavailable: Bool = false,
+        retired: Bool = false,
+        supportedEfforts: [String] = []
+    ) {
+        self.id = id
+        self.label = label
+        self.vision = vision
+        self.reasoning = reasoning
+        self.tools = tools
+        self.active = active
+        self.unavailable = unavailable
+        self.retired = retired
+        self.supportedEfforts = supportedEfforts
+    }
+}
+
+public enum ComposerPopoverKind: String, Equatable {
+    case addMenu
+    case approvalPolicy
+    case computerTarget
+    case projectPicker
+    case modelEffort
+}
+
+public enum PermissionModeOption: String, CaseIterable, Identifiable, Equatable {
+    case fullAccess = "full_access"
+    case readOnly = "read_only"
+    case allowBasic = "allow_basic"
+    case ask = "ask"
+
+    public var id: String { rawValue }
+
+    public var title: String {
+        switch self {
+        case .ask: return "Ask for approval"
+        case .allowBasic: return "Approve safe actions"
+        case .readOnly: return "Read-only"
+        case .fullAccess: return "Full access"
+        }
+    }
+
+    public var shortLabel: String {
+        switch self {
+        case .fullAccess: return "Full access"
+        case .readOnly: return "Read-only"
+        case .allowBasic: return "Approve safe"
+        case .ask: return "Ask for approval"
+        }
+    }
+
+    public var subtitle: String {
+        switch self {
+        case .ask:
+            return "Always ask before editing files or running shell commands"
+        case .allowBasic:
+            return "Auto-approve reads and safe checks; ask for writes and commands"
+        case .readOnly:
+            return "Inspect files across this computer without modifying anything"
+        case .fullAccess:
+            return "Auto-approve reads, edits, and commands inside your workspace"
+        }
+    }
+
+    public var iconName: String {
+        switch self {
+        case .fullAccess: return "bolt.shield"
+        case .readOnly: return "eye"
+        case .allowBasic: return "checkmark.shield"
+        case .ask: return "hand.raised"
+        }
+    }
+
+    public static func fromWire(_ raw: String?) -> PermissionModeOption {
+        guard let normalized = raw?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() else {
+            return .allowBasic
+        }
+        switch normalized {
+        case "full_access", "full-access", "full":
+            return .fullAccess
+        case "read_only", "read-only", "readonly":
+            return .readOnly
+        case "allow_basic", "allow-basic", "basic", "allow_edits_session", "allow-edits":
+            return .allowBasic
+        case "ask", "ask_every_time":
+            return .ask
+        default:
+            return .allowBasic
+        }
+    }
+}
+
+public struct ModelCatalogGroup: Identifiable, Equatable {
+    public var id: String { profileID }
+    public let profileID: String
+    public let name: String
+    public let provider: String
+    public let endpoint: String
+    public let host: String
+    public let isActiveProfile: Bool
+    public let activeModel: String
+    public let liveLoaded: Bool
+    public let error: String?
+    public let models: [ModelCatalogItem]
+}
+
+public struct ExportAttachment: Equatable {
+    public let filename: String
+    public let format: String
+    public let content: String
+}
+
+public struct ChatMessage: Identifiable, Equatable {
+    public let id: String
+    public let role: String
+    public let content: String
+    public let toolSteps: [ToolActivity]
+    public let statusNotes: [String]
+    public let visualBlocks: [VisualBlock]
+    public let runtimeInspection: RuntimeInspectionSnapshotModel?
+    public let exportAttachment: ExportAttachment?
+    public let durationMs: Int?
+    public let errorBanner: String?
+
+    public init(
+        id: String,
+        role: String,
+        content: String,
+        toolSteps: [ToolActivity],
+        statusNotes: [String] = [],
+        visualBlocks: [VisualBlock] = [],
+        runtimeInspection: RuntimeInspectionSnapshotModel? = nil,
+        exportAttachment: ExportAttachment? = nil,
+        durationMs: Int? = nil,
+        errorBanner: String?
+    ) {
+        self.id = id
+        self.role = role
+        self.content = content
+        self.toolSteps = toolSteps
+        self.statusNotes = statusNotes
+        self.visualBlocks = visualBlocks
+        self.runtimeInspection = runtimeInspection
+        self.exportAttachment = exportAttachment
+        self.durationMs = durationMs
+        self.errorBanner = errorBanner
+    }
+}
+
+public struct ToolActivity: Identifiable, Equatable {
+    public let id: String
+    public let name: String
+    public let summary: String
+    public let completed: Bool
+    public let isError: Bool
+}
+
+/// Deletable standalone work record for Wingman tasks (never persisted as chat sessions).
+public struct WingmanWorkRecord: Identifiable, Codable, Equatable, Sendable {
+    public let id: String
+    public let createdAtISO: String
+    public let instruction: String
+    public let reply: String
+    public let actions: [String]
+    public let appsUsed: [String]
+    public let durationMs: Int
+
+    public init(
+        id: String = UUID().uuidString,
+        createdAtISO: String,
+        instruction: String,
+        reply: String,
+        actions: [String] = [],
+        appsUsed: [String] = [],
+        durationMs: Int = 0
+    ) {
+        self.id = id
+        self.createdAtISO = createdAtISO
+        self.instruction = instruction
+        self.reply = reply
+        self.actions = actions
+        self.appsUsed = appsUsed
+        self.durationMs = durationMs
+    }
+}
+
+public struct ApprovalPrompt: Identifiable, Equatable {
+    public let id: String
+    public let sessionID: String
+    public let toolName: String
+    public let headline: String
+    public let explanation: String
+    public let targetPreview: String
+    public let commandPrefix: String?
+    public let allowSession: Bool
+
+    public init(
+        id: String,
+        sessionID: String,
+        toolName: String,
+        headline: String,
+        explanation: String,
+        targetPreview: String = "",
+        commandPrefix: String? = nil,
+        allowSession: Bool
+    ) {
+        self.id = id
+        self.sessionID = sessionID
+        self.toolName = toolName
+        self.headline = headline
+        self.explanation = explanation
+        self.targetPreview = targetPreview
+        self.commandPrefix = commandPrefix
+        self.allowSession = allowSession
+    }
+
+    public var sessionChoice: String {
+        if toolName == "Bash", commandPrefix != nil {
+            return "allow_session_prefix"
+        }
+        return "allow_session"
+    }
+
+    public var needsExpandToggle: Bool {
+        let lineCount = targetPreview.split(separator: "\n", omittingEmptySubsequences: false).count
+        return lineCount > 3 || targetPreview.count > 160
+    }
+}
+
+public struct FormattedProviderError: Equatable {
+    public let title: String
+    public let message: String
+    public let hint: String?
+    public let rawDetails: String?
+    public let isCancelled: Bool
+    public let suggestedModel: String?
+
+    public init(
+        title: String,
+        message: String,
+        hint: String?,
+        rawDetails: String?,
+        isCancelled: Bool,
+        suggestedModel: String? = nil
+    ) {
+        self.title = title
+        self.message = message
+        self.hint = hint
+        self.rawDetails = rawDetails
+        self.isCancelled = isCancelled
+        self.suggestedModel = suggestedModel
+    }
+}
+
+extension AppState {
+    /// Extracts clean human-readable text from raw provider HTTP/JSON error strings
+    /// (Google Gemini `[{"error":{...}}]`, OpenAI/Groq `{"error":{...}}`, or plain errors).
+    public static func parseProviderError(_ raw: String) -> FormattedProviderError {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.lowercased() == "request cancelled" || trimmed.lowercased() == "request canceled" {
+            return FormattedProviderError(
+                title: "Stopped",
+                message: "Response stopped before completion.",
+                hint: nil,
+                rawDetails: nil,
+                isCancelled: true,
+                suggestedModel: nil
+            )
+        }
+
+        // Extract HTTP status code if present
+        var statusCode: Int?
+        if let match = trimmed.range(of: #"HTTP\s+(\d{3})"#, options: .regularExpression) {
+            let digits = trimmed[match].filter(\.isNumber)
+            statusCode = Int(digits)
+        }
+
+        // Extract optional trailing parenthetical hint added by error_classify.rs
+        // (supports both JSON-wrapped and already-unwrapped plain error strings, while ignoring URLs).
+        var hint: String?
+        var bodyWithoutHint = trimmed
+        if let openParen = trimmed.lastIndex(of: "("), trimmed.hasSuffix(")") {
+            let prefixBeforeParen = trimmed[..<openParen].trimmingCharacters(in: .whitespacesAndNewlines)
+            let candidate = String(trimmed[trimmed.index(after: openParen)..<trimmed.index(before: trimmed.endIndex)])
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let lastBodyChar = prefixBeforeParen.last
+            let looksLikeUrl = candidate.lowercased().hasPrefix("http://") || candidate.lowercased().hasPrefix("https://")
+            let precededBySentenceOrJsonEnd = lastBodyChar.map { "}]!?.:".contains($0) } ?? false
+            if !candidate.isEmpty && candidate.count < 200 && !looksLikeUrl && precededBySentenceOrJsonEnd {
+                hint = candidate
+                bodyWithoutHint = prefixBeforeParen
+            }
+        }
+
+        // Attempt to parse JSON object/array embedded in the error string
+        var extractedMessage: String?
+        let jsonStart = bodyWithoutHint.firstIndex(where: { $0 == "[" || $0 == "{" })
+        let jsonEnd = bodyWithoutHint.lastIndex(where: { $0 == "]" || $0 == "}" })
+        var hadJson = false
+        if let start = jsonStart, let end = jsonEnd, end >= start {
+            let slice = String(bodyWithoutHint[start...end])
+            if let data = slice.data(using: .utf8),
+               let parsed = try? JSONSerialization.jsonObject(with: data) {
+                hadJson = true
+                if let arr = parsed as? [[String: Any]], let first = arr.first {
+                    let errObj = (first["error"] as? [String: Any]) ?? first
+                    extractedMessage = (errObj["message"] as? String) ?? (errObj["status"] as? String)
+                    if statusCode == nil, let code = errObj["code"] as? Int {
+                        statusCode = code
+                    }
+                } else if let obj = parsed as? [String: Any] {
+                    let errObj = (obj["error"] as? [String: Any]) ?? obj
+                    extractedMessage = (errObj["message"] as? String) ?? (errObj["detail"] as? String) ?? (errObj["error"] as? String)
+                    if statusCode == nil, let code = errObj["code"] as? Int {
+                        statusCode = code
+                    }
+                }
+            } else if slice.contains("\"message\"") {
+                hadJson = true
+                // Fallback regex for truncated JSON snippets
+                if let regex = try? NSRegularExpression(pattern: #""message"\s*:\s*"((?:\\.|[^"\\])*)""#),
+                   let m = regex.firstMatch(in: slice, range: NSRange(slice.startIndex..., in: slice)),
+                   let range = Range(m.range(at: 1), in: slice) {
+                    extractedMessage = slice[range]
+                        .replacingOccurrences(of: #"\n"#, with: " ")
+                        .replacingOccurrences(of: #"\""#, with: "\"")
+                }
+            }
+        }
+
+        var cleanMessage: String
+        if let msg = extractedMessage?.trimmingCharacters(in: .whitespacesAndNewlines), !msg.isEmpty {
+            cleanMessage = msg.replacingOccurrences(of: "\n", with: " ")
+        } else {
+            cleanMessage = bodyWithoutHint
+        }
+
+        // Strip redundant leading status prefixes since the card header already displays them.
+        let leadingPrefixes = [
+            #"^Provider\s+HTTP\s+\d{3}\s+error:\s*"#,
+            #"^Rate\s+limit\s+exceeded\s*\(HTTP\s+\d{3}\):\s*"#,
+            #"^Authentication\s+failed\s*\(HTTP\s+\d{3}\):\s*"#,
+            #"^Context\s+overflow\s*\(HTTP\s+\d{3}\):\s*"#,
+            #"^Network/transport\s+error:\s*"#,
+            #"^HTTP\s+\d{3}:\s*"#,
+        ]
+        for pattern in leadingPrefixes {
+            if let range = cleanMessage.range(of: pattern, options: [.regularExpression, .caseInsensitive]) {
+                let remainder = String(cleanMessage[range.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+                if !remainder.isEmpty {
+                    cleanMessage = remainder
+                    break
+                }
+            }
+        }
+
+        let lowerMsg = cleanMessage.lowercased()
+        let isSpendCap = lowerMsg.contains("spending cap") || lowerMsg.contains("spend cap")
+        let isQuotaExhausted = isSpendCap
+            || lowerMsg.contains("exceeded your current quota")
+            || lowerMsg.contains("insufficient_quota")
+            || lowerMsg.contains("credit balance")
+            || lowerMsg.contains("billing")
+        let isRetired = lowerMsg.contains("no longer available")
+            || lowerMsg.contains("no longer supported")
+            || lowerMsg.contains("retired")
+            || lowerMsg.contains("deprecated")
+            || lowerMsg.contains("decommissioned")
+
+        // Normalize CLI-oriented hint copy for the native macOS card and fix stale retry hints on spend caps.
+        if let rawHint = hint {
+            var normalized = rawHint
+                .replacingOccurrences(of: "with /model.", with: "below.")
+                .replacingOccurrences(of: "with /model", with: "below")
+                .replacingOccurrences(of: "in /provider.", with: "in Edit provider.")
+                .replacingOccurrences(of: "in /provider", with: "in Edit provider")
+            if statusCode == 429 && isQuotaExhausted && normalized.lowercased().contains("retrying with backoff") {
+                normalized = "Account spending cap or quota reached. Update billing limits or switch providers."
+            }
+            hint = normalized
+        }
+
+        // Extract provider-recommended replacement model (e.g. "Please update your code to use models/gemini-4-carbon").
+        var suggestedModel: String?
+        if let regex = try? NSRegularExpression(
+            pattern: #"(?:use|switch to|migrate to)\s+(?:models/)?([A-Za-z0-9][A-Za-z0-9._:/-]{2,80})"#,
+            options: [.caseInsensitive]
+        ) {
+            let matches = regex.matches(in: cleanMessage, range: NSRange(cleanMessage.startIndex..., in: cleanMessage))
+            for m in matches {
+                guard let r = Range(m.range(at: 1), in: cleanMessage) else { continue }
+                let candidate = String(cleanMessage[r]).trimmingCharacters(in: CharacterSet(charactersIn: ".,;:)\"'"))
+                let lowerCand = candidate.lowercased()
+                let hasModelPunctOrDigit = candidate.contains("-")
+                    || candidate.contains("/")
+                    || candidate.rangeOfCharacter(from: .decimalDigits) != nil
+                if !lowerCand.hasPrefix("http") && hasModelPunctOrDigit {
+                    suggestedModel = candidate
+                    break
+                }
+            }
+        }
+
+        let title: String
+        switch statusCode {
+        case 401, 403:
+            title = "Authentication failed (HTTP \(statusCode!))"
+        case 404:
+            title = isRetired ? "Model retired (HTTP 404)" : "Model not found (HTTP 404)"
+        case 429:
+            if isSpendCap {
+                title = "Spending cap reached (HTTP 429)"
+            } else if isQuotaExhausted {
+                title = "Quota exceeded (HTTP 429)"
+            } else {
+                title = "Rate limit reached (HTTP 429)"
+            }
+        case 500, 502, 503, 504:
+            title = "Model temporarily overloaded (HTTP \(statusCode!))"
+        case let code?:
+            title = "Request failed (HTTP \(code))"
+        case nil:
+            title = "Request failed"
+        }
+
+        return FormattedProviderError(
+            title: title,
+            message: cleanMessage,
+            hint: hint,
+            rawDetails: hadJson ? trimmed : nil,
+            isCancelled: false,
+            suggestedModel: suggestedModel
+        )
+    }
+}
+
+public struct ProviderAccountItem: Identifiable, Equatable {
+    public let id: String
+    public let name: String
+    public let provider: String
+    public let endpoint: String
+    public let model: String
+    public let credentialMode: String
+    public let hasKey: Bool
+    public let active: Bool
+
+    public init(
+        id: String,
+        name: String,
+        provider: String,
+        endpoint: String,
+        model: String,
+        credentialMode: String = "none",
+        hasKey: Bool = false,
+        active: Bool = false
+    ) {
+        self.id = id
+        self.name = name
+        self.provider = provider
+        self.endpoint = endpoint
+        self.model = model
+        self.credentialMode = credentialMode
+        self.hasKey = hasKey
+        self.active = active
+    }
+}
+
+public struct ProviderRouteOption: Identifiable, Hashable {
+    public let id: String
+    public let displayName: String
+    public let endpoint: String
+    public let model: String
+}
+
+public struct McpServerEntryItem: Identifiable, Equatable {
+    public var id: String { name }
+    public let name: String
+    public let status: String
+    public let toolCount: Int
+}
+
+public struct PluginEntryItem: Identifiable, Equatable {
+    public var id: String { name }
+    public let name: String
+    public let version: String
+    public let description: String
+    public let enabled: Bool
+}
+
+@MainActor
+public final class AppState: ObservableObject {
+    private let defaults: UserDefaults
+    private var appActiveObserver: NSObjectProtocol?
+
+    @Published public var appearance: SoteriaAppearance {
+        didSet { defaults.set(appearance.rawValue, forKey: "soteria.appearance") }
+    }
+    @Published public var isSidebarVisible: Bool {
+        didSet { defaults.set(isSidebarVisible, forKey: "soteria.isSidebarVisible") }
+    }
+    @Published public var projects: [ProjectFolder] = []
+    @Published public var standaloneChats: [SessionItem] = []
+    @Published public var expandedProjectRoots: Set<String> {
+        didSet { defaults.set(Array(expandedProjectRoots).sorted(), forKey: "soteria.expandedProjectRoots") }
+    }
+
+    @Published public var activeSession: SessionItem?
+    @Published public var activeBranch: String?
+    @Published public var messages: [ChatMessage] = []
+
+    @Published public var draftPrompt: String = ""
+    @Published public var isStreaming: Bool = false
+    @Published public var streamingAssistantText: String = ""
+    @Published public var liveTools: [ToolActivity] = []
+    @Published public var liveVisualBlocks: [VisualBlock] = []
+    @Published public var liveRuntimeInspection: RuntimeInspectionSnapshotModel?
+    @Published public var streamingSessionIDs: Set<String> = []
+    @Published public var approvalSessionIDs: Set<String> = []
+    @Published public var runtimeInspection: RuntimeInspectionSnapshotModel?
+    @Published public var connectionError: String?
+    @Published public var lastErrorMessage: String?
+
+    @Published public var pendingApproval: ApprovalPrompt?
+    @Published public var showSettings: Bool = false
+    @Published public var settingsInitialTab: SettingsTab = .general
+    @Published public var showChangesDrawer: Bool = false
+    @Published public var showBrowserDrawer: Bool = false
+    @Published public var showCommandPalette: Bool = false
+    @Published public var showRuntimeStatusSheet: Bool = false
+    @Published public var activeComposerPopover: ComposerPopoverKind?
+    @Published public var showModelPicker: Bool = false {
+        didSet {
+            if showModelPicker {
+                if activeComposerPopover != .modelEffort {
+                    activeComposerPopover = .modelEffort
+                }
+            } else if activeComposerPopover == .modelEffort {
+                activeComposerPopover = nil
+            }
+        }
+    }
+    @Published public var interactionFeedback: String?
+    @Published public var sidebarSearchQuery: String = ""
+
+    @Published public var slashCommands: [SlashCommandItem] = AppState.builtInUISlashCommands
+    @Published public var modelGroups: [ModelCatalogGroup] = []
+    @Published public var isRefreshingModels: Bool = false
+    private var lastLiveModelRefreshAt: Date?
+
+    private final class SessionLiveTurnState {
+        var isStreaming: Bool = true
+        var snapshotMessages: [ChatMessage] = []
+        var streamingAssistantText: String = ""
+        var liveTools: [ToolActivity] = []
+        var liveVisualBlocks: [VisualBlock] = []
+        var liveRuntimeInspection: RuntimeInspectionSnapshotModel?
+        var pendingApproval: ApprovalPrompt?
+        var lastErrorMessage: String?
+        var uiLifecycle = UiLifecycleManager()
+    }
+
+    public static let wingmanSessionID = "__wingman_standalone__"
+
+    private var sessionStreams: [String: SessionLiveTurnState] = [:]
+
+    private func syncActiveSessionLiveState() {
+        streamingSessionIDs = Set(
+            sessionStreams.compactMap { key, val in
+                (key != Self.wingmanSessionID && val.isStreaming) ? key : nil
+            }
+        )
+        approvalSessionIDs = Set(
+            sessionStreams.compactMap { key, val in
+                (key != Self.wingmanSessionID && val.pendingApproval != nil) ? key : nil
+            }
+        )
+
+        if let wLive = sessionStreams[Self.wingmanSessionID] {
+            isWingmanStreaming = wLive.isStreaming
+            wingmanStreamingReply = wLive.streamingAssistantText
+            wingmanLiveTools = wLive.liveTools
+            wingmanPendingApproval = wLive.pendingApproval
+            if let err = wLive.lastErrorMessage {
+                wingmanErrorMessage = err
+            }
+        } else if activeWingmanFlowID.isEmpty {
+            isWingmanStreaming = false
+            wingmanStreamingReply = ""
+            wingmanLiveTools = []
+            wingmanPendingApproval = nil
+        }
+
+        if let sid = activeSession?.id, sid != Self.wingmanSessionID, let live = sessionStreams[sid] {
+            isStreaming = live.isStreaming
+            streamingAssistantText = live.streamingAssistantText
+            liveTools = live.liveTools
+            liveVisualBlocks = live.liveVisualBlocks
+            liveRuntimeInspection = live.liveRuntimeInspection
+            pendingApproval = live.pendingApproval
+            if let err = live.lastErrorMessage {
+                lastErrorMessage = err
+            }
+        } else {
+            isStreaming = false
+            streamingAssistantText = ""
+            liveTools = []
+            liveVisualBlocks = []
+            liveRuntimeInspection = nil
+            pendingApproval = nil
+        }
+    }
+
+    @Published public var workspaceDiff: WorkspaceDiffReport?
+    @Published public var diffScope: String = "uncommitted"
+    @Published public var isLoadingDiff: Bool = false
+
+    @Published public var runningApps: [RunningWindowApp] = []
+    @Published public var selectedTargetApp: RunningWindowApp?
+    @Published public var preferBackgroundControl: Bool = true
+    @Published public var isOverlayPaused: Bool = false
+    @Published public var isDictating: Bool = false
+
+    @Published public var isWingmanActive: Bool = false
+    @Published public var wingmanCompactOrbMode: Bool = false
+    @Published public var wingmanDraftPrompt: String = ""
+    @Published public var isWingmanStreaming: Bool = false
+    @Published public var wingmanStreamingReply: String = ""
+    @Published public var wingmanLiveTools: [ToolActivity] = []
+    @Published public var wingmanPendingApproval: ApprovalPrompt?
+    @Published public var wingmanErrorMessage: String?
+    @Published public var showWingmanWorkLog: Bool = false
+    @Published public var wingmanWorkRecords: [WingmanWorkRecord] = []
+    @Published public var wingmanStatusLine: String = "Ready"
+    @Published public var wingmanReplyDismissed: Bool = false
+    @Published public var dictationAudioLevel: CGFloat = 0
+    @Published public var wingmanContinuousVoice: Bool {
+        didSet {
+            defaults.set(wingmanContinuousVoice, forKey: "soteria.wingmanContinuousVoice")
+        }
+    }
+    @Published public var wingmanPrivacyShieldEnabled: Bool {
+        didSet {
+            defaults.set(wingmanPrivacyShieldEnabled, forKey: "soteria.wingmanPrivacyShieldEnabled")
+            screenStream.shieldSensitiveWindows = wingmanPrivacyShieldEnabled
+        }
+    }
+    @Published public var wingmanShortcutEnabled: Bool {
+        didSet {
+            defaults.set(wingmanShortcutEnabled, forKey: "soteria.wingmanShortcutEnabled")
+            overlay.enableControlSpaceShortcut = wingmanShortcutEnabled
+        }
+    }
+
+    @Published public private(set) var activeWingmanFlowID: String = ""
+    private var activeWingmanInstruction: String = ""
+    private var activeWingmanStartedAt: Date?
+    private var activeWingmanActions: [String] = []
+    private var activeWingmanAppsUsed: [String] = []
+    private var activeWingmanTargetRect: CGRect?
+    private var presentWingmanOverlaysOnScreen: Bool = true
+
+    @Published public var renameTargetSession: SessionItem?
+    @Published public var renameDraft: String = ""
+    @Published public var deleteTargetSession: SessionItem?
+
+    @Published public var profiles: [ProviderAccountItem] = []
+    @Published public var providerRoutes: [ProviderRouteOption] = []
+    @Published public var mcpServers: [McpServerEntryItem] = []
+    @Published public var plugins: [PluginEntryItem] = []
+    @Published public var usageSummary: UsageSummaryModel?
+    @Published public var isLoadingUsage: Bool = false
+    @Published public var computerUseSnapshot: ComputerUseSnapshotModel?
+    @Published public var isLoadingComputerUse: Bool = false
+    @Published public var isQualifyingComputerUse: Bool = false
+    @Published public var configDir: String = ""
+    @Published public var envModelSummary: String = "Configure model"
+    @Published public var activeModelLabel: String = "No model"
+    @Published public var activeSupportedEfforts: [String] = []
+    @Published public var activeEffort: String {
+        didSet {
+            let normalized = activeEffort.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if !normalized.isEmpty {
+                defaults.set(normalized, forKey: "soteria.reasoningEffort")
+            }
+        }
+    }
+    @Published public var permissionMode: PermissionModeOption {
+        didSet { defaults.set(permissionMode.rawValue, forKey: "soteria.permissionMode") }
+    }
+    @Published public var sendOnCommandEnter: Bool {
+        didSet { defaults.set(sendOnCommandEnter, forKey: "soteria.sendOnCommandEnter") }
+    }
+    @Published public var defaultPreferBackground: Bool {
+        didSet {
+            defaults.set(defaultPreferBackground, forKey: "soteria.defaultPreferBackground")
+            preferBackgroundControl = defaultPreferBackground
+        }
+    }
+    private var toastDismissTask: Task<Void, Never>?
+    private var didAutoRestartDaemonForTCC: Bool = false
+    private var deletedSessionIDs: Set<String> = []
+
+    public let client = UDSClient()
+    public let overlay = DesktopOverlayEngine()
+    public let privacy = PrivacyPermissionChecker()
+    public let voice = VoiceDictationManager()
+    public let screenStream = LiveScreenStreamEngine()
+    public let browser = EmbeddedBrowserEngine()
+
+    public init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+        if let rawAppearance = defaults.string(forKey: "soteria.appearance"),
+           let savedAppearance = SoteriaAppearance(rawValue: rawAppearance) {
+            self.appearance = savedAppearance
+        } else {
+            self.appearance = .light
+        }
+        if defaults.object(forKey: "soteria.isSidebarVisible") == nil {
+            self.isSidebarVisible = true
+        } else {
+            self.isSidebarVisible = defaults.bool(forKey: "soteria.isSidebarVisible")
+        }
+        let savedRoots = (defaults.stringArray(forKey: "soteria.expandedProjectRoots")) ?? []
+        self.expandedProjectRoots = Set(savedRoots)
+        if let rawEffort = defaults.string(forKey: "soteria.reasoningEffort"),
+           !rawEffort.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            self.activeEffort = rawEffort.lowercased()
+        } else {
+            self.activeEffort = "medium"
+        }
+        if let rawMode = defaults.string(forKey: "soteria.permissionMode") {
+            self.permissionMode = PermissionModeOption.fromWire(rawMode)
+        } else {
+            self.permissionMode = .allowBasic
+        }
+        self.sendOnCommandEnter = defaults.bool(forKey: "soteria.sendOnCommandEnter")
+        let savedBg: Bool
+        if defaults.object(forKey: "soteria.defaultPreferBackground") == nil {
+            savedBg = true
+        } else {
+            savedBg = defaults.bool(forKey: "soteria.defaultPreferBackground")
+        }
+        self.defaultPreferBackground = savedBg
+        self.preferBackgroundControl = savedBg
+        if defaults.object(forKey: "soteria.wingmanContinuousVoice") == nil {
+            self.wingmanContinuousVoice = false
+        } else {
+            self.wingmanContinuousVoice = defaults.bool(forKey: "soteria.wingmanContinuousVoice")
+        }
+        let initialShield: Bool
+        if defaults.object(forKey: "soteria.wingmanPrivacyShieldEnabled") == nil {
+            initialShield = true
+        } else {
+            initialShield = defaults.bool(forKey: "soteria.wingmanPrivacyShieldEnabled")
+        }
+        self.wingmanPrivacyShieldEnabled = initialShield
+        if defaults.object(forKey: "soteria.wingmanShortcutEnabled") == nil {
+            self.wingmanShortcutEnabled = true
+        } else {
+            self.wingmanShortcutEnabled = defaults.bool(forKey: "soteria.wingmanShortcutEnabled")
+        }
+        if let rawRecords = defaults.data(forKey: "soteria.wingmanWorkRecords"),
+           let decodedRecords = try? JSONDecoder().decode([WingmanWorkRecord].self, from: rawRecords) {
+            self.wingmanWorkRecords = decodedRecords
+        } else {
+            self.wingmanWorkRecords = []
+        }
+        screenStream.shieldSensitiveWindows = initialShield
+        overlay.enableControlSpaceShortcut = self.wingmanShortcutEnabled
+
+        overlay.onEmergencyStop = { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                if self.isWingmanStreaming {
+                    await self.cancelWingmanTurn()
+                }
+                if self.isStreaming {
+                    await self.cancelActiveTurn()
+                }
+            }
+        }
+        overlay.onPauseToggle = { [weak self] in
+            Task { @MainActor [weak self] in
+                self?.togglePauseOverlay()
+            }
+        }
+        overlay.onToggleWingman = { [weak self] in
+            Task { @MainActor [weak self] in
+                self?.toggleWingman()
+            }
+        }
+        overlay.onToggleWorkLog = { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.showWingmanWorkLog.toggle()
+                self.refreshWingmanPanelLayout(focusInput: false)
+                self.syncWingmanCornerControls()
+            }
+        }
+        overlay.onCloseWingman = { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                if self.isWingmanStreaming {
+                    await self.cancelWingmanTurn()
+                }
+                self.exitWingman(expandMainWindow: true)
+            }
+        }
+        overlay.onDismissReply = { [weak self] in
+            Task { @MainActor [weak self] in
+                self?.wingmanReplyDismissed = true
+            }
+        }
+    }
+
+    public func bootstrap() async {
+        overlay.installEmergencyStopMonitor()
+        privacy.refresh()
+        if appActiveObserver == nil {
+            appActiveObserver = NotificationCenter.default.addObserver(
+                forName: NSApplication.didBecomeActiveNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    let hadAX = self.privacy.accessibilityGranted
+                    let hadScreen = self.privacy.screenRecordingGranted
+                    self.privacy.refresh()
+                    let permJustGranted = (!hadAX && self.privacy.accessibilityGranted)
+                        || (!hadScreen && self.privacy.screenRecordingGranted)
+                    if permJustGranted {
+                        self.didAutoRestartDaemonForTCC = false
+                        if self.isWingmanActive && self.privacy.screenRecordingGranted {
+                            self.screenStream.startStreaming()
+                        }
+                    }
+                    if permJustGranted
+                        || self.showRuntimeStatusSheet
+                        || self.runtimeInspection != nil
+                        || self.messages.contains(where: { $0.runtimeInspection != nil }) {
+                        await self.refreshRuntimeInspection()
+                    }
+                }
+            }
+        }
+        await client.setNotificationHandler { [weak self] params in
+            Task { @MainActor [weak self] in
+                self?.processNotification(params)
+            }
+        }
+        await client.setHostRequestHandler { [weak self] method, params in
+            guard let self else {
+                throw UDSFramingError.eof
+            }
+            return try await self.handleDaemonHostRequest(method: method, params: params)
+        }
+        do {
+            try await client.ensureConnected()
+            connectionError = nil
+            _ = try? await client.call("session.set_permission_mode", params: [
+                "session_id": "",
+                "mode": permissionMode.rawValue,
+            ])
+            await refreshSidebar()
+            await refreshSettings()
+            await refreshSlashCommands()
+            await refreshModelCatalog(live: false)
+            if !activeEffort.isEmpty, activeSupportedEfforts.contains(activeEffort.lowercased()) {
+                _ = try? await client.call("models.set_effort", params: [
+                    "effort": activeEffort.lowercased(),
+                    "session_id": activeSession?.id ?? "",
+                ])
+            }
+            runningApps = await overlay.fetchControllableApps()
+
+            if activeSession == nil {
+                if CommandLine.arguments.contains("--changes"),
+                   let gitProj = projects.first(where: { $0.diffFiles > 0 }),
+                   let gitSess = gitProj.sessions.first {
+                    await selectSession(gitSess.id)
+                    showChangesDrawer = true
+                    await refreshWorkspaceDiff()
+                } else {
+                    // Always launch into a clean, fresh New Chat greeting screen while keeping
+                    // recent projects & chats one click away in the sidebar.
+                    await createStandaloneChat()
+                    if expandedProjectRoots.isEmpty, let firstRoot = projects.first?.root {
+                        expandedProjectRoots.insert(firstRoot)
+                    }
+                }
+            }
+            if CommandLine.arguments.contains("--inspect-runtime") {
+                showRuntimeStatusSheet = true
+            }
+            if CommandLine.arguments.contains("--model-picker") {
+                Task { @MainActor in
+                    try? await Task.sleep(for: .milliseconds(500))
+                    self.showModelPicker = true
+                }
+            }
+            if CommandLine.arguments.contains("--slash-demo") {
+                draftPrompt = "/"
+            }
+            if CommandLine.arguments.contains("--settings-providers") {
+                openSettings(tab: .accounts)
+            }
+            if CommandLine.arguments.contains("--settings-computer-use") {
+                openSettings(tab: .computerUse)
+            }
+            if CommandLine.arguments.contains("--settings-usage") {
+                openSettings(tab: .usage)
+            }
+            if CommandLine.arguments.contains("--wingman") {
+                enterWingman()
+            }
+        } catch {
+            connectionError = error.localizedDescription
+        }
+    }
+
+    public func shutdown() async {
+        if let obs = appActiveObserver {
+            NotificationCenter.default.removeObserver(obs)
+            appActiveObserver = nil
+        }
+        screenStream.stopStreaming()
+        voice.stop { [weak self] listening in self?.isDictating = listening }
+        overlay.removeEmergencyStopMonitor()
+        overlay.hideAll()
+        await client.shutdown()
+    }
+
+    public func refreshSidebar() async {
+        do {
+            let res = try await client.call("workspace.list", params: ["limit": 100])
+            let rawProjects = (res["projects"] as? [[String: Any]]) ?? []
+            let rawChats = (res["chats"] as? [[String: Any]]) ?? []
+
+            let decodedProjects: [ProjectFolder] = rawProjects.compactMap { p in
+                guard let root = p["root"] as? String, let name = p["name"] as? String else { return nil }
+                let branch = p["branch"] as? String
+                let dAdd = (p["diff_added"] as? Int) ?? 0
+                let dRem = (p["diff_removed"] as? Int) ?? 0
+                let dFiles = (p["diff_files"] as? Int) ?? 0
+                let sessArr = (p["sessions"] as? [[String: Any]]) ?? []
+                let items = sessArr.compactMap(decodeSessionItem)
+                return ProjectFolder(
+                    root: root,
+                    name: name,
+                    branch: branch,
+                    diffAdded: dAdd,
+                    diffRemoved: dRem,
+                    diffFiles: dFiles,
+                    sessions: items
+                )
+            }
+            self.projects = decodedProjects
+            self.standaloneChats = rawChats.compactMap(decodeSessionItem)
+        } catch {
+            connectionError = error.localizedDescription
+        }
+    }
+
+    public func showToast(_ message: String) {
+        toastDismissTask?.cancel()
+        interactionFeedback = message
+        toastDismissTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(2600))
+            guard !Task.isCancelled else { return }
+            self?.interactionFeedback = nil
+        }
+    }
+
+    public func handleDaemonHostRequest(method: String, params: [String: Any]) async throws -> [String: Any] {
+        switch method {
+        case "browser.search":
+            let query = (params["query"] as? String) ?? ""
+            let maxResults = (params["max_results"] as? Int) ?? 5
+            let outcome = try await browser.browserSearch(query: query, maxResults: maxResults)
+            if outcome.challengeRequired {
+                showToast("Site requires verification — open Browser drawer")
+            }
+            return outcome.toDictionary()
+        case "browser.fetch":
+            let url = (params["url"] as? String) ?? ""
+            let offset = (params["offset"] as? Int) ?? 0
+            let maxChars = (params["max_chars"] as? Int) ?? 12_000
+            let outcome = try await browser.browserFetch(url: url, offset: offset, maxChars: maxChars)
+            if outcome.challengeRequired {
+                showToast("Site requires verification — open Browser drawer")
+            }
+            return outcome.toDictionary()
+        case "wingman.execute":
+            return await WingmanDesktopExecutor.execute(
+                params: params,
+                overlay: overlay,
+                screenStream: screenStream,
+                presentOverlays: presentWingmanOverlaysOnScreen && !isOverlayPaused
+            )
+        default:
+            throw UDSFramingError.rpcError(code: -32601, message: "Unknown host capability: \(method)")
+        }
+    }
+
+    public func refreshSettings() async {
+        do {
+            let res = try await client.call("settings.get", params: [:])
+            if let dir = res["config_dir"] as? String {
+                self.configDir = dir
+            }
+            let rawProfiles = (res["profiles"] as? [[String: Any]]) ?? []
+            self.profiles = rawProfiles.compactMap { d in
+                guard let id = d["id"] as? String,
+                      let name = d["name"] as? String,
+                      let provider = d["provider"] as? String,
+                      let endpoint = d["endpoint"] as? String,
+                      let model = d["model"] as? String else { return nil }
+                return ProviderAccountItem(
+                    id: id,
+                    name: name,
+                    provider: provider,
+                    endpoint: endpoint,
+                    model: model,
+                    credentialMode: (d["credential_mode"] as? String) ?? "none",
+                    hasKey: (d["has_key"] as? Bool) ?? false,
+                    active: (d["active"] as? Bool) ?? false
+                )
+            }
+            let rawMcp = (res["mcp_servers"] as? [[String: Any]]) ?? []
+            self.mcpServers = rawMcp.compactMap { d in
+                guard let name = d["name"] as? String else { return nil }
+                return McpServerEntryItem(
+                    name: name,
+                    status: (d["status"] as? String) ?? "Disconnected",
+                    toolCount: (d["tool_count"] as? Int) ?? 0
+                )
+            }
+            let rawPlugins = (res["plugins"] as? [[String: Any]]) ?? []
+            self.plugins = rawPlugins.compactMap { d in
+                guard let name = d["name"] as? String else { return nil }
+                return PluginEntryItem(
+                    name: name,
+                    version: (d["version"] as? String) ?? "",
+                    description: (d["description"] as? String) ?? "",
+                    enabled: (d["enabled"] as? Bool) ?? true
+                )
+            }
+            if let active = profiles.first(where: { $0.active }) {
+                activeModelLabel = shortModelLabel(active.model)
+                envModelSummary = "\(active.name) · \(active.model)"
+            } else if let env = res["env_provider"] as? [String: Any],
+                      let model = env["model"] as? String {
+                activeModelLabel = shortModelLabel(model)
+                envModelSummary = model
+            }
+        } catch {
+            // Non-fatal during startup
+        }
+        await refreshProviderRoutes()
+    }
+
+    public func refreshProviderRoutes() async {
+        do {
+            let res = try await client.call("settings.provider_routes", params: [:])
+            let raw = (res["routes"] as? [[String: Any]]) ?? []
+            self.providerRoutes = raw.compactMap { r in
+                guard let id = r["id"] as? String else { return nil }
+                return ProviderRouteOption(
+                    id: id,
+                    displayName: (r["display_name"] as? String) ?? id,
+                    endpoint: (r["endpoint"] as? String) ?? "",
+                    model: (r["model"] as? String) ?? ""
+                )
+            }
+            if let dir = res["config_dir"] as? String, !dir.isEmpty {
+                self.configDir = dir
+            }
+        } catch {
+            // Non-fatal during startup
+        }
+    }
+
+    public static func inferProviderFromEndpoint(_ rawURL: String) -> (routeID: String, name: String, defaultModel: String)? {
+        let trimmed = rawURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let url = URL(string: trimmed), let host = url.host?.lowercased(), !host.isEmpty else {
+            return nil
+        }
+        let known: [(match: String, routeID: String, name: String, model: String)] = [
+            ("integrate.api.nvidia.com", "nvidia-nim", "NVIDIA NIM", "deepseek-ai/deepseek-v4.1-flash"),
+            ("api.openai.com", "openai", "OpenAI", "gpt-4o"),
+            ("api.anthropic.com", "anthropic", "Anthropic", "claude-sonnet-4-6"),
+            ("generativelanguage.googleapis.com", "gemini", "Google Gemini", "gemini-3.8-flash"),
+            ("api.groq.com", "groq", "Groq", "openai/gpt-oss-120b"),
+            ("openrouter.ai", "openrouter", "OpenRouter", "openai/gpt-4o"),
+            ("api.deepseek.com", "deepseek", "DeepSeek", "deepseek-chat"),
+            ("api.mistral.ai", "mistral", "Mistral", "mistral-large-latest"),
+            ("api.x.ai", "xai", "xAI", "grok-3-mini"),
+            ("api.fireworks.ai", "fireworks", "Fireworks", "accounts/fireworks/models/llama-v3p3-70b-instruct"),
+            ("api.together.xyz", "together", "Together", "meta-llama/Llama-3.3-70B-Instruct-Turbo"),
+            ("api.moonshot.cn", "moonshot", "Moonshot", "moonshot-v1-8k"),
+            ("models.inference.ai.azure.com", "github-models", "GitHub Models", "gpt-4o"),
+        ]
+        if let hit = known.first(where: { host.contains($0.match) }) {
+            return (hit.routeID, hit.name, hit.model)
+        }
+        if host == "localhost" || host == "127.0.0.1" {
+            if url.port == 11434 { return ("ollama", "Ollama", "llama3.1:8b") }
+            if url.port == 1234 { return ("lmstudio", "LM Studio", "local-model") }
+            return ("custom", "Local Server", "")
+        }
+        let cleaned = host
+            .replacingOccurrences(of: "api.", with: "")
+            .split(separator: ".")
+            .first
+            .map(String.init) ?? host
+        let titled = cleaned.prefix(1).uppercased() + cleaned.dropFirst()
+        return ("custom", titled, "")
+    }
+
+    public struct ProviderActionError: LocalizedError {
+        public let message: String
+        public var errorDescription: String? { message }
+    }
+
+    public func testProviderDraft(
+        routeID: String,
+        endpoint: String,
+        model: String,
+        apiKey: String,
+        profileID: String?
+    ) async -> Result<[String], ProviderActionError> {
+        do {
+            var params: [String: Any] = [
+                "route_id": routeID,
+                "endpoint": endpoint.trimmingCharacters(in: .whitespacesAndNewlines),
+                "model": model.trimmingCharacters(in: .whitespacesAndNewlines),
+            ]
+            let key = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !key.isEmpty {
+                params["api_key"] = key
+            }
+            if let profileID, !profileID.isEmpty {
+                params["profile_id"] = profileID
+            }
+            let res = try await client.call("settings.test_provider", params: params)
+            let models = (res["models"] as? [String]) ?? []
+            return .success(models)
+        } catch {
+            return .failure(ProviderActionError(message: error.localizedDescription))
+        }
+    }
+
+    public func saveProvider(
+        id: String?,
+        name: String,
+        routeID: String,
+        endpoint: String,
+        model: String,
+        apiKey: String,
+        useEnv: Bool
+    ) async -> Result<Void, ProviderActionError> {
+        do {
+            var params: [String: Any] = [
+                "name": name.trimmingCharacters(in: .whitespacesAndNewlines),
+                "route_id": routeID,
+                "endpoint": endpoint.trimmingCharacters(in: .whitespacesAndNewlines),
+                "model": model.trimmingCharacters(in: .whitespacesAndNewlines),
+                "use_env": useEnv,
+                "session_id": activeSession?.id ?? "",
+            ]
+            if let id, !id.isEmpty {
+                params["id"] = id
+            }
+            let key = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !key.isEmpty {
+                params["api_key"] = key
+            }
+            let res = try await client.call("settings.save_provider", params: params)
+            await refreshSettings()
+            await refreshModelCatalog(live: false)
+            await refreshComputerUse()
+            if let liveCount = res["live_count"] as? Int {
+                showToast("Saved \(name) · \(liveCount) live model\(liveCount == 1 ? "" : "s")")
+            } else if let liveError = res["live_error"] as? String, !liveError.isEmpty {
+                showToast("Saved \(name) — couldn't refresh models")
+            } else {
+                showToast("Saved \(name)")
+            }
+            return .success(())
+        } catch {
+            return .failure(ProviderActionError(message: error.localizedDescription))
+        }
+    }
+
+    public func deleteProvider(_ profile: ProviderAccountItem) async {
+        do {
+            _ = try await client.call("settings.delete_provider", params: [
+                "profile_id": profile.id,
+                "session_id": activeSession?.id ?? "",
+            ])
+            await refreshSettings()
+            await refreshModelCatalog(live: false)
+            await refreshComputerUse()
+            showToast("Removed \(profile.name)")
+        } catch {
+            lastErrorMessage = error.localizedDescription
+        }
+    }
+
+    public func revealConfigDir() {
+        let dir = configDir.isEmpty ? (NSHomeDirectory() + "/.soteria") : configDir
+        NSWorkspace.shared.open(URL(fileURLWithPath: dir))
+    }
+
+    public func refreshUsage(days: Int? = nil) async {
+        isLoadingUsage = true
+        defer { isLoadingUsage = false }
+        do {
+            var params: [String: Any] = [:]
+            if let days {
+                params["days"] = days
+            }
+            let res = try await client.call("settings.usage", params: params)
+            self.usageSummary = UsageSummaryModel.decode(res)
+        } catch {
+            lastErrorMessage = error.localizedDescription
+        }
+    }
+
+    public func refreshComputerUse() async {
+        isLoadingComputerUse = true
+        defer { isLoadingComputerUse = false }
+        do {
+            let res = try await client.call("computer_use.get", params: [
+                "session_id": activeSession?.id ?? "",
+            ])
+            self.computerUseSnapshot = ComputerUseSnapshotModel.decode(res)
+        } catch {
+            // Non-fatal during startup
+        }
+    }
+
+    @discardableResult
+    public func saveComputerUseConfig(_ config: ComputerUseConfigModel) async -> Bool {
+        do {
+            let res = try await client.call("computer_use.save", params: [
+                "session_id": activeSession?.id ?? "",
+                "config": config.encode(),
+            ])
+            self.computerUseSnapshot = ComputerUseSnapshotModel.decode(res)
+            showToast("Saved Computer Use setup")
+            return true
+        } catch {
+            lastErrorMessage = error.localizedDescription
+            showToast("Couldn't save Computer Use setup")
+            return false
+        }
+    }
+
+    @discardableResult
+    public func qualifyComputerUseConfig(_ config: ComputerUseConfigModel) async -> Bool {
+        isQualifyingComputerUse = true
+        defer { isQualifyingComputerUse = false }
+        do {
+            let res = try await client.call("computer_use.qualify", params: [
+                "session_id": activeSession?.id ?? "",
+                "config": config.encode(),
+            ])
+            let decoded = ComputerUseSnapshotModel.decode(res)
+            self.computerUseSnapshot = decoded
+            let statusLabel = decoded.config.qualification?.status.uppercased() ?? "CHECKED"
+            showToast("Calibration complete · \(statusLabel)")
+            return true
+        } catch {
+            lastErrorMessage = error.localizedDescription
+            showToast("Calibration failed")
+            return false
+        }
+    }
+
+    public func resetComputerUseConfig() async {
+        do {
+            let res = try await client.call("computer_use.reset", params: [
+                "session_id": activeSession?.id ?? "",
+            ])
+            self.computerUseSnapshot = ComputerUseSnapshotModel.decode(res)
+            showToast("Reset Computer Use to follow active chat model")
+        } catch {
+            lastErrorMessage = error.localizedDescription
+        }
+    }
+
+    public func refreshApps() async {
+        runningApps = await overlay.fetchControllableApps()
+    }
+
+    public func selectSession(
+        _ id: String,
+        preserveError: Bool = false,
+        syncPermissionMode: Bool = false
+    ) async {
+        let previousSessionID = activeSession?.id
+        do {
+            let res = try await client.call("session.messages", params: ["session_id": id])
+            guard let sessDict = res["session"] as? [String: Any],
+                  let item = decodeSessionItem(sessDict) else { return }
+            deletedSessionIDs.remove(id)
+            self.activeSession = item
+            self.activeBranch = res["branch"] as? String
+            if syncPermissionMode, let rawMode = res["permission_mode"] as? String {
+                self.permissionMode = PermissionModeOption.fromWire(rawMode)
+            }
+            if let ws = item.workspaceRoot {
+                expandedProjectRoots.insert(ws)
+            }
+            let rawMsgs = (res["messages"] as? [[String: Any]]) ?? []
+            if let live = sessionStreams[id], live.isStreaming {
+                let decoded = Self.decodeMessageHistory(rawMsgs)
+                self.messages = live.snapshotMessages.count >= decoded.count ? live.snapshotMessages : decoded
+                self.lastErrorMessage = live.lastErrorMessage
+            } else {
+                self.messages = Self.decodeMessageHistory(rawMsgs)
+                if !preserveError || self.messages.last?.errorBanner != nil {
+                    self.lastErrorMessage = nil
+                }
+            }
+            syncActiveSessionLiveState()
+            if previousSessionID != id {
+                Task { await self.refreshModelCatalog(live: false) }
+            }
+            if item.workspaceRoot != nil {
+                Task { await self.refreshWorkspaceDiff() }
+            } else {
+                self.workspaceDiff = nil
+                self.showChangesDrawer = false
+            }
+        } catch {
+            lastErrorMessage = error.localizedDescription
+        }
+    }
+
+    public func createProjectChatViaFolderPicker() async {
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.allowsMultipleSelection = false
+        panel.prompt = "Open Project"
+        panel.message = "Choose a project folder for Soteria"
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        await createSession(workspaceRoot: url.path)
+    }
+
+    public func createStandaloneChat() async {
+        // Always allow opening a clean New Chat view even while another chat streams in the background.
+        // The session is saved in SQLite and named from the prompt when the first message is sent.
+        let hadActive = activeSession != nil
+        activeSession = nil
+        activeBranch = nil
+        messages = []
+        lastErrorMessage = nil
+        workspaceDiff = nil
+        showChangesDrawer = false
+        syncActiveSessionLiveState()
+        if hadActive {
+            Task { await self.refreshModelCatalog(live: false) }
+        }
+    }
+
+    public func createSession(workspaceRoot: String?) async {
+        guard let workspaceRoot else {
+            await createStandaloneChat()
+            return
+        }
+        if activeSession?.workspaceRoot == workspaceRoot && messages.isEmpty && !isStreaming {
+            lastErrorMessage = nil
+            return
+        }
+        do {
+            let params: [String: Any] = [
+                "workspace_root": workspaceRoot,
+                "trust_accept": true,
+                "permission_mode": permissionMode.rawValue,
+            ]
+            let res = try await client.call("session.create", params: params)
+            await refreshSidebar()
+            if let sid = res["session_id"] as? String {
+                await selectSession(sid)
+            }
+        } catch {
+            lastErrorMessage = error.localizedDescription
+        }
+    }
+
+    private func persistStandaloneSessionForSend() async -> String? {
+        do {
+            let res = try await client.call("session.create", params: [
+                "permission_mode": permissionMode.rawValue,
+            ])
+            if let sid = res["session_id"] as? String {
+                await selectSession(sid)
+                return sid
+            }
+            return nil
+        } catch {
+            lastErrorMessage = error.localizedDescription
+            return nil
+        }
+    }
+
+    public static func provisionalTitle(for prompt: String) -> String {
+        let firstLine = prompt.split(whereSeparator: { $0.isNewline }).first.map(String.init) ?? prompt
+        let trimmed = firstLine.trimmingCharacters(in: .whitespacesAndNewlines)
+        return String(trimmed.prefix(48))
+    }
+
+    public func toggleComposerPopover(_ kind: ComposerPopoverKind) {
+        if activeComposerPopover == kind {
+            activeComposerPopover = nil
+            if showModelPicker { showModelPicker = false }
+        } else {
+            activeComposerPopover = kind
+            let wantsModel = (kind == .modelEffort)
+            if showModelPicker != wantsModel {
+                showModelPicker = wantsModel
+            }
+        }
+    }
+
+    public func dismissComposerPopovers() {
+        activeComposerPopover = nil
+        if showModelPicker {
+            showModelPicker = false
+        }
+    }
+
+    public func attachFilesOrFoldersToDraft() {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = true
+        panel.prompt = "Attach"
+        panel.message = "Select files or folders to reference in your prompt"
+        guard panel.runModal() == .OK, !panel.urls.isEmpty else { return }
+
+        let wsRoot = activeSession?.workspaceRoot
+        let tokens: [String] = panel.urls.map { url in
+            var display = url.path
+            if let ws = wsRoot, !ws.isEmpty {
+                let prefix = ws.hasSuffix("/") ? ws : (ws + "/")
+                if display.hasPrefix(prefix) {
+                    display = String(display.dropFirst(prefix.count))
+                }
+            }
+            return display.contains(" ") ? "@\"\(display)\"" : "@\(display)"
+        }
+        let joined = tokens.joined(separator: " ")
+        if draftPrompt.isEmpty || draftPrompt.hasSuffix(" ") || draftPrompt.hasSuffix("\n") {
+            draftPrompt += joined + " "
+        } else {
+            draftPrompt += " " + joined + " "
+        }
+    }
+
+    public func selectProjectForCurrentContext(_ root: String?) async {
+        dismissComposerPopovers()
+        if let root, !root.isEmpty {
+            if let cur = activeSession {
+                if cur.workspaceRoot == root { return }
+                await moveSession(cur, toFolder: root)
+            } else {
+                await createSession(workspaceRoot: root)
+            }
+        } else {
+            if let cur = activeSession, !cur.isStandalone {
+                await detachSessionFromProject(cur)
+            }
+        }
+    }
+
+    public func chooseNewProjectFolderForCurrentContext() async {
+        dismissComposerPopovers()
+        if let cur = activeSession, !messages.isEmpty {
+            await attachSessionToProject(cur)
+        } else {
+            await createProjectChatViaFolderPicker()
+        }
+    }
+
+    public func attachFolderToCurrentChat() async {
+        guard let sid = activeSession?.id else { return }
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.prompt = "Add to Project"
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        do {
+            _ = try await client.call("session.attach_workspace", params: [
+                "session_id": sid,
+                "workspace_root": url.path,
+            ])
+            await refreshSidebar()
+            await selectSession(sid)
+        } catch {
+            lastErrorMessage = error.localizedDescription
+        }
+    }
+
+    public func openSettings(tab: SettingsTab = .general) {
+        settingsInitialTab = tab
+        showSettings = true
+    }
+
+    public static let builtInUISlashCommands: [SlashCommandItem] = [
+        SlashCommandItem(slash: "/wingman", arguments: "", label: "Launch Wingman — live second cursor & voice coworker (⌃Space)", category: "System", aliases: ["/copilot", "/float"], isLocalUI: true),
+        SlashCommandItem(slash: "/model", arguments: "", label: "Open the searchable grouped model picker", category: "Providers", isLocalUI: true),
+        SlashCommandItem(slash: "/computer-use", arguments: "", label: "Configure Wingman & optional vision/grounding models", category: "System", isLocalUI: true),
+        SlashCommandItem(slash: "/export", arguments: "[md|json|jsonl]", label: "Export this conversation as Markdown or JSON", category: "Sessions", isLocalUI: false),
+        SlashCommandItem(slash: "/diff", arguments: "", label: "Toggle the Code changes sidebar", category: "Workspace", aliases: ["/changes"], isLocalUI: true),
+        SlashCommandItem(slash: "/runtime", arguments: "", label: "Inspect permissions, capabilities, and readiness", category: "System", isLocalUI: true),
+        SlashCommandItem(slash: "/status", arguments: "", label: "Show session status summary", category: "Sessions", isLocalUI: false),
+        SlashCommandItem(slash: "/doctor", arguments: "", label: "Run workspace and runtime diagnostics", category: "System", isLocalUI: false),
+        SlashCommandItem(slash: "/new", arguments: "", label: "Start a new chat", category: "Sessions", isLocalUI: true),
+        SlashCommandItem(slash: "/clear", arguments: "", label: "Clear messages from the current view", category: "Sessions", isLocalUI: true),
+        SlashCommandItem(slash: "/plugins", arguments: "", label: "Open connected plugins and tools", category: "Extensions", isLocalUI: true),
+        SlashCommandItem(slash: "/mcp", arguments: "[list]", label: "List configured MCP servers", category: "Extensions", isLocalUI: false),
+        SlashCommandItem(slash: "/settings", arguments: "", label: "Open Settings", category: "System", aliases: ["/config"], isLocalUI: true),
+    ]
+
+    public func refreshSlashCommands() async {
+        do {
+            let res = try await client.call("command.list", params: [:])
+            let raw = (res["commands"] as? [[String: Any]]) ?? []
+            var seen = Set<String>()
+            var merged: [SlashCommandItem] = []
+
+            for item in Self.builtInUISlashCommands where item.isLocalUI {
+                if seen.insert(item.slash).inserted {
+                    merged.append(item)
+                }
+            }
+            for c in raw {
+                // Only surface chat-level commands in the desktop app slash menu;
+                // setup/admin/CLI commands live in Settings, composer controls, or context menus.
+                guard (c["gui_visible"] as? Bool) == true else { continue }
+                guard let slash = c["slash"] as? String, !slash.isEmpty else { continue }
+                guard seen.insert(slash).inserted else { continue }
+                let args = (c["arguments"] as? String) ?? ""
+                let label = (c["label"] as? String) ?? ""
+                let category = (c["category"] as? String) ?? "Commands"
+                let aliases = (c["aliases"] as? [String]) ?? []
+                merged.append(SlashCommandItem(
+                    slash: slash,
+                    arguments: args,
+                    label: label,
+                    category: category,
+                    aliases: aliases,
+                    isLocalUI: false
+                ))
+            }
+            self.slashCommands = merged
+        } catch {
+            // Keep built-in UI slash commands available
+        }
+    }
+
+    public static func filterSlashCommands(_ commands: [SlashCommandItem], for input: String) -> [SlashCommandItem] {
+        guard input.hasPrefix("/") else { return [] }
+        let afterSlash = input.dropFirst()
+        // Hide autocomplete once user starts typing arguments after whitespace
+        if afterSlash.contains(where: { $0.isWhitespace }) {
+            return []
+        }
+        let q = input.lowercased()
+        let qBare = String(afterSlash).lowercased()
+        if qBare.isEmpty {
+            let priority = ["/model", "/wingman", "/export", "/diff", "/runtime", "/status", "/doctor", "/new", "/plugins", "/mcp", "/settings"]
+            let prioritized = priority.compactMap { target in commands.first(where: { $0.slash == target }) }
+            let rest = commands.filter { !priority.contains($0.slash) }
+            return Array((prioritized + rest).prefix(10))
+        }
+        let exactOrPrefix = commands.filter { cmd in
+            cmd.slash.lowercased().hasPrefix(q)
+                || cmd.aliases.contains { $0.lowercased().hasPrefix(q) }
+        }
+        let containsMatch = commands.filter { cmd in
+            !exactOrPrefix.contains(cmd)
+                && (cmd.slash.lowercased().contains(qBare)
+                    || cmd.label.lowercased().contains(qBare)
+                    || cmd.aliases.contains { $0.lowercased().contains(qBare) })
+        }
+        return Array((exactOrPrefix + containsMatch).prefix(8))
+    }
+
+    public func shouldAutoRefreshModels(now: Date = Date()) -> Bool {
+        if modelGroups.isEmpty { return true }
+        if modelGroups.contains(where: { !$0.liveLoaded && ($0.error?.isEmpty ?? true) }) {
+            return true
+        }
+        guard let last = lastLiveModelRefreshAt else { return true }
+        return now.timeIntervalSince(last) > 300
+    }
+
+    public func refreshModelCatalog(live: Bool) async {
+        if live {
+            isRefreshingModels = true
+        }
+        defer {
+            if live {
+                isRefreshingModels = false
+                lastLiveModelRefreshAt = Date()
+            }
+        }
+        do {
+            let res = try await client.call("models.catalog", params: [
+                "session_id": activeSession?.id ?? "",
+                "refresh_live": live,
+            ])
+            let rawGroups = (res["groups"] as? [[String: Any]]) ?? []
+            let decoded = Self.decodeModelCatalogGroups(rawGroups)
+            self.modelGroups = decoded
+            let activeGroup = decoded.first(where: { $0.isActiveProfile })
+            if let activeGroup {
+                activeModelLabel = shortModelLabel(activeGroup.activeModel)
+                envModelSummary = "\(activeGroup.name) · \(activeGroup.activeModel)"
+            }
+            let activeItemEfforts = activeGroup?.models.first(where: { $0.active })?.supportedEfforts
+            let topEfforts = (res["active_supported_efforts"] as? [String]) ?? activeItemEfforts ?? []
+            syncEffortState(efforts: topEfforts, preferredEffort: res["active_effort"] as? String)
+        } catch {
+            // Non-fatal during startup
+        }
+    }
+
+    nonisolated public static func isOffEffort(_ effort: String) -> Bool {
+        let lower = effort.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return lower == "off" || lower == "none" || lower == "disabled"
+    }
+
+    nonisolated public static func defaultMiddleEffort(for efforts: [String]) -> String? {
+        let normalized = efforts
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+            .filter { !$0.isEmpty }
+        guard !normalized.isEmpty else { return nil }
+        return normalized[normalized.count / 2]
+    }
+
+    nonisolated public static func formatEffortLabel(_ effort: String) -> String {
+        let lower = effort.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        switch lower {
+        case "off", "none", "disabled": return "Off"
+        case "minimal": return "Minimal"
+        case "low": return "Low"
+        case "medium": return "Medium"
+        case "high": return "High"
+        case "xhigh", "extra_high", "extra-high": return "X-High"
+        case "max": return "Max"
+        case "ultra": return "Ultra"
+        default: return lower.isEmpty ? "Medium" : lower.capitalized
+        }
+    }
+
+    public func syncEffortState(efforts: [String], preferredEffort: String?) {
+        let normalized = efforts.map { $0.lowercased() }
+        activeSupportedEfforts = normalized
+        guard !normalized.isEmpty else { return }
+        let savedEffort = defaults.string(forKey: "soteria.reasoningEffort")?.lowercased()
+        if let pref = preferredEffort?.lowercased(),
+           pref != "default",
+           normalized.contains(pref) {
+            activeEffort = pref
+        } else if normalized.contains(activeEffort.lowercased()) {
+            activeEffort = activeEffort.lowercased()
+        } else if let saved = savedEffort, normalized.contains(saved) {
+            activeEffort = saved
+        } else if let middle = Self.defaultMiddleEffort(for: normalized) {
+            activeEffort = middle
+        }
+    }
+
+    public func setReasoningEffort(_ effort: String) async {
+        let target = effort.lowercased()
+        guard activeSupportedEfforts.contains(target) else { return }
+        activeEffort = target
+        do {
+            _ = try await client.call("models.set_effort", params: [
+                "effort": target,
+                "session_id": activeSession?.id ?? "",
+            ])
+        } catch {
+            // Non-fatal; next turn submit also transmits reasoning_effort
+        }
+    }
+
+    public func setPermissionMode(_ mode: PermissionModeOption) async {
+        permissionMode = mode
+        do {
+            _ = try await client.call("session.set_permission_mode", params: [
+                "session_id": activeSession?.id ?? "",
+                "mode": mode.rawValue,
+            ])
+        } catch {
+            lastErrorMessage = error.localizedDescription
+        }
+    }
+
+    public static func decodeModelCatalogGroups(_ rawGroups: [[String: Any]]) -> [ModelCatalogGroup] {
+        rawGroups.compactMap { g in
+            guard let profileID = g["profile_id"] as? String,
+                  let name = g["name"] as? String,
+                  let provider = g["provider"] as? String,
+                  let endpoint = g["endpoint"] as? String else { return nil }
+            let host = (g["host"] as? String) ?? (URL(string: endpoint)?.host ?? endpoint)
+            let activeModel = (g["active_model"] as? String) ?? ""
+            let rawModels = (g["models"] as? [[String: Any]]) ?? []
+            let models: [ModelCatalogItem] = rawModels.compactMap { m in
+                guard let id = m["id"] as? String else { return nil }
+                return ModelCatalogItem(
+                    id: id,
+                    label: (m["label"] as? String) ?? id,
+                    vision: (m["vision"] as? Bool) ?? false,
+                    reasoning: (m["reasoning"] as? Bool) ?? false,
+                    tools: (m["tools"] as? Bool) ?? true,
+                    active: (m["active"] as? Bool) ?? (id == activeModel),
+                    unavailable: (m["unavailable"] as? Bool) ?? false,
+                    retired: (m["retired"] as? Bool) ?? false,
+                    supportedEfforts: (m["supported_efforts"] as? [String]) ?? []
+                )
+            }
+            return ModelCatalogGroup(
+                profileID: profileID,
+                name: name,
+                provider: provider,
+                endpoint: endpoint,
+                host: host,
+                isActiveProfile: (g["is_active_profile"] as? Bool) ?? false,
+                activeModel: activeModel,
+                liveLoaded: (g["live_loaded"] as? Bool) ?? false,
+                error: g["error"] as? String,
+                models: models
+            )
+        }
+    }
+
+    public func selectModel(profileID: String, model: String) async {
+        do {
+            let res = try await client.call("models.select", params: [
+                "profile_id": profileID,
+                "model": model,
+                "session_id": activeSession?.id ?? "",
+            ])
+            if let chosen = res["model"] as? String {
+                activeModelLabel = shortModelLabel(chosen)
+            }
+            if let efforts = res["supported_efforts"] as? [String] {
+                syncEffortState(efforts: efforts, preferredEffort: res["effort"] as? String)
+            }
+            lastErrorMessage = nil
+            await refreshSettings()
+            await refreshModelCatalog(live: false)
+            await refreshComputerUse()
+        } catch {
+            lastErrorMessage = error.localizedDescription
+        }
+    }
+
+    /// Switches model from the two-level popover without closing it, immediately defaulting
+    /// reasoning effort to the middle tier (upper-middle for even tier counts).
+    public func selectModelFromPicker(profileID: String, model: ModelCatalogItem) async {
+        let optimisticEfforts = model.supportedEfforts.map { $0.lowercased() }
+        let optimisticDefault = Self.defaultMiddleEffort(for: optimisticEfforts)
+
+        // Update UI and slider immediately without waiting on IPC round-trip
+        activeModelLabel = shortModelLabel(model.id)
+        activeSupportedEfforts = optimisticEfforts
+        if let optimisticDefault {
+            activeEffort = optimisticDefault
+        }
+        modelGroups = modelGroups.map { group in
+            let isTargetGroup = group.profileID == profileID
+            let updatedModels = group.models.map { item in
+                ModelCatalogItem(
+                    id: item.id,
+                    label: item.label,
+                    vision: item.vision,
+                    reasoning: item.reasoning,
+                    tools: item.tools,
+                    active: isTargetGroup && item.id == model.id,
+                    unavailable: item.unavailable,
+                    retired: item.retired,
+                    supportedEfforts: item.supportedEfforts
+                )
+            }
+            return ModelCatalogGroup(
+                profileID: group.profileID,
+                name: group.name,
+                provider: group.provider,
+                endpoint: group.endpoint,
+                host: group.host,
+                isActiveProfile: isTargetGroup,
+                activeModel: isTargetGroup ? model.id : group.activeModel,
+                liveLoaded: group.liveLoaded,
+                error: group.error,
+                models: updatedModels
+            )
+        }
+
+        do {
+            let res = try await client.call("models.select", params: [
+                "profile_id": profileID,
+                "model": model.id,
+                "session_id": activeSession?.id ?? "",
+            ])
+            if let chosen = res["model"] as? String {
+                activeModelLabel = shortModelLabel(chosen)
+            }
+            let serverEfforts = ((res["supported_efforts"] as? [String]) ?? optimisticEfforts)
+                .map { $0.lowercased() }
+            let defaultMiddle = Self.defaultMiddleEffort(for: serverEfforts)
+            activeSupportedEfforts = serverEfforts
+            if let defaultMiddle {
+                activeEffort = defaultMiddle
+                _ = try? await client.call("models.set_effort", params: [
+                    "effort": defaultMiddle,
+                    "session_id": activeSession?.id ?? "",
+                ])
+            }
+            lastErrorMessage = nil
+            await refreshSettings()
+            await refreshModelCatalog(live: false)
+            await refreshComputerUse()
+            if let defaultMiddle, activeSupportedEfforts.contains(defaultMiddle) {
+                activeEffort = defaultMiddle
+            }
+        } catch {
+            lastErrorMessage = error.localizedDescription
+        }
+    }
+
+    public func switchToSuggestedModel(_ modelID: String) async {
+        let lower = modelID.lowercased()
+        let targetProfileID =
+            modelGroups.first(where: { group in
+                group.isActiveProfile && group.models.contains(where: { $0.id.lowercased() == lower })
+            })?.profileID
+            ?? modelGroups.first(where: { group in
+                group.models.contains(where: { $0.id.lowercased() == lower })
+            })?.profileID
+            ?? modelGroups.first(where: { $0.isActiveProfile })?.profileID
+            ?? profiles.first(where: { $0.active })?.id
+            ?? profiles.first?.id
+        guard let targetProfileID else {
+            showModelPicker = true
+            return
+        }
+        await selectModel(profileID: targetProfileID, model: modelID)
+    }
+
+    public func executeSlashCommand(_ rawInput: String) async {
+        let trimmed = rawInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.hasPrefix("/") else { return }
+        draftPrompt = ""
+        lastErrorMessage = nil
+
+        let parts = trimmed.split(maxSplits: 1, whereSeparator: { $0.isWhitespace })
+        let name = String(parts.first ?? "").lowercased()
+        let args = parts.count > 1 ? String(parts[1]).trimmingCharacters(in: .whitespaces) : ""
+
+        // App-native UI commands handled immediately without touching the LLM
+        switch name {
+        case "/wingman", "/copilot", "/float":
+            enterWingman()
+            return
+        case "/model":
+            if args.isEmpty {
+                showModelPicker = true
+                return
+            }
+        case "/diff", "/changes":
+            if activeSession?.workspaceRoot != nil {
+                showChangesDrawer.toggle()
+                if showChangesDrawer { await refreshWorkspaceDiff() }
+            } else {
+                messages.append(ChatMessage(
+                    id: UUID().uuidString,
+                    role: "assistant",
+                    content: "Open or attach a project folder to inspect git changes.",
+                    toolSteps: [],
+                    errorBanner: nil
+                ))
+            }
+            return
+        case "/runtime":
+            showRuntimeStatusSheet = true
+            return
+        case "/settings", "/config":
+            openSettings(tab: .general)
+            return
+        case "/computer-use":
+            if args.isEmpty || args.lowercased() == "setup" {
+                openSettings(tab: .computerUse)
+                return
+            }
+        case "/plugins":
+            openSettings(tab: .plugins)
+            return
+        case "/new":
+            await createStandaloneChat()
+            return
+        case "/clear":
+            if let sid = activeSession?.id {
+                sessionStreams.removeValue(forKey: sid)
+            }
+            messages.removeAll()
+            syncActiveSessionLiveState()
+            return
+        case "/commands", "/help":
+            let lines = slashCommands.map { cmd in
+                let argPart = cmd.arguments.isEmpty ? "" : " \(cmd.arguments)"
+                return "- `\(cmd.slash)\(argPart)` — \(cmd.label)"
+            }.joined(separator: "\n")
+            messages.append(ChatMessage(
+                id: UUID().uuidString,
+                role: "assistant",
+                content: "### Slash commands\n\n\(lines)",
+                toolSteps: [],
+                errorBanner: nil
+            ))
+            return
+        default:
+            break
+        }
+
+        // Daemon-backed metadata-only commands (/export, /status, /doctor, /context, /cost, /version, /rename, ...)
+        messages.append(ChatMessage(
+            id: UUID().uuidString,
+            role: "user",
+            content: trimmed,
+            toolSteps: [],
+            errorBanner: nil
+        ))
+        do {
+            let res = try await client.call("command.execute", params: [
+                "session_id": activeSession?.id ?? "",
+                "input": trimmed,
+            ])
+            let output = (res["output"] as? String) ?? "Done."
+            var exportAtt: ExportAttachment?
+            if let expContent = res["export_content"] as? String {
+                exportAtt = ExportAttachment(
+                    filename: (res["export_filename"] as? String) ?? "soteria-export.md",
+                    format: (res["export_format"] as? String) ?? "md",
+                    content: expContent
+                )
+            }
+            messages.append(ChatMessage(
+                id: UUID().uuidString,
+                role: "assistant",
+                content: exportAtt == nil ? output : "**Export ready**\n\n\(output)",
+                toolSteps: [],
+                exportAttachment: exportAtt,
+                errorBanner: nil
+            ))
+            if (res["refresh_sidebar"] as? Bool) == true {
+                await refreshSidebar()
+                if let sid = activeSession?.id {
+                    await selectSession(sid)
+                }
+            }
+        } catch {
+            lastErrorMessage = error.localizedDescription
+        }
+    }
+
+    public func saveExportToFile(_ attachment: ExportAttachment) {
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = attachment.filename
+        panel.canCreateDirectories = true
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        do {
+            try attachment.content.write(to: url, atomically: true, encoding: .utf8)
+            interactionFeedback = "Saved \(url.lastPathComponent)"
+        } catch {
+            lastErrorMessage = error.localizedDescription
+        }
+    }
+
+    public static func displayFolderName(root: String, fallback: String) -> String {
+        let home = NSHomeDirectory()
+        if root == home || root == home + "/" {
+            return "~"
+        }
+        return fallback
+    }
+
+    public static func relativeTimestamp(for iso: String, now: Date = Date()) -> String {
+        let trimmed = iso.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        var date = formatter.date(from: trimmed)
+        if date == nil {
+            formatter.formatOptions = [.withInternetDateTime]
+            date = formatter.date(from: trimmed)
+        }
+        if date == nil {
+            let sqlFmt = DateFormatter()
+            sqlFmt.locale = Locale(identifier: "en_US_POSIX")
+            sqlFmt.timeZone = TimeZone(secondsFromGMT: 0)
+            sqlFmt.dateFormat = "yyyy-MM-dd HH:mm:ss"
+            date = sqlFmt.date(from: trimmed)
+        }
+        guard let parsed = date else { return "" }
+        let secs = max(0, Int(now.timeIntervalSince(parsed)))
+        if secs < 60 { return "now" }
+        let mins = secs / 60
+        if mins < 60 { return "\(mins)m" }
+        let hours = mins / 60
+        if hours < 24 { return "\(hours)h" }
+        let days = hours / 24
+        if days < 30 { return "\(days)d" }
+        let months = days / 30
+        return "\(months)mo"
+    }
+
+    public func beginRename(_ session: SessionItem) {
+        renameDraft = session.title
+        renameTargetSession = session
+    }
+
+    public func commitRename() async {
+        guard let target = renameTargetSession else { return }
+        let clean = renameDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        renameTargetSession = nil
+        guard !clean.isEmpty else { return }
+        do {
+            _ = try await client.call("session.rename", params: [
+                "session_id": target.id,
+                "title": clean,
+            ])
+            applyTitleLocally(sessionID: target.id, title: clean)
+            await refreshSidebar()
+        } catch {
+            lastErrorMessage = error.localizedDescription
+        }
+    }
+
+    public func attachSessionToProject(_ session: SessionItem) async {
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.prompt = "Add to Project"
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        await moveSession(session, toFolder: url.path)
+    }
+
+    public func moveSession(_ session: SessionItem, toFolder root: String) async {
+        do {
+            _ = try await client.call("session.attach_workspace", params: [
+                "session_id": session.id,
+                "workspace_root": root,
+            ])
+            expandedProjectRoots.insert(root)
+            await refreshSidebar()
+            if activeSession?.id == session.id {
+                await selectSession(session.id)
+            }
+        } catch {
+            lastErrorMessage = error.localizedDescription
+        }
+    }
+
+    public func detachSessionFromProject(_ session: SessionItem) async {
+        do {
+            _ = try await client.call("session.detach_workspace", params: [
+                "session_id": session.id,
+            ])
+            await refreshSidebar()
+            if activeSession?.id == session.id {
+                await selectSession(session.id)
+            }
+        } catch {
+            lastErrorMessage = error.localizedDescription
+        }
+    }
+
+    public func deleteSession(_ session: SessionItem) async {
+        deleteTargetSession = nil
+        deletedSessionIDs.insert(session.id)
+        sessionStreams.removeValue(forKey: session.id)
+        if sessionStreams.isEmpty {
+            overlay.hideTransientOverlays(clearScreenAnnotations: true)
+        }
+        do {
+            _ = try await client.call("session.delete", params: [
+                "session_id": session.id,
+            ])
+            let wasActive = (activeSession?.id == session.id)
+            await refreshSidebar()
+            if wasActive {
+                activeSession = nil
+                messages = []
+                workspaceDiff = nil
+                showChangesDrawer = false
+                syncActiveSessionLiveState()
+                if let next = standaloneChats.first ?? projects.first?.sessions.first {
+                    await selectSession(next.id)
+                }
+            } else {
+                syncActiveSessionLiveState()
+            }
+        } catch {
+            deletedSessionIDs.remove(session.id)
+            lastErrorMessage = error.localizedDescription
+        }
+    }
+
+    public func exportSession(_ session: SessionItem) async {
+        do {
+            let res = try await client.call("command.execute", params: [
+                "session_id": session.id,
+                "input": "/export",
+            ])
+            if let content = res["export_content"] as? String {
+                let attachment = ExportAttachment(
+                    filename: (res["export_filename"] as? String) ?? "soteria-export.md",
+                    format: (res["export_format"] as? String) ?? "md",
+                    content: content
+                )
+                saveExportToFile(attachment)
+            }
+        } catch {
+            lastErrorMessage = error.localizedDescription
+        }
+    }
+
+    public func revealInFinder(_ path: String) {
+        NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)])
+    }
+
+    // MARK: - Standalone Wingman On-Screen Coworker (Zero Chat Sessions, Deletable Work Records)
+
+    private var hiddenMainWindowsForWingman: [NSWindow] = []
+
+    /// True ONLY for primary titled application windows — never for NSPanel, MenuBarExtra status windows,
+    /// SwiftUI popovers, tooltips, or internal compositor proxy windows.
+    private func isPrimaryAppWindow(_ win: NSWindow) -> Bool {
+        !overlay.isOverlayWindow(win)
+            && !(win is NSPanel)
+            && win.canBecomeMain
+            && win.styleMask.contains(.titled)
+            && win.level == .normal
+    }
+
+    public func toggleWingman() {
+        if isWingmanActive {
+            exitWingman(expandMainWindow: true)
+        } else {
+            enterWingman()
+        }
+    }
+
+    public func enterWingman(hideMainWindow: Bool = true, presentPanel: Bool = true) {
+        showSettings = false
+        showCommandPalette = false
+        showRuntimeStatusSheet = false
+        dismissComposerPopovers()
+
+        let freshFlowID = UUID().uuidString
+        activeWingmanFlowID = freshFlowID
+        sessionStreams.removeValue(forKey: Self.wingmanSessionID)
+
+        isWingmanActive = true
+        isWingmanStreaming = false
+        wingmanStreamingReply = ""
+        wingmanDraftPrompt = ""
+        wingmanLiveTools = []
+        wingmanPendingApproval = nil
+        wingmanErrorMessage = nil
+        activeWingmanInstruction = ""
+        activeWingmanStartedAt = nil
+        activeWingmanActions = []
+        activeWingmanAppsUsed = []
+        activeWingmanTargetRect = nil
+        wingmanCompactOrbMode = wingmanContinuousVoice
+        presentWingmanOverlaysOnScreen = presentPanel
+        isOverlayPaused = false
+        wingmanReplyDismissed = true
+        wingmanStatusLine = "Ready"
+        preferBackgroundControl = true
+        privacy.refresh()
+        if !privacy.screenRecordingGranted || !privacy.accessibilityGranted {
+            privacy.startPolling()
+        }
+
+        // Upgrade out of Read-only automatically so Wingman actions are never blocked by default ReadOnly mode.
+        if permissionMode == .readOnly {
+            permissionMode = .allowBasic
+            Task { await setPermissionMode(.allowBasic) }
+        }
+
+        // Reset backend ephemeral flow context immediately so prior sessions never bleed into a new Wingman session.
+        Task {
+            _ = try? await client.call("wingman.start", params: ["flow_id": freshFlowID])
+        }
+
+        // Zero screen perimeter border glow and zero parked idle cursor on entry.
+        overlay.beginWingmanSession(flowID: freshFlowID)
+        overlay.isScreenAuraPaused = false
+        overlay.isScreenAuraWorking = false
+        overlay.showActiveScreenAura = false
+        overlay.deactivatePersistentSecondCursor()
+        overlay.dismissOnScreenReply()
+
+        if presentPanel {
+            screenStream.shieldSensitiveWindows = wingmanPrivacyShieldEnabled
+            screenStream.startStreaming()
+            let hud = WingmanHUDView(
+                privacy: privacy,
+                overlay: overlay,
+                screenStream: screenStream
+            )
+            .environmentObject(self)
+            .preferredColorScheme(appearance.colorScheme)
+            overlay.showWingmanPanel(rootView: hud, focusInput: !wingmanCompactOrbMode)
+            syncWingmanCornerControls()
+            if wingmanContinuousVoice && !isDictating {
+                startWingmanVoice(collapseToCompactOrb: true)
+            }
+        }
+
+        if hideMainWindow {
+            hiddenMainWindowsForWingman = NSApp.windows.filter { isPrimaryAppWindow($0) && $0.isVisible }
+            for win in hiddenMainWindowsForWingman {
+                win.orderOut(nil)
+            }
+        }
+    }
+
+    public func exitWingman(expandMainWindow: Bool = true) {
+        let closingFlowID = activeWingmanFlowID
+        activeWingmanFlowID = ""
+        sessionStreams.removeValue(forKey: Self.wingmanSessionID)
+        isWingmanActive = false
+        isWingmanStreaming = false
+        wingmanStreamingReply = ""
+        wingmanDraftPrompt = ""
+        wingmanLiveTools = []
+        wingmanPendingApproval = nil
+        wingmanErrorMessage = nil
+        activeWingmanInstruction = ""
+        activeWingmanStartedAt = nil
+        activeWingmanActions = []
+        activeWingmanAppsUsed = []
+        wingmanCompactOrbMode = false
+        activeWingmanTargetRect = nil
+        isOverlayPaused = false
+        showWingmanWorkLog = false
+        if isDictating {
+            voice.stop { [weak self] listening in self?.isDictating = listening }
+        }
+        Task {
+            _ = try? await client.call("wingman.stop", params: ["flow_id": closingFlowID])
+        }
+        screenStream.stopStreaming()
+        overlay.teardownAllWingmanPanels()
+        if !showSettings {
+            privacy.stopPolling()
+        }
+        if expandMainWindow {
+            NSApp.activate(ignoringOtherApps: true)
+            let targets = hiddenMainWindowsForWingman.isEmpty
+                ? NSApp.windows.filter { isPrimaryAppWindow($0) }
+                : hiddenMainWindowsForWingman
+            hiddenMainWindowsForWingman.removeAll()
+            for win in targets {
+                win.makeKeyAndOrderFront(nil)
+            }
+        } else {
+            hiddenMainWindowsForWingman.removeAll()
+        }
+    }
+
+    public func expandWingmanBarForTyping() {
+        wingmanCompactOrbMode = false
+        refreshWingmanPanelLayout(focusInput: true)
+    }
+
+    /// Immediately mutes the microphone and smoothly re-expands the circular voice icon back into the full `Control computer` pill.
+    public func muteAndExpandWingmanBar() {
+        if isDictating {
+            voice.stop { [weak self] listening in
+                guard let self else { return }
+                self.isDictating = listening
+                self.dictationAudioLevel = 0
+            }
+        }
+        wingmanCompactOrbMode = false
+        refreshWingmanPanelLayout(focusInput: true)
+    }
+
+    public func syncWingmanCornerControls() {
+        guard isWingmanActive else {
+            overlay.hideCornerControls()
+            return
+        }
+        overlay.updateCornerControls(
+            isPaused: isOverlayPaused,
+            showWorkLog: showWingmanWorkLog,
+            workRecordCount: wingmanWorkRecords.count,
+            presentWindow: presentWingmanOverlaysOnScreen
+        )
+    }
+
+    public func refreshWingmanPanelLayout(focusInput: Bool = false) {
+        guard isWingmanActive else { return }
+        overlay.resizeWingmanPanelToFit(focusInput: focusInput)
+        syncWingmanCornerControls()
+    }
+
+    private func persistWingmanWorkRecords() {
+        if let encoded = try? JSONEncoder().encode(Array(wingmanWorkRecords.prefix(100))) {
+            defaults.set(encoded, forKey: "soteria.wingmanWorkRecords")
+        }
+    }
+
+    public func deleteWingmanWorkRecord(id: String) {
+        wingmanWorkRecords.removeAll { $0.id == id }
+        persistWingmanWorkRecords()
+        syncWingmanCornerControls()
+    }
+
+    public func clearAllWingmanWorkRecords() {
+        wingmanWorkRecords.removeAll()
+        defaults.removeObject(forKey: "soteria.wingmanWorkRecords")
+        overlay.dismissOnScreenReply()
+        syncWingmanCornerControls()
+        Task {
+            _ = try? await client.call("wingman.clear_context", params: [:])
+        }
+    }
+
+    public func toggleWingmanVoice() {
+        if isDictating {
+            voice.stop { [weak self] listening in
+                guard let self else { return }
+                self.isDictating = listening
+                self.dictationAudioLevel = 0
+                self.overlay.isScreenAuraWorking = self.isWingmanStreaming || listening
+                self.refreshWingmanPanelLayout(focusInput: false)
+            }
+            return
+        }
+        startWingmanVoice(collapseToCompactOrb: wingmanDraftPrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+    }
+
+    public func startWingmanVoice(collapseToCompactOrb: Bool = false) {
+        if isOverlayPaused {
+            isOverlayPaused = false
+            overlay.isScreenAuraPaused = false
+            syncWingmanCornerControls()
+        }
+        if collapseToCompactOrb {
+            wingmanCompactOrbMode = true
+        }
+        let sessionFlowID = activeWingmanFlowID
+        voice.start(
+            currentDraft: wingmanDraftPrompt,
+            silenceAutoSubmitSeconds: 1.05,
+            onUpdate: { [weak self] updated in
+                guard let self, self.isWingmanActive, self.activeWingmanFlowID == sessionFlowID else { return }
+                self.wingmanDraftPrompt = updated
+                self.dictationAudioLevel = self.voice.audioLevel
+            },
+            onAutoSubmit: { [weak self] spoken in
+                Task { @MainActor [weak self] in
+                    guard let self, self.isWingmanActive, self.activeWingmanFlowID == sessionFlowID else { return }
+                    self.wingmanDraftPrompt = spoken
+                    await self.sendWingmanPrompt()
+                }
+            },
+            onStateChange: { [weak self] listening in
+                guard let self else { return }
+                self.isDictating = listening
+                if !listening {
+                    self.dictationAudioLevel = 0
+                }
+                guard self.isWingmanActive, self.activeWingmanFlowID == sessionFlowID else {
+                    return
+                }
+                self.overlay.isScreenAuraWorking = self.isWingmanStreaming || listening
+                if !listening, let err = self.voice.errorMessage, !err.isEmpty {
+                    self.wingmanErrorMessage = err
+                    self.wingmanCompactOrbMode = false
+                    self.overlay.presentOnScreenReply(
+                        text: err,
+                        activeAction: nil,
+                        isStreaming: false,
+                        isError: false,
+                        anchorTargetQuartzRect: nil,
+                        colorScheme: self.appearance.colorScheme,
+                        presentWindow: self.presentWingmanOverlaysOnScreen,
+                        flowID: sessionFlowID
+                    )
+                }
+                self.refreshWingmanPanelLayout(focusInput: false)
+            }
+        )
+    }
+
+    /// Submits an isolated standalone Wingman flow turn (`wingman.submit` -> `WingmanFlowEngine`).
+    /// Completely independent of chat sessions: never touches `RuntimeSession` or `messages`,
+    /// never shows thinking/status popups, and posts final/streaming human replies directly on screen.
+    public func sendWingmanPrompt(_ overrideText: String? = nil) async {
+        if isDictating {
+            voice.stop { [weak self] listening in
+                self?.isDictating = listening
+                self?.dictationAudioLevel = 0
+            }
+        }
+        let raw = overrideText ?? wingmanDraftPrompt
+        let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return }
+
+        if isWingmanStreaming {
+            await cancelWingmanTurn()
+        }
+
+        if isOverlayPaused {
+            isOverlayPaused = false
+            overlay.isScreenAuraPaused = false
+            syncWingmanCornerControls()
+        }
+
+        if activeWingmanFlowID.isEmpty {
+            activeWingmanFlowID = UUID().uuidString
+        }
+        let flowID = activeWingmanFlowID
+
+        wingmanDraftPrompt = ""
+        wingmanStreamingReply = ""
+        wingmanErrorMessage = nil
+        wingmanReplyDismissed = false
+        activeWingmanInstruction = text
+        activeWingmanStartedAt = Date()
+        activeWingmanActions = []
+        activeWingmanAppsUsed = []
+        activeWingmanTargetRect = nil
+        wingmanStatusLine = "Working"
+        isWingmanStreaming = true
+
+        // Dismiss any previous reply bubble; NEVER display a "Thinking…" or "Looking at screen…" card.
+        overlay.showActiveScreenAura = false
+        overlay.isScreenAuraWorking = false
+        overlay.dismissOnScreenReply()
+        refreshWingmanPanelLayout(focusInput: false)
+
+        do {
+            var params: [String: Any] = [
+                "flow_id": flowID,
+                "prompt": text,
+                "active_session_id": activeSession?.id ?? "",
+            ]
+            let liveCtx = await screenStream.captureFreshTurnContext(settleMs: 0, requireNewFrame: false)
+            guard isWingmanActive, activeWingmanFlowID == flowID else { return }
+            if let b64 = liveCtx.jpegBase64, !b64.isEmpty {
+                params["live_screen_jpeg_base64"] = b64
+                params["live_screen_media_type"] = "image/jpeg"
+            }
+            if !liveCtx.summary.isEmpty {
+                params["live_screen_summary"] = liveCtx.summary
+            }
+            _ = try await client.call("wingman.submit", params: params)
+        } catch {
+            guard isWingmanActive, activeWingmanFlowID == flowID else { return }
+            isWingmanStreaming = false
+            wingmanStatusLine = "Ready"
+            wingmanErrorMessage = error.localizedDescription
+            refreshWingmanPanelLayout(focusInput: false)
+        }
+    }
+
+    public func respondToWingmanApproval(choice: String) async {
+        guard let approval = wingmanPendingApproval else { return }
+        sessionStreams[Self.wingmanSessionID]?.pendingApproval = nil
+        syncActiveSessionLiveState()
+        refreshWingmanPanelLayout(focusInput: false)
+        _ = try? await client.call("run.approve_action", params: [
+            "session_id": Self.wingmanSessionID,
+            "request_id": approval.id,
+            "choice": choice,
+        ])
+    }
+
+    public func cancelWingmanTurn() async {
+        let flowID = activeWingmanFlowID
+        _ = try? await client.call("wingman.cancel", params: ["flow_id": flowID])
+        sessionStreams.removeValue(forKey: Self.wingmanSessionID)
+        isWingmanStreaming = false
+        wingmanStatusLine = "Ready"
+        overlay.isScreenAuraWorking = false
+        overlay.showActiveScreenAura = false
+        if overlay.currentOnScreenReplyText.isEmpty {
+            overlay.dismissOnScreenReply()
+        }
+        refreshWingmanPanelLayout(focusInput: false)
+    }
+
+    public func beginWingmanTurnLocallyForTesting(instruction: String, flowID: String? = nil) {
+        if let flowID, !flowID.isEmpty {
+            activeWingmanFlowID = flowID
+        } else if activeWingmanFlowID.isEmpty {
+            activeWingmanFlowID = UUID().uuidString
+        }
+        activeWingmanInstruction = instruction
+        activeWingmanStartedAt = Date()
+        activeWingmanActions = []
+        activeWingmanAppsUsed = []
+        activeWingmanTargetRect = nil
+        wingmanStreamingReply = ""
+        wingmanErrorMessage = nil
+        wingmanReplyDismissed = false
+        isWingmanStreaming = true
+    }
+
+    public func toggleVoiceDictation() {
+        voice.toggle(
+            currentDraft: draftPrompt,
+            onUpdate: { [weak self] updated in
+                self?.draftPrompt = updated
+            },
+            onStateChange: { [weak self] listening in
+                guard let self else { return }
+                self.isDictating = listening
+                if !listening, let err = self.voice.errorMessage, !err.isEmpty {
+                    self.lastErrorMessage = err
+                }
+            }
+        )
+    }
+
+    public func applyTitleLocally(sessionID: String, title: String) {
+        if let active = activeSession, active.id == sessionID {
+            activeSession = SessionItem(
+                id: active.id,
+                cwd: active.cwd,
+                workspaceRoot: active.workspaceRoot,
+                title: title,
+                model: active.model,
+                provider: active.provider,
+                updatedAt: active.updatedAt
+            )
+        }
+    }
+
+    public func sendDraft() async {
+        if isDictating {
+            voice.stop { [weak self] listening in
+                self?.isDictating = listening
+                self?.dictationAudioLevel = 0
+            }
+        }
+        let text = draftPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return }
+
+        let activeStreaming = activeSession.flatMap { sessionStreams[$0.id]?.isStreaming } ?? false
+        if activeStreaming {
+            return
+        }
+
+        // NEVER send slash commands to the LLM — execute them locally or via daemon RPC.
+        if text.hasPrefix("/") {
+            await executeSlashCommand(text)
+            return
+        }
+
+        if activeSession == nil {
+            guard let createdID = await persistStandaloneSessionForSend() else { return }
+            let initialTitle = Self.provisionalTitle(for: text)
+            if !initialTitle.isEmpty {
+                applyTitleLocally(sessionID: createdID, title: initialTitle)
+            }
+        } else if let cur = activeSession,
+                  cur.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    || cur.title.trimmingCharacters(in: .whitespacesAndNewlines).caseInsensitiveCompare("New chat") == .orderedSame {
+            let initialTitle = Self.provisionalTitle(for: text)
+            if !initialTitle.isEmpty {
+                applyTitleLocally(sessionID: cur.id, title: initialTitle)
+            }
+        }
+        guard let sid = activeSession?.id else { return }
+
+        draftPrompt = ""
+        lastErrorMessage = nil
+        isOverlayPaused = false
+        messages.append(ChatMessage(
+            id: UUID().uuidString,
+            role: "user",
+            content: text,
+            toolSteps: [],
+            errorBanner: nil
+        ))
+        let live = SessionLiveTurnState()
+        live.isStreaming = true
+        live.snapshotMessages = messages
+        live.uiLifecycle.beginTurn()
+        sessionStreams[sid] = live
+        syncActiveSessionLiveState()
+
+        if let app = selectedTargetApp {
+            overlay.showTargetPill(appName: app.name, windowFrame: app.frame, isPaused: isOverlayPaused)
+            overlay.moveFloatingCursor(
+                to: CGPoint(x: app.frame.midX, y: app.frame.midY),
+                click: false
+            )
+        }
+
+        do {
+            var params: [String: Any] = [
+                "session_id": sid,
+                "prompt": text,
+                "prefer_background": preferBackgroundControl,
+                "permission_mode": permissionMode.rawValue,
+                "wingman_mode": false,
+            ]
+            if !activeSupportedEfforts.isEmpty {
+                params["reasoning_effort"] = activeEffort
+            }
+            if let app = selectedTargetApp {
+                params["control_apps"] = [app.bundleID]
+            } else if permissionMode != .readOnly {
+                params["control_apps"] = ["*"]
+            }
+            _ = try await client.call("run.submit_turn", params: params)
+            await refreshSidebar()
+        } catch {
+            sessionStreams.removeValue(forKey: sid)
+            syncActiveSessionLiveState()
+            lastErrorMessage = error.localizedDescription
+            overlay.hideTransientOverlays(clearScreenAnnotations: false)
+        }
+    }
+
+    public func respondToApproval(choice: String) async {
+        guard let approval = pendingApproval else { return }
+        sessionStreams[approval.sessionID]?.pendingApproval = nil
+        syncActiveSessionLiveState()
+        _ = try? await client.call("run.approve_action", params: [
+            "session_id": approval.sessionID,
+            "request_id": approval.id,
+            "choice": choice,
+        ])
+    }
+
+    public func cancelActiveTurn(preservePauseState: Bool = false) async {
+        guard let sid = activeSession?.id else { return }
+        _ = try? await client.call("run.cancel", params: ["session_id": sid])
+        sessionStreams.removeValue(forKey: sid)
+        syncActiveSessionLiveState()
+        if !preservePauseState {
+            isOverlayPaused = false
+        }
+        if sessionStreams.isEmpty {
+            overlay.hideTransientOverlays(clearScreenAnnotations: false)
+        }
+    }
+
+    public func togglePauseOverlay() {
+        isOverlayPaused.toggle()
+        overlay.isScreenAuraPaused = isOverlayPaused
+        if isWingmanActive {
+            if isOverlayPaused {
+                if isDictating {
+                    voice.stop { [weak self] listening in
+                        self?.isDictating = listening
+                        self?.dictationAudioLevel = 0
+                    }
+                }
+                if isWingmanStreaming {
+                    Task { await cancelWingmanTurn() }
+                }
+                wingmanStatusLine = "Paused"
+            } else {
+                wingmanStatusLine = "Ready"
+                if wingmanContinuousVoice && !isDictating && presentWingmanOverlaysOnScreen {
+                    startWingmanVoice(collapseToCompactOrb: wingmanCompactOrbMode)
+                }
+            }
+            refreshWingmanPanelLayout(focusInput: false)
+        }
+        if let app = selectedTargetApp {
+            overlay.showTargetPill(appName: app.name, windowFrame: app.frame, isPaused: isOverlayPaused)
+        }
+    }
+
+    public func selectProfile(_ profileID: String) async {
+        do {
+            let res = try await client.call("settings.select_profile", params: [
+                "profile_id": profileID,
+                "session_id": activeSession?.id ?? "",
+            ])
+            if let model = res["model"] as? String {
+                activeModelLabel = shortModelLabel(model)
+            }
+            await refreshSettings()
+            await refreshModelCatalog(live: false)
+            await refreshComputerUse()
+        } catch {
+            lastErrorMessage = error.localizedDescription
+        }
+    }
+
+    public func markSessionDeletedLocallyForTesting(_ sessionID: String) {
+        deletedSessionIDs.insert(sessionID)
+        sessionStreams.removeValue(forKey: sessionID)
+        syncActiveSessionLiveState()
+    }
+
+    public func beginTurnLocallyForTesting(sessionID: String, snapshotMessages: [ChatMessage] = []) {
+        let live = SessionLiveTurnState()
+        live.isStreaming = true
+        live.snapshotMessages = snapshotMessages
+        live.uiLifecycle.beginTurn()
+        sessionStreams[sessionID] = live
+        syncActiveSessionLiveState()
+    }
+
+    public func switchActiveSessionLocallyForTesting(_ session: SessionItem?, messages: [ChatMessage] = []) {
+        activeSession = session
+        if let sid = session?.id, let live = sessionStreams[sid], live.isStreaming {
+            self.messages = live.snapshotMessages
+            self.lastErrorMessage = live.lastErrorMessage
+        } else {
+            self.messages = messages
+            self.lastErrorMessage = nil
+        }
+        syncActiveSessionLiveState()
+    }
+
+    public func processNotification(_ params: [String: Any]) {
+        let type = (params["kind"] as? String) ?? (params["type"] as? String) ?? ""
+
+        // Standalone WingmanFlowEngine streaming events (completely separate from chat RuntimeSession)
+        if type == "wingman_delta" || type == "wingman_action" || type == "wingman_done" || type == "wingman_error" {
+            let flowID = (params["flow_id"] as? String) ?? ""
+            guard isWingmanActive,
+                  !activeWingmanFlowID.isEmpty,
+                  (flowID.isEmpty || flowID == activeWingmanFlowID)
+            else {
+                return
+            }
+
+            switch type {
+            case "wingman_delta":
+                if let delta = params["delta"] as? String, !delta.isEmpty {
+                    wingmanStreamingReply.append(delta)
+                    let cleaned = WingmanOnScreenReplyCard.cleanDisplayMarkdown(wingmanStreamingReply)
+                    if !cleaned.isEmpty && !wingmanReplyDismissed {
+                        overlay.presentOnScreenReply(
+                            text: cleaned,
+                            activeAction: nil,
+                            isStreaming: true,
+                            isError: false,
+                            anchorTargetQuartzRect: activeWingmanTargetRect,
+                            colorScheme: appearance.colorScheme,
+                            presentWindow: presentWingmanOverlaysOnScreen,
+                            flowID: activeWingmanFlowID
+                        )
+                    }
+                }
+
+            case "wingman_action":
+                if let summary = params["summary"] as? String, !summary.isEmpty {
+                    activeWingmanActions.append(summary)
+                    wingmanStatusLine = summary
+                }
+                if let appUsed = params["app_used"] as? String,
+                   !appUsed.isEmpty,
+                   !activeWingmanAppsUsed.contains(appUsed) {
+                    activeWingmanAppsUsed.append(appUsed)
+                }
+                if let rectArr = params["anchor_rect"] as? [NSNumber], rectArr.count >= 4 {
+                    activeWingmanTargetRect = CGRect(
+                        x: rectArr[0].doubleValue,
+                        y: rectArr[1].doubleValue,
+                        width: rectArr[2].doubleValue,
+                        height: rectArr[3].doubleValue
+                    )
+                } else if let rectDoubles = params["anchor_rect"] as? [Double], rectDoubles.count >= 4 {
+                    activeWingmanTargetRect = CGRect(
+                        x: rectDoubles[0],
+                        y: rectDoubles[1],
+                        width: rectDoubles[2],
+                        height: rectDoubles[3]
+                    )
+                }
+                let cleaned = WingmanOnScreenReplyCard.cleanDisplayMarkdown(wingmanStreamingReply)
+                if !cleaned.isEmpty && !wingmanReplyDismissed && overlay.isOnScreenReplyVisible {
+                    overlay.presentOnScreenReply(
+                        text: cleaned,
+                        activeAction: nil,
+                        isStreaming: true,
+                        isError: false,
+                        anchorTargetQuartzRect: activeWingmanTargetRect,
+                        colorScheme: appearance.colorScheme,
+                        presentWindow: presentWingmanOverlaysOnScreen,
+                        flowID: activeWingmanFlowID
+                    )
+                }
+
+            case "wingman_done":
+                let wasCancelled = (params["cancelled"] as? Bool) ?? false
+                isWingmanStreaming = false
+                wingmanStatusLine = "Ready"
+                overlay.showActiveScreenAura = false
+                overlay.isScreenAuraWorking = false
+
+                if let serverActions = params["actions"] as? [String], activeWingmanActions.isEmpty {
+                    activeWingmanActions = serverActions
+                }
+                if let serverApps = params["apps_used"] as? [String] {
+                    for app in serverApps where !app.isEmpty && !activeWingmanAppsUsed.contains(app) {
+                        activeWingmanAppsUsed.append(app)
+                    }
+                }
+
+                let rawReply = (params["reply"] as? String) ?? wingmanStreamingReply
+                let finalReply = WingmanOnScreenReplyCard.cleanDisplayMarkdown(rawReply)
+                wingmanStreamingReply = finalReply
+
+                if !wasCancelled {
+                    if !finalReply.isEmpty && !wingmanReplyDismissed {
+                        overlay.presentOnScreenReply(
+                            text: finalReply,
+                            activeAction: nil,
+                            isStreaming: false,
+                            isError: false,
+                            anchorTargetQuartzRect: activeWingmanTargetRect,
+                            colorScheme: appearance.colorScheme,
+                            presentWindow: presentWingmanOverlaysOnScreen,
+                            flowID: activeWingmanFlowID
+                        )
+                    } else {
+                        overlay.dismissOnScreenReply()
+                    }
+
+                    let instruction = activeWingmanInstruction.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !instruction.isEmpty && (!finalReply.isEmpty || !activeWingmanActions.isEmpty) {
+                        let elapsedMs: Int = {
+                            if let ms = params["duration_ms"] as? Int, ms > 0 { return ms }
+                            return activeWingmanStartedAt.map {
+                                max(1, Int(Date().timeIntervalSince($0) * 1000.0))
+                            } ?? 0
+                        }()
+                        let iso = ISO8601DateFormatter().string(from: Date())
+                        let record = WingmanWorkRecord(
+                            createdAtISO: iso,
+                            instruction: instruction,
+                            reply: finalReply,
+                            actions: activeWingmanActions,
+                            appsUsed: activeWingmanAppsUsed,
+                            durationMs: elapsedMs
+                        )
+                        wingmanWorkRecords.insert(record, at: 0)
+                        if wingmanWorkRecords.count > 100 {
+                            wingmanWorkRecords = Array(wingmanWorkRecords.prefix(100))
+                        }
+                        persistWingmanWorkRecords()
+                    }
+
+                    if wingmanContinuousVoice && isWingmanActive && !isDictating && !isOverlayPaused && presentWingmanOverlaysOnScreen {
+                        startWingmanVoice(collapseToCompactOrb: true)
+                    } else if wingmanCompactOrbMode && !isDictating {
+                        wingmanCompactOrbMode = false
+                    }
+                }
+                refreshWingmanPanelLayout(focusInput: false)
+
+            case "wingman_error":
+                isWingmanStreaming = false
+                wingmanStatusLine = "Ready"
+                overlay.showActiveScreenAura = false
+                overlay.isScreenAuraWorking = false
+                let rawMsg = ((params["message"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                if !rawMsg.isEmpty {
+                    let parsed = AppState.parseProviderError(rawMsg)
+                    wingmanErrorMessage = parsed.message
+                    let lower = rawMsg.lowercased()
+                    let isConfigOrAuthError = lower.contains("api key")
+                        || lower.contains("no provider")
+                        || lower.contains("401")
+                        || lower.contains("403")
+                        || lower.contains("404")
+                        || lower.contains("spending cap")
+                        || lower.contains("quota")
+                    if isConfigOrAuthError && !parsed.isCancelled {
+                        overlay.presentOnScreenReply(
+                            text: parsed.message,
+                            activeAction: nil,
+                            isStreaming: false,
+                            isError: false,
+                            anchorTargetQuartzRect: nil,
+                            colorScheme: appearance.colorScheme,
+                            presentWindow: presentWingmanOverlaysOnScreen,
+                            flowID: activeWingmanFlowID
+                        )
+                    } else {
+                        overlay.dismissOnScreenReply()
+                    }
+                }
+                refreshWingmanPanelLayout(focusInput: false)
+
+            default:
+                break
+            }
+            return
+        }
+
+        if type == "session_titled",
+           let sid = params["session_id"] as? String,
+           sid != Self.wingmanSessionID,
+           let title = params["title"] as? String,
+           !title.isEmpty {
+            applyTitleLocally(sessionID: sid, title: title)
+            Task { await refreshSidebar() }
+            return
+        }
+        guard let sid = params["session_id"] as? String, !sid.isEmpty else { return }
+        if deletedSessionIDs.contains(sid) {
+            if type == "turn_completed" {
+                deletedSessionIDs.remove(sid)
+            }
+            return
+        }
+
+        let isWingmanSession = (sid == Self.wingmanSessionID)
+        let isForegroundSession = (sid == activeSession?.id)
+
+        if type == "turn_completed" {
+            let wasCancelled = (params["cancelled"] as? Bool) ?? false
+            let finished = sessionStreams.removeValue(forKey: sid)
+            finished?.uiLifecycle.closeTurn()
+            let finalStreamedReply = WingmanOnScreenReplyCard.cleanDisplayMarkdown(
+                finished?.streamingAssistantText ?? ""
+            )
+            let savedError = finished?.lastErrorMessage
+            let hadError = (savedError != nil) || (!isWingmanSession && isForegroundSession && lastErrorMessage != nil)
+            syncActiveSessionLiveState()
+
+            if isWingmanSession {
+                guard isWingmanActive else { return }
+                overlay.isScreenAuraWorking = false
+                overlay.showActiveScreenAura = false
+                wingmanStatusLine = "Ready"
+                if let savedError {
+                    let parsed = AppState.parseProviderError(savedError)
+                    if !parsed.isCancelled {
+                        wingmanErrorMessage = savedError
+                        overlay.presentOnScreenReply(
+                            text: parsed.message,
+                            activeAction: nil,
+                            isStreaming: false,
+                            isError: true,
+                            anchorTargetQuartzRect: nil,
+                            colorScheme: appearance.colorScheme,
+                            presentWindow: presentWingmanOverlaysOnScreen,
+                            flowID: activeWingmanFlowID
+                        )
+                    }
+                } else if !wasCancelled {
+                    if !finalStreamedReply.isEmpty {
+                        overlay.presentOnScreenReply(
+                            text: finalStreamedReply,
+                            activeAction: nil,
+                            isStreaming: false,
+                            isError: false,
+                            anchorTargetQuartzRect: activeWingmanTargetRect,
+                            colorScheme: appearance.colorScheme,
+                            presentWindow: presentWingmanOverlaysOnScreen,
+                            flowID: activeWingmanFlowID
+                        )
+                    } else {
+                        overlay.dismissOnScreenReply()
+                    }
+
+                    let actionSummaries = (finished?.liveTools ?? []).map(\.summary)
+                    let instruction = activeWingmanInstruction.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !instruction.isEmpty && (!finalStreamedReply.isEmpty || !actionSummaries.isEmpty) {
+                        let elapsedMs = activeWingmanStartedAt.map {
+                            max(1, Int(Date().timeIntervalSince($0) * 1000.0))
+                        } ?? 0
+                        let iso = ISO8601DateFormatter().string(from: Date())
+                        let record = WingmanWorkRecord(
+                            createdAtISO: iso,
+                            instruction: instruction,
+                            reply: finalStreamedReply,
+                            actions: actionSummaries,
+                            appsUsed: activeWingmanAppsUsed,
+                            durationMs: elapsedMs
+                        )
+                        wingmanWorkRecords.insert(record, at: 0)
+                        if wingmanWorkRecords.count > 100 {
+                            wingmanWorkRecords = Array(wingmanWorkRecords.prefix(100))
+                        }
+                        persistWingmanWorkRecords()
+                    }
+
+                    if wingmanContinuousVoice && isWingmanActive && !isDictating && !isOverlayPaused && presentWingmanOverlaysOnScreen {
+                        startWingmanVoice(collapseToCompactOrb: true)
+                    } else if wingmanCompactOrbMode && !isDictating {
+                        wingmanCompactOrbMode = false
+                    }
+                }
+                refreshWingmanPanelLayout(focusInput: false)
+                return
+            }
+
+            if sessionStreams.isEmpty {
+                overlay.hideTransientOverlays(clearScreenAnnotations: false)
+            }
+            if isForegroundSession {
+                if let savedError {
+                    lastErrorMessage = savedError
+                }
+                Task {
+                    await selectSession(sid, preserveError: hadError)
+                    await refreshSidebar()
+                }
+            } else {
+                Task {
+                    await refreshSidebar()
+                }
+            }
+            return
+        }
+
+        let live: SessionLiveTurnState = {
+            if let existing = sessionStreams[sid] {
+                return existing
+            }
+            let created = SessionLiveTurnState()
+            created.isStreaming = true
+            if isForegroundSession && !isWingmanSession {
+                created.snapshotMessages = messages
+            }
+            created.uiLifecycle.beginTurn()
+            sessionStreams[sid] = created
+            return created
+        }()
+
+        switch type {
+        case "text_delta":
+            if let delta = params["delta"] as? String {
+                live.streamingAssistantText.append(delta)
+            }
+        case "ui_stream":
+            if let ev = params["event"] as? [String: Any] {
+                let evType = (ev["type"] as? String) ?? ""
+                if evType == "text_delta", let delta = ev["delta"] as? String {
+                    live.streamingAssistantText.append(delta)
+                } else if !isWingmanSession && live.uiLifecycle.applyStreamEvent(ev) {
+                    live.liveVisualBlocks = live.uiLifecycle.activeBlocks
+                }
+            }
+        case "ui":
+            if !isWingmanSession && live.uiLifecycle.applyStreamEvent(["type": "ui", "block": params["block"] ?? [:]]) {
+                live.liveVisualBlocks = live.uiLifecycle.activeBlocks
+            }
+        case "ui_update":
+            if !isWingmanSession && live.uiLifecycle.applyStreamEvent(params.merging(["type": "ui_update"]) { a, _ in a }) {
+                live.liveVisualBlocks = live.uiLifecycle.activeBlocks
+            }
+        case "ui_remove":
+            if !isWingmanSession && live.uiLifecycle.applyStreamEvent(["type": "ui_remove", "block_id": params["block_id"] ?? ""]) {
+                live.liveVisualBlocks = live.uiLifecycle.activeBlocks
+            }
+        case "tool_requested":
+            let toolID = (params["tool_use_id"] as? String) ?? UUID().uuidString
+            let name = (params["tool_name"] as? String) ?? "Action"
+            let args = (params["arguments"] as? String) ?? ""
+            let summary = friendlyToolLabel(name: name, args: args)
+            live.liveTools.append(ToolActivity(
+                id: toolID,
+                name: name,
+                summary: summary,
+                completed: false,
+                isError: false
+            ))
+            if isWingmanSession {
+                wingmanStatusLine = summary
+                overlay.presentOnScreenReply(
+                    text: live.streamingAssistantText,
+                    activeAction: summary,
+                    isStreaming: true,
+                    isError: false,
+                    anchorTargetQuartzRect: activeWingmanTargetRect,
+                    colorScheme: appearance.colorScheme,
+                    presentWindow: presentWingmanOverlaysOnScreen
+                )
+                refreshWingmanPanelLayout(focusInput: false)
+            } else if isForegroundSession, let app = selectedTargetApp, name.lowercased().contains("computer") {
+                overlay.moveFloatingCursor(
+                    to: CGPoint(x: app.frame.midX, y: app.frame.minY + 120),
+                    click: true
+                )
+            }
+        case "tool_progress":
+            if let sum = params["summary"] as? String, !sum.isEmpty, (isWingmanSession || isForegroundSession) {
+                wingmanStatusLine = sum
+            }
+            if let detailLine = params["detail_line"] as? String, !detailLine.isEmpty {
+                applyComputerOverlayDetail(detailLine, isActiveLane: isWingmanSession || isForegroundSession)
+            }
+        case "tool_completed":
+            if let toolID = params["tool_use_id"] as? String,
+               let idx = live.liveTools.firstIndex(where: { $0.id == toolID }) {
+                let prev = live.liveTools[idx]
+                let err = (params["is_error"] as? Bool) ?? false
+                let sum = (params["summary"] as? String) ?? prev.summary
+                live.liveTools[idx] = ToolActivity(
+                    id: prev.id,
+                    name: prev.name,
+                    summary: sum,
+                    completed: true,
+                    isError: err
+                )
+            }
+            if isWingmanSession {
+                refreshWingmanPanelLayout(focusInput: false)
+            }
+        case "permission_requested":
+            if let reqID = params["request_id"] as? String,
+               let approval = params["approval"] as? [String: Any] {
+                live.pendingApproval = Self.decodeApprovalPrompt(
+                    requestID: reqID,
+                    sessionID: sid,
+                    approval: approval,
+                    targetAppName: selectedTargetApp?.name
+                )
+                if isWingmanSession {
+                    wingmanStatusLine = "Needs approval"
+                    refreshWingmanPanelLayout(focusInput: false)
+                }
+            }
+        case "error", "provider_failure":
+            let msg = (params["message"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let hint = (params["hint"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let category = (params["category"] as? String) ?? ""
+            let statusCode = params["status"] as? Int
+            if !msg.isEmpty {
+                var formatted = statusCode.map { "HTTP \($0): \(msg)" } ?? msg
+                if !hint.isEmpty && !msg.contains(hint) {
+                    formatted += " (\(hint))"
+                }
+                live.lastErrorMessage = formatted
+                if isWingmanSession {
+                    wingmanErrorMessage = formatted
+                } else if isForegroundSession {
+                    lastErrorMessage = formatted
+                }
+            }
+            if category == "model_retired" || category == "model_not_found" {
+                Task { await refreshModelCatalog(live: false) }
+            }
+        default:
+            break
+        }
+
+        syncActiveSessionLiveState()
+        if isWingmanSession && (type == "text_delta" || type == "ui_stream") {
+            let activeTool = live.liveTools.last(where: { !$0.completed })?.summary
+            overlay.presentOnScreenReply(
+                text: live.streamingAssistantText,
+                activeAction: activeTool,
+                isStreaming: true,
+                isError: false,
+                anchorTargetQuartzRect: activeWingmanTargetRect,
+                colorScheme: appearance.colorScheme,
+                presentWindow: presentWingmanOverlaysOnScreen
+            )
+        }
+    }
+
+    /// Parses structured `"overlay"` JSON emitted by `computer_*` tools via `RuntimeEvent::ToolProgress`
+    /// and drives Wingman's pure cursor, target-anchored reply arrow, keystroke HUD, and on-screen annotations.
+    public func applyComputerOverlayDetail(_ rawJSON: String, isActiveLane: Bool = true) {
+        guard isActiveLane,
+              let data = rawJSON.data(using: .utf8),
+              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+        else { return }
+        let overlayDict = (root["overlay"] as? [String: Any]) ?? root
+        guard let eventKind = (overlayDict["event"] as? String) ?? (overlayDict["kind"] as? String) else {
+            return
+        }
+
+        let parseOverlayRect: () -> CGRect? = {
+            if let arr = overlayDict["rect"] as? [NSNumber], arr.count == 4 {
+                return CGRect(
+                    x: arr[0].doubleValue,
+                    y: arr[1].doubleValue,
+                    width: arr[2].doubleValue,
+                    height: arr[3].doubleValue
+                )
+            }
+            if let x = (overlayDict["x"] as? NSNumber)?.doubleValue,
+               let y = (overlayDict["y"] as? NSNumber)?.doubleValue {
+                let w = (overlayDict["width"] as? NSNumber)?.doubleValue ?? 44
+                let h = (overlayDict["height"] as? NSNumber)?.doubleValue ?? 44
+                return CGRect(x: x, y: y, width: w, height: h)
+            }
+            return nil
+        }
+
+        let refreshReplyTargetLinkIfVisible: () -> Void = { [weak self] in
+            guard let self, self.overlay.isOnScreenReplyVisible else { return }
+            let live = self.sessionStreams[Self.wingmanSessionID]
+            let activeTool = live?.liveTools.last(where: { !$0.completed })?.summary
+            let currentText = live?.streamingAssistantText ?? self.overlay.currentOnScreenReplyText
+            self.overlay.presentOnScreenReply(
+                text: currentText,
+                activeAction: activeTool,
+                isStreaming: live?.isStreaming ?? false,
+                isError: false,
+                anchorTargetQuartzRect: self.activeWingmanTargetRect,
+                colorScheme: self.appearance.colorScheme,
+                presentWindow: self.presentWingmanOverlaysOnScreen
+            )
+        }
+
+        switch eventKind {
+        case "clear_annotations":
+            activeWingmanTargetRect = nil
+            overlay.clearAnnotations()
+            refreshReplyTargetLinkIfVisible()
+            wingmanStatusLine = "Cleared screen highlights"
+            refreshWingmanPanelLayout(focusInput: false)
+
+        case "annotate", "guide_point", "dry_run_preview":
+            let styleRaw = (overlayDict["annotation_kind"] as? String) ?? (overlayDict["style"] as? String)
+            let label = (overlayDict["label"] as? String) ?? ""
+            let durationMs = (overlayDict["duration_ms"] as? NSNumber)?.intValue ?? 5500
+            let rect = parseOverlayRect() ?? CGRect(x: 200, y: 200, width: 48, height: 48)
+            activeWingmanTargetRect = rect
+            let tone: WingmanAnnotationTone = {
+                switch eventKind {
+                case "guide_point": return .guideViolet
+                case "dry_run_preview": return .previewAmber
+                default: return .sky
+                }
+            }()
+
+            overlay.showAnnotation(
+                kind: WingmanAnnotationKind.fromWire(styleRaw),
+                tone: tone,
+                quartzRect: rect,
+                label: label,
+                durationMs: durationMs
+            )
+            overlay.moveFloatingCursor(
+                to: CGPoint(x: rect.midX, y: rect.midY),
+                click: false
+            )
+            refreshReplyTargetLinkIfVisible()
+            if eventKind == "guide_point" || eventKind == "dry_run_preview" {
+                wingmanStatusLine = label.isEmpty ? "Highlighted on screen" : label
+            } else {
+                wingmanStatusLine = label.isEmpty ? "Highlighted on screen" : "Pointing at \(label)"
+            }
+            refreshWingmanPanelLayout(focusInput: false)
+
+        case "action":
+            let action = (overlayDict["action"] as? String) ?? "act"
+            let app = (overlayDict["app"] as? String) ?? ""
+            let label = (overlayDict["label"] as? String) ?? ""
+            let appShort = app.split(separator: ".").last.map(String.init) ?? app
+            if !appShort.isEmpty && !activeWingmanAppsUsed.contains(appShort) {
+                activeWingmanAppsUsed.append(appShort)
+            }
+
+            let parsedRect = (overlayDict["rect"] as? [NSNumber]).flatMap { arr -> CGRect? in
+                guard arr.count == 4 else { return nil }
+                return CGRect(
+                    x: arr[0].doubleValue,
+                    y: arr[1].doubleValue,
+                    width: arr[2].doubleValue,
+                    height: arr[3].doubleValue
+                )
+            }
+
+            if let x = (overlayDict["x"] as? NSNumber)?.doubleValue,
+               let y = (overlayDict["y"] as? NSNumber)?.doubleValue {
+                let isClick = action.contains("click")
+                overlay.moveFloatingCursor(
+                    to: CGPoint(x: x, y: y),
+                    click: isClick
+                )
+                if let r = parsedRect, r.width > 4, r.height > 4 {
+                    activeWingmanTargetRect = r
+                    overlay.showAnnotation(
+                        kind: .highlight,
+                        quartzRect: r,
+                        label: "",
+                        durationMs: 1400
+                    )
+                } else {
+                    let rawW = (overlayDict["width"] as? NSNumber)?.doubleValue ?? 0
+                    let rawH = (overlayDict["height"] as? NSNumber)?.doubleValue ?? 0
+                    let anchorW = max(rawW, 34)
+                    let anchorH = max(rawH, 34)
+                    let targetRect = CGRect(x: x - anchorW / 2.0, y: y - anchorH / 2.0, width: anchorW, height: anchorH)
+                    activeWingmanTargetRect = targetRect
+                    if rawW > 4 && rawH > 4 {
+                        overlay.showAnnotation(
+                            kind: .highlight,
+                            quartzRect: CGRect(x: x - rawW / 2.0, y: y - rawH / 2.0, width: rawW, height: rawH),
+                            label: "",
+                            durationMs: 1400
+                        )
+                    }
+                }
+                refreshReplyTargetLinkIfVisible()
+            } else if let r = parsedRect, r.width > 4, r.height > 4 {
+                activeWingmanTargetRect = r
+                refreshReplyTargetLinkIfVisible()
+            }
+
+            let lowerAction = action.lowercased()
+            if lowerAction.contains("type") || lowerAction.contains("press") || lowerAction.contains("key") {
+                let keyText: String
+                if !label.isEmpty {
+                    let clipped = label.count > 26 ? String(label.prefix(25)) + "…" : label
+                    keyText = lowerAction.contains("press") || lowerAction.contains("key")
+                        ? clipped
+                        : "Typing \"\(clipped)\""
+                } else {
+                    keyText = lowerAction.contains("press") ? "Key Shortcut" : "Keyboard"
+                }
+                overlay.showKeystrokeBadge(keyText, presentWindow: presentWingmanOverlaysOnScreen)
+            }
+
+            if !label.isEmpty && !appShort.isEmpty {
+                wingmanStatusLine = "\(action.capitalized) \(label) in \(appShort)"
+            } else if !appShort.isEmpty {
+                wingmanStatusLine = "Working in \(appShort)"
+            }
+            refreshWingmanPanelLayout(focusInput: false)
+
+        case "observe_desktop":
+            let frontmost = (overlayDict["frontmost_app"] as? String)
+                ?? (overlayDict["app"] as? String)
+                ?? ""
+            if !frontmost.isEmpty && !activeWingmanAppsUsed.contains(frontmost) {
+                activeWingmanAppsUsed.append(frontmost)
+            }
+            wingmanStatusLine = frontmost.isEmpty ? "Observing screen" : "Watching \(frontmost)"
+            refreshWingmanPanelLayout(focusInput: false)
+
+        default:
+            break
+        }
+    }
+
+    public func applyRuntimeInspectionSnapshot(_ decoded: RuntimeInspectionSnapshotModel) {
+        self.runtimeInspection = decoded
+        for idx in messages.indices where messages[idx].runtimeInspection != nil {
+            let prev = messages[idx]
+            messages[idx] = ChatMessage(
+                id: prev.id,
+                role: prev.role,
+                content: prev.content,
+                toolSteps: prev.toolSteps,
+                statusNotes: prev.statusNotes,
+                visualBlocks: prev.visualBlocks,
+                runtimeInspection: decoded,
+                exportAttachment: prev.exportAttachment,
+                durationMs: prev.durationMs,
+                errorBanner: prev.errorBanner
+            )
+        }
+    }
+
+    public func refreshRuntimeInspection() async {
+        privacy.refresh()
+        do {
+            let res = try await client.call("runtime.inspect", params: [
+                "session_id": activeSession?.id ?? "",
+            ])
+            if let rawSnap = res["snapshot"] as? [String: Any],
+               let decoded = RuntimeInspectionSnapshotModel.decode(from: rawSnap) {
+                let daemonAXMissing = decoded.permissions.contains {
+                    $0.id == "accessibility" && $0.status.lowercased() == "missing"
+                }
+                // On macOS, a child daemon process launched before Accessibility was granted
+                // caches AXIsProcessTrusted() == false until restarted. If Soteria.app itself
+                // now has Accessibility, recycle the background daemon once so both stay in sync.
+                if privacy.accessibilityGranted && daemonAXMissing && !didAutoRestartDaemonForTCC && !isStreaming {
+                    didAutoRestartDaemonForTCC = true
+                    try await client.restartDaemon()
+                    _ = try? await client.call("session.set_permission_mode", params: [
+                        "session_id": activeSession?.id ?? "",
+                        "mode": permissionMode.rawValue,
+                    ])
+                    let retryRes = try await client.call("runtime.inspect", params: [
+                        "session_id": activeSession?.id ?? "",
+                    ])
+                    if let retrySnap = retryRes["snapshot"] as? [String: Any],
+                       let retryDecoded = RuntimeInspectionSnapshotModel.decode(from: retrySnap) {
+                        applyRuntimeInspectionSnapshot(retryDecoded)
+                        return
+                    }
+                }
+                applyRuntimeInspectionSnapshot(decoded)
+            }
+        } catch {
+            // Non-fatal if background service not ready
+        }
+    }
+
+    public func refreshWorkspaceDiff(scope: String? = nil) async {
+        guard let ws = activeSession?.workspaceRoot else {
+            workspaceDiff = nil
+            return
+        }
+        if let scope {
+            diffScope = scope
+        }
+        isLoadingDiff = true
+        defer { isLoadingDiff = false }
+
+        do {
+            let res = try await client.call("workspace.diff", params: [
+                "workspace_root": ws,
+                "scope": diffScope,
+            ])
+            let rawFiles = (res["files"] as? [[String: Any]]) ?? []
+            let files: [DiffFileItem] = rawFiles.compactMap { f in
+                guard let path = f["path"] as? String else { return nil }
+                let rawHunks = (f["hunks"] as? [[String: Any]]) ?? []
+                let hunks: [DiffHunkItem] = rawHunks.enumerated().map { hIdx, h in
+                    let header = (h["header"] as? String) ?? "@@"
+                    let rawLines = (h["lines"] as? [[String: Any]]) ?? []
+                    let lines: [DiffLineItem] = rawLines.enumerated().map { lIdx, l in
+                        DiffLineItem(
+                            id: "\(path)-h\(hIdx)-l\(lIdx)",
+                            kind: (l["kind"] as? String) ?? "ctx",
+                            oldLine: l["old_line"] as? Int,
+                            newLine: l["new_line"] as? Int,
+                            text: (l["text"] as? String) ?? ""
+                        )
+                    }
+                    return DiffHunkItem(id: "\(path)-h\(hIdx)", header: header, lines: lines)
+                }
+                return DiffFileItem(
+                    path: path,
+                    status: (f["status"] as? String) ?? "M",
+                    added: (f["added"] as? Int) ?? 0,
+                    removed: (f["removed"] as? Int) ?? 0,
+                    hunks: hunks
+                )
+            }
+            self.workspaceDiff = WorkspaceDiffReport(
+                isGit: (res["is_git"] as? Bool) ?? false,
+                root: (res["root"] as? String) ?? ws,
+                branch: res["branch"] as? String,
+                baseBranch: res["base_branch"] as? String,
+                scope: (res["scope"] as? String) ?? diffScope,
+                totalAdded: (res["total_added"] as? Int) ?? 0,
+                totalRemoved: (res["total_removed"] as? Int) ?? 0,
+                fileCount: (res["file_count"] as? Int) ?? files.count,
+                untrackedCount: (res["untracked_count"] as? Int) ?? 0,
+                truncated: (res["truncated"] as? Bool) ?? false,
+                files: files
+            )
+        } catch {
+            // Non-fatal if repo is plain directory without git
+        }
+    }
+
+    public func handleVisualInteraction(blockID: String, action: String, value: Any, blockRevision: Int? = nil) async {
+        guard VisualEngineLimits.allowedActions.contains(action) else { return }
+        var params: [String: Any] = [
+            "session_id": activeSession?.id ?? "",
+            "block_id": blockID,
+            "request_id": UUID().uuidString,
+            "action": action,
+            "value": value,
+        ]
+        if let blockRevision {
+            params["block_revision"] = blockRevision
+        }
+        _ = try? await client.call("interaction.submit", params: params)
+        switch action {
+        case "refresh_diff":
+            await refreshWorkspaceDiff()
+        case "set_diff_scope":
+            if let s = value as? String {
+                await refreshWorkspaceDiff(scope: s)
+            }
+        case "open_diff_drawer":
+            showChangesDrawer = true
+            await refreshWorkspaceDiff()
+        case "open_system_settings":
+            if let target = value as? String, VisualEngineLimits.allowedSettingsTargets.contains(target) {
+                switch target {
+                case "accessibility":
+                    privacy.requestAccessibility()
+                case "screen_recording":
+                    privacy.requestScreenRecording()
+                default:
+                    privacy.openPrivacyPane(forTarget: target)
+                }
+                interactionFeedback = "Opened macOS System Settings"
+            }
+        case "ask_followup":
+            if let prompt = value as? String, !prompt.isEmpty {
+                draftPrompt = prompt
+                await sendDraft()
+            }
+        case "select_option", "update_slider":
+            interactionFeedback = "Updated control"
+        default:
+            break
+        }
+    }
+
+    private func decodeSessionItem(_ raw: [String: Any]) -> SessionItem? {
+        guard let id = raw["id"] as? String,
+              let cwd = raw["cwd"] as? String else { return nil }
+        let ws = raw["workspaceRoot"] as? String
+        let titleRaw = (raw["title"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let title = (titleRaw?.isEmpty == false) ? titleRaw! : (ws == nil ? "New chat" : URL(fileURLWithPath: cwd).lastPathComponent)
+        return SessionItem(
+            id: id,
+            cwd: cwd,
+            workspaceRoot: ws,
+            title: title,
+            model: raw["model"] as? String,
+            provider: raw["provider"] as? String,
+            updatedAt: (raw["updatedAt"] as? String) ?? ""
+        )
+    }
+
+    public static func decodeApprovalPrompt(
+        requestID: String,
+        sessionID: String,
+        approval: [String: Any],
+        targetAppName: String? = nil
+    ) -> ApprovalPrompt {
+        let toolName = (approval["toolName"] as? String) ?? "Action"
+        let rawReason = ((approval["reason"] as? String) ?? (approval["summary"] as? String) ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let effects = approval["effects"] as? [String: Any]
+        let pathsWritten = (effects?["pathsWritten"] as? [String]) ?? []
+        let pathsRead = (effects?["pathsRead"] as? [String]) ?? []
+        let choices = (approval["choices"] as? [String]) ?? []
+        let allowSession = choices.isEmpty ? (toolName != "Bash") : choices.contains("allow_session")
+
+        var targetPreview = ""
+        var explanation = rawReason
+        var commandPrefix: String?
+
+        if rawReason.hasPrefix("Execute Bash:") {
+            let cmd = String(rawReason.dropFirst("Execute Bash:".count))
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            targetPreview = cmd
+            explanation = "Shell command requires approval in current permission mode."
+            commandPrefix = extractCommandPrefix(from: cmd)
+        } else if let path = pathsWritten.first ?? pathsRead.first, !path.isEmpty {
+            targetPreview = path
+            explanation = !pathsWritten.isEmpty
+                ? "Modify workspace file."
+                : "Read path outside active workspace."
+        } else if let colonRange = rawReason.range(of: ": ") {
+            explanation = String(rawReason[..<colonRange.lowerBound])
+            targetPreview = String(rawReason[colonRange.upperBound...])
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+        } else if !rawReason.isEmpty {
+            targetPreview = rawReason
+            explanation = "Tool call requires approval."
+        } else {
+            targetPreview = toolName
+            explanation = "Soteria needs permission to run \(toolName)."
+        }
+
+        let appSuffix = targetAppName.map { " in \($0)" } ?? ""
+        return ApprovalPrompt(
+            id: requestID,
+            sessionID: sessionID,
+            toolName: toolName,
+            headline: "\(toolName)\(appSuffix)",
+            explanation: explanation,
+            targetPreview: targetPreview,
+            commandPrefix: commandPrefix,
+            allowSession: allowSession
+        )
+    }
+
+    private static func extractCommandPrefix(from command: String) -> String? {
+        let firstSegment = command
+            .split(whereSeparator: { "|;&\n".contains($0) })
+            .first
+            .map(String.init) ?? command
+        let tokens = firstSegment
+            .split(whereSeparator: \.isWhitespace)
+            .map(String.init)
+            .filter { tok in
+                guard let eq = tok.firstIndex(of: "=") else { return true }
+                return eq == tok.startIndex
+            }
+        guard let progRaw = tokens.first else { return nil }
+        let prog = URL(fileURLWithPath: progRaw).lastPathComponent.lowercased()
+        guard !prog.isEmpty else { return nil }
+        let multiWord: Set<String> = ["git", "cargo", "npm", "pnpm", "yarn", "bun", "swift", "python", "python3", "uv", "go"]
+        if multiWord.contains(prog), tokens.count >= 2, !tokens[1].hasPrefix("-") {
+            return "\(prog) \(tokens[1].lowercased())"
+        }
+        return prog
+    }
+
+    private func friendlyToolLabel(name: String, args: String) -> String {
+        switch name {
+        case "Read": return "Reading file"
+        case "Edit": return "Updating file"
+        case "ApplyPatch": return "Patching file"
+        case "Write": return "Writing file"
+        case "Bash": return "Running command"
+        case "Glob", "Grep": return "Searching project"
+        case "WebSearch", "WebFetch": return "Checking web"
+        case "computer_annotate": return "Highlighting on screen"
+        case "computer_observe": return "Observing screen"
+        case "computer_click": return "Clicking on screen"
+        case "computer_type", "computer_press": return "Typing in app"
+        case "computer_scroll": return "Scrolling window"
+        case "ComputerUse":
+            return selectedTargetApp.map { "Using \($0.name)" } ?? "Controlling screen"
+        default:
+            return args.isEmpty ? name : name
+        }
+    }
+
+    private func shortModelLabel(_ full: String) -> String {
+        if let last = full.split(separator: "/").last {
+            return String(last)
+        }
+        return full
+    }
+
+    /// Filters raw SQLite runtime records into clean human chat messages.
+    /// Internal chain-of-thought (`thinking`) and raw JSON (`turn_end`) are never shown as chat bubbles,
+    /// and intermediate exploration/status steps within a single turn are grouped into one collapsible activity card.
+    public static func decodeMessageHistory(_ rawMsgs: [[String: Any]]) -> [ChatMessage] {
+        var result: [ChatMessage] = []
+        var pendingTools: [ToolActivity] = []
+        var pendingStatusNotes: [String] = []
+        var pendingBlocks: [VisualBlock] = []
+        var pendingInspection: RuntimeInspectionSnapshotModel?
+
+        func hasMoreToolsInCurrentTurn(after index: Int) -> Bool {
+            var cursor = index + 1
+            while cursor < rawMsgs.count {
+                let nextRole = (rawMsgs[cursor]["role"] as? String) ?? ""
+                if nextRole == "user" || nextRole == "turn_end" {
+                    return false
+                }
+                if nextRole == "tool" {
+                    return true
+                }
+                cursor += 1
+            }
+            return false
+        }
+
+        func flushPending(asID id: String, error: String? = nil) {
+            guard !pendingTools.isEmpty
+                || !pendingStatusNotes.isEmpty
+                || !pendingBlocks.isEmpty
+                || pendingInspection != nil
+                || error != nil else { return }
+            result.append(ChatMessage(
+                id: id,
+                role: "assistant",
+                content: "",
+                toolSteps: pendingTools,
+                statusNotes: pendingStatusNotes,
+                visualBlocks: pendingBlocks,
+                runtimeInspection: pendingInspection,
+                errorBanner: error
+            ))
+            pendingTools.removeAll()
+            pendingStatusNotes.removeAll()
+            pendingBlocks.removeAll()
+            pendingInspection = nil
+        }
+
+        for (idx, m) in rawMsgs.enumerated() {
+            guard let mid = m["id"] as? String,
+                  let role = m["role"] as? String,
+                  let content = m["content"] as? String else { continue }
+
+            switch role {
+            case "user":
+                flushPending(asID: "\(mid)-tools")
+                result.append(ChatMessage(id: mid, role: "user", content: content, toolSteps: [], errorBanner: nil))
+            case "thinking":
+                continue
+            case "tool":
+                pendingTools.append(toolStep(fromStoredJSON: content, fallbackID: mid))
+            case "ui_block":
+                if let data = content.data(using: .utf8),
+                   let rawObj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                    pendingBlocks.append(VisualBlock.decode(from: rawObj, fallbackID: mid))
+                }
+            case "runtime_inspection":
+                if let data = content.data(using: .utf8),
+                   let rawObj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                   let snap = RuntimeInspectionSnapshotModel.decode(from: rawObj) {
+                    pendingInspection = snap
+                }
+            case "assistant":
+                let trimmed = content.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmed.isEmpty else { continue }
+
+                // If more tool steps follow in this same turn and this message is a brief intermediate
+                // status update (no fenced code/diff block), fold it into the turn's single activity card.
+                let isIntermediateStatus = hasMoreToolsInCurrentTurn(after: idx)
+                    && !trimmed.contains("```")
+                    && trimmed.count <= 280
+                if isIntermediateStatus {
+                    pendingStatusNotes.append(trimmed)
+                } else {
+                    result.append(ChatMessage(
+                        id: mid,
+                        role: "assistant",
+                        content: content,
+                        toolSteps: pendingTools,
+                        statusNotes: pendingStatusNotes,
+                        visualBlocks: pendingBlocks,
+                        runtimeInspection: pendingInspection,
+                        errorBanner: nil
+                    ))
+                    pendingTools.removeAll()
+                    pendingStatusNotes.removeAll()
+                    pendingBlocks.removeAll()
+                    pendingInspection = nil
+                }
+            case "turn_end":
+                if let data = content.data(using: .utf8),
+                   let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                    let durMs = obj["duration_ms"] as? Int
+                    let errRaw = (obj["error"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let errStr = (errRaw?.isEmpty == false) ? errRaw : nil
+                    if !pendingTools.isEmpty || !pendingStatusNotes.isEmpty || !pendingBlocks.isEmpty || pendingInspection != nil {
+                        flushPending(asID: "\(mid)-tools", error: errStr)
+                    } else if let errStr {
+                        if let lastIdx = result.indices.last, result[lastIdx].role == "assistant" {
+                            let prev = result[lastIdx]
+                            result[lastIdx] = ChatMessage(
+                                id: prev.id,
+                                role: prev.role,
+                                content: prev.content,
+                                toolSteps: prev.toolSteps,
+                                statusNotes: prev.statusNotes,
+                                visualBlocks: prev.visualBlocks,
+                                runtimeInspection: prev.runtimeInspection,
+                                durationMs: durMs ?? prev.durationMs,
+                                errorBanner: errStr
+                            )
+                        } else {
+                            result.append(ChatMessage(
+                                id: "\(mid)-error",
+                                role: "assistant",
+                                content: "",
+                                toolSteps: [],
+                                durationMs: durMs,
+                                errorBanner: errStr
+                            ))
+                        }
+                    }
+                    if let durMs, let lastIdx = result.indices.last, result[lastIdx].role == "assistant", result[lastIdx].durationMs == nil {
+                        let prev = result[lastIdx]
+                        result[lastIdx] = ChatMessage(
+                            id: prev.id,
+                            role: prev.role,
+                            content: prev.content,
+                            toolSteps: prev.toolSteps,
+                            statusNotes: prev.statusNotes,
+                            visualBlocks: prev.visualBlocks,
+                            runtimeInspection: prev.runtimeInspection,
+                            durationMs: durMs,
+                            errorBanner: prev.errorBanner
+                        )
+                    }
+                } else if !pendingTools.isEmpty || !pendingStatusNotes.isEmpty || !pendingBlocks.isEmpty || pendingInspection != nil {
+                    flushPending(asID: "\(mid)-tools")
+                }
+            default:
+                continue
+            }
+        }
+        flushPending(asID: "tail-tools")
+        return result
+    }
+
+    private static func toolStep(fromStoredJSON raw: String, fallbackID: String) -> ToolActivity {
+        guard let data = raw.data(using: .utf8),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return ToolActivity(id: fallbackID, name: "tool", summary: "Completed step", completed: true, isError: false)
+        }
+        let isErr = (obj["is_error"] as? Bool) ?? false
+        let toolName = (obj["tool_name"] as? String) ?? ""
+        let args = (obj["arguments"] as? [String: Any]) ?? [:]
+        var resolvedName = toolName.isEmpty ? "tool" : toolName
+        let summary: String
+        if let cmd = args["command"] as? String ?? args["cmd"] as? String, !cmd.isEmpty {
+            resolvedName = "Bash"
+            let snippet = String(cmd.trimmingCharacters(in: .whitespacesAndNewlines).prefix(42))
+            summary = "Ran \(snippet)"
+        } else if let q = args["query"] as? String, !q.isEmpty {
+            resolvedName = "WebSearch"
+            summary = "Searched \"\(String(q.prefix(36)))\""
+        } else if let urlStr = args["url"] as? String, !urlStr.isEmpty {
+            resolvedName = "WebFetch"
+            let host = URL(string: urlStr)?.host ?? urlStr
+            summary = "Opened \(host)"
+        } else if let pat = args["pattern"] as? String, !pat.isEmpty {
+            if toolName == "Grep" {
+                resolvedName = "Grep"
+                summary = "Searched \(pat)"
+            } else {
+                resolvedName = "Glob"
+                summary = "Explored \(pat)"
+            }
+        } else if let path = args["file_path"] as? String ?? args["path"] as? String, !path.isEmpty {
+            let fileName = URL(fileURLWithPath: path).lastPathComponent
+            if toolName == "ApplyPatch" || args["patch"] != nil {
+                resolvedName = "ApplyPatch"
+                summary = "Patched \(fileName)"
+            } else if toolName == "Edit" || args["old_string"] != nil || args["new_string"] != nil || args["edits"] != nil {
+                resolvedName = "Edit"
+                summary = "Edited \(fileName)"
+            } else if toolName == "Write" {
+                resolvedName = "Write"
+                summary = "Created \(fileName)"
+            } else {
+                resolvedName = "Read"
+                summary = "Read \(fileName)"
+            }
+        } else if let sec = args["section"] as? String {
+            resolvedName = "RuntimeStatus"
+            summary = "Checked runtime (\(sec))"
+        } else if args["action"] != nil || args["target"] != nil {
+            resolvedName = "ComputerUse"
+            summary = "Looked at App"
+        } else if let preSummary = obj["summary"] as? String, !preSummary.isEmpty {
+            summary = preSummary
+        } else {
+            summary = isErr ? "Step failed" : "Completed step"
+        }
+        return ToolActivity(id: fallbackID, name: resolvedName, summary: summary, completed: true, isError: isErr)
+    }
+}

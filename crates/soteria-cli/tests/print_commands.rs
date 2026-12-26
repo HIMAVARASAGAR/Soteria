@@ -62,7 +62,7 @@ fn local_diagnostics_run_without_credentials_or_transcript_messages() {
         ("/permissions", "Trust mode:"),
         ("/rename Incident Review", "Session renamed"),
         ("/tag sec-audit", "Session tagged"),
-        ("/connectors", "Exa Hosted Web Search"),
+        ("/connectors", "Native WebKit Browser"),
         ("/mcp list", "No MCP servers"),
         ("/plugin list", "No plugins installed"),
         ("/hooks list", "No hooks registered"),

@@ -44,6 +44,7 @@ fn base_state(palette: SoteriaPaletteId) -> AppStateSnapshot {
         scroll_from_bottom: 0,
         focus: FocusTarget::Composer,
         modal: ModalState::None,
+        ui_store: soteria_core::ui_protocol::UiLifecycleStore::new(),
         last_tokens: Some((1200, 145)),
         modal_tx: None,
         notice_tx: None,

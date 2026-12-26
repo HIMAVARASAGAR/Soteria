@@ -30,12 +30,12 @@ impl AnthropicAdapter {
             .connect_timeout(std::time::Duration::from_secs(15))
             .build()
             .map_err(|e| ProviderError::Transport(e.to_string()))?;
-        let base_url = cfg
+        let raw_base = cfg
             .base_url
-            .clone()
-            .unwrap_or_else(|| "https://api.anthropic.com".into())
-            .trim_end_matches('/')
-            .to_string();
+            .as_deref()
+            .unwrap_or("https://api.anthropic.com");
+        let base_url =
+            crate::discovery::normalize_provider_base_url(ProviderKind::Anthropic, raw_base);
         Ok(Self {
             client,
             base_url,

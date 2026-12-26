@@ -73,13 +73,29 @@ impl<'a> Entry<'a> {
                 Some(format!("- Tool `{name}` ({status})"))
             }
             Self::Note { role, text } => {
-                let heading = if *role == "user" { "User" } else { "Assistant" };
-                let first = text.lines().next().filter(|l| !l.is_empty())?;
-                let end = first
-                    .char_indices()
-                    .nth(120)
-                    .map_or(first.len(), |(n, _)| n);
-                Some(format!("- {heading}: {}", &first[..end]))
+                if *role == "user" {
+                    let collapsed = text
+                        .lines()
+                        .map(str::trim)
+                        .filter(|l| !l.is_empty())
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    if collapsed.is_empty() {
+                        return None;
+                    }
+                    let end = collapsed
+                        .char_indices()
+                        .nth(400)
+                        .map_or(collapsed.len(), |(n, _)| n);
+                    Some(format!("- User: {}", &collapsed[..end]))
+                } else {
+                    let first = text.lines().next().filter(|l| !l.is_empty())?;
+                    let end = first
+                        .char_indices()
+                        .nth(120)
+                        .map_or(first.len(), |(n, _)| n);
+                    Some(format!("- Assistant: {}", &first[..end]))
+                }
             }
         }
     }
@@ -91,11 +107,35 @@ pub fn compact_conversation_history(
     keep_recent: usize,
     memory: Option<&VirtualConversationMemory>,
 ) -> Option<CompactionOutcome> {
-    let count = messages.len().checked_sub(keep_recent)?;
+    let mut count = messages.len().checked_sub(keep_recent)?;
+    // Never split an Assistant(tool_calls) message from its corresponding Tool result messages.
+    while count > 0 && matches!(messages.get(count), Some(ProviderMessage::Tool { .. })) {
+        count -= 1;
+    }
     if count < 2 || messages.len() < 3 {
         return None;
     }
     let (prefix, tail) = messages.split_at(count);
+
+    // Carry forward prior `[Compacted ...]` summary lines so re-compaction is non-destructive.
+    let mut prior_summary_lines: Vec<String> = Vec::new();
+    for msg in prefix {
+        if let ProviderMessage::System { content } = msg
+            && content.starts_with("[Compacted ")
+        {
+            for line in content.lines().skip(1) {
+                let trimmed = line.trim();
+                if !trimmed.is_empty() {
+                    prior_summary_lines.push(trimmed.to_string());
+                }
+            }
+        }
+    }
+    if prior_summary_lines.len() > 8 {
+        let drop_n = prior_summary_lines.len() - 8;
+        prior_summary_lines.drain(..drop_n);
+    }
+
     let entries = prefix.iter().filter_map(Entry::extract);
     if let Some(index) = memory {
         let stamp = Utc::now().to_rfc3339();
@@ -103,10 +143,8 @@ pub fn compact_conversation_history(
         // Index availability has never been a prerequisite for compaction.
         let _ = index.ingest_items(session_id, &batch);
     }
-    let lines = entries
-        .filter_map(|e| e.excerpt())
-        .take(14)
-        .collect::<Vec<_>>();
+    let mut lines = prior_summary_lines;
+    lines.extend(entries.filter_map(|e| e.excerpt()).take(14));
     let anchor = ProviderMessage::System {
         content: format!(
             "[Compacted {count} prior messages — searchable via virtual memory]\n{}",
@@ -198,7 +236,7 @@ mod regression {
     fn limits_apply_to_summary_only() {
         let dir = std::env::temp_dir().join(Uuid::new_v4().to_string());
         let memory = VirtualConversationMemory::open_in_dir(&dir);
-        let mut v = vec![note(&"λ".repeat(121)), note("\nskip")];
+        let mut v = vec![note(&"λ".repeat(401)), note("   \n   ")];
         for j in 0..15 {
             v.push(note(&format!("round {j}")));
         }
@@ -206,7 +244,7 @@ mod regression {
         let out = compact_conversation_history("sample", &mut v, 0, Some(&memory)).unwrap();
         let System { content } = &v[0] else { panic!() };
         assert_eq!(content.lines().count(), 15);
-        assert_eq!(content.matches('λ').count(), 120);
+        assert_eq!(content.matches('λ').count(), 400);
         assert!(!content.contains("violetneedle"));
         assert_eq!(out.remaining_messages, 1);
         assert_eq!(
@@ -230,5 +268,73 @@ mod regression {
         assert!(compact_conversation_history("offline", &mut rows, 1, Some(&index)).is_some());
         assert_eq!(rows.len(), 2);
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn compaction_preserves_tool_call_pair_boundary_and_carries_forward_prior_summary() {
+        use soteria_providers::ToolCallItem;
+
+        let mut msgs = vec![
+            User {
+                content: "First task: inspect Cargo.toml\nand check edition".into(),
+            },
+            Assistant {
+                content: Some("Inspecting Cargo.toml".into()),
+                tool_calls: vec![],
+            },
+            User {
+                content: "Now read src/lib.rs".into(),
+            },
+            Assistant {
+                content: None,
+                tool_calls: vec![ToolCallItem {
+                    id: "tc_1".into(),
+                    name: "Read".into(),
+                    arguments: serde_json::json!({"file_path": "src/lib.rs"}),
+                    thought_signature: None,
+                }],
+            },
+            Tool {
+                tool_call_id: "tc_1".into(),
+                name: "Read".into(),
+                content: "1 | pub fn hello() {}".into(),
+                is_error: false,
+            },
+            Assistant {
+                content: Some("Done reading.".into()),
+                tool_calls: vec![],
+            },
+        ];
+
+        // keep_recent = 2 would naively split right between Assistant(tc_1) and Tool(tc_1).
+        // Compaction MUST pull Assistant(tc_1) into the kept tail so tail never starts with Tool.
+        let out = compact_conversation_history("s-tool-pair", &mut msgs, 2, None).unwrap();
+        assert_eq!(out.compacted_messages, 3);
+        assert!(
+            matches!(&msgs[0], System { content } if content.contains("First task: inspect Cargo.toml and check edition"))
+        );
+        assert!(matches!(
+            &msgs[1],
+            Assistant { tool_calls, .. } if tool_calls.len() == 1 && tool_calls[0].id == "tc_1"
+        ));
+        assert!(matches!(&msgs[2], Tool { tool_call_id, .. } if tool_call_id == "tc_1"));
+
+        // Add more messages and re-compact: prior `[Compacted ...]` summary lines MUST carry forward!
+        msgs.push(User {
+            content: "Next step: run tests".into(),
+        });
+        msgs.push(Assistant {
+            content: Some("Tests passed.".into()),
+            tool_calls: vec![],
+        });
+        let out2 = compact_conversation_history("s-tool-pair", &mut msgs, 2, None).unwrap();
+        assert!(out2.compacted_messages >= 2);
+        let System { content } = &msgs[0] else {
+            panic!("expected compacted system anchor");
+        };
+        assert!(
+            content.contains("First task: inspect Cargo.toml and check edition"),
+            "prior summary line was lost on re-compaction: {content}"
+        );
     }
 }

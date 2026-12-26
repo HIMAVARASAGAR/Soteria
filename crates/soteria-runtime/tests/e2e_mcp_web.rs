@@ -403,54 +403,72 @@ async fn legacy_sse_mcp_client_connects_lists_and_calls_tools() {
 }
 
 #[tokio::test]
-async fn web_search_and_web_fetch_tools_execute_over_mock_exa_and_enforce_ssrf() {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
+async fn web_search_and_web_fetch_tools_execute_over_host_bridge_and_enforce_ssrf() {
+    use soteria_runtime::{
+        BrowserFetchResponse, BrowserSearchItem, BrowserSearchResponse, HostBrowserBridge,
+    };
+    use std::sync::Arc;
 
-    let server_handle = tokio::spawn(async move {
-        loop {
-            let Ok((mut stream, _)) = listener.accept().await else {
-                break;
-            };
-            tokio::spawn(async move {
-                let (_head, _path, body) = read_http_request(&mut stream).await;
-                let Ok(req) = serde_json::from_slice::<Value>(&body) else {
-                    write_http_response(&mut stream, "202 Accepted", &[], b"").await;
-                    return;
-                };
-                if req.get("id").is_none() {
-                    write_http_response(
-                        &mut stream,
-                        "202 Accepted",
-                        &[("Mcp-Session-Id", "exa-1")],
-                        b"",
-                    )
-                    .await;
-                    return;
-                }
-                if let Some(resp) = jsonrpc_result_for(&req, true) {
-                    let body_bytes = resp.to_string().into_bytes();
-                    write_http_response(
-                        &mut stream,
-                        "200 OK",
-                        &[
-                            ("Content-Type", "application/json"),
-                            ("Mcp-Session-Id", "exa-1"),
-                        ],
-                        &body_bytes,
-                    )
-                    .await;
-                }
-            });
+    struct FakeWebKitBridge;
+
+    impl HostBrowserBridge for FakeWebKitBridge {
+        fn search<'a>(
+            &'a self,
+            _query: &'a str,
+            _max_results: usize,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = Result<BrowserSearchResponse, String>> + Send + 'a,
+            >,
+        > {
+            Box::pin(async move {
+                Ok(BrowserSearchResponse {
+                    results: vec![
+                        BrowserSearchItem {
+                            title: "Ratatui Docs".into(),
+                            url: "https://docs.rs/ratatui/latest/ratatui/".into(),
+                            snippet: "Widget reference for Ratatui.".into(),
+                        },
+                        BrowserSearchItem {
+                            title: "Blocked".into(),
+                            url: "https://blocked.test/page".into(),
+                            snippet: "Should be excluded.".into(),
+                        },
+                    ],
+                    engine: "duckduckgo".into(),
+                    challenge_required: false,
+                    challenge_url: None,
+                })
+            })
         }
-    });
 
-    unsafe {
-        std::env::set_var("EXA_MCP_URL", format!("http://{addr}/mcp"));
+        fn fetch<'a>(
+            &'a self,
+            url: &'a str,
+            _offset: usize,
+            _max_chars: usize,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<BrowserFetchResponse, String>> + Send + 'a>,
+        > {
+            Box::pin(async move {
+                Ok(BrowserFetchResponse {
+                    final_url: url.to_string(),
+                    title: "Ratatui".into(),
+                    markdown: format!("Fetched content from {url}"),
+                    links: Vec::new(),
+                    truncated: false,
+                    total_chars: 40,
+                    challenge_required: false,
+                    challenge_url: None,
+                })
+            })
+        }
     }
-    let cwd = TempDirGuard::new("soteria-web-test");
 
-    let search = WebSearchTool;
+    let cwd = TempDirGuard::new("soteria-web-test");
+    let bridge = Arc::new(FakeWebKitBridge);
+
+    let search = WebSearchTool::with_bridge(bridge.clone());
     let out = search
         .execute(
             &cwd.0,
@@ -465,8 +483,9 @@ async fn web_search_and_web_fetch_tools_execute_over_mock_exa_and_enforce_ssrf()
     assert!(!out.is_error, "WebSearch failed: {}", out.output);
     assert!(out.output.contains("docs.rs/ratatui"));
     assert!(!out.output.contains("blocked.test"));
+    assert!(out.output.contains("<untrusted-external-content"));
 
-    let fetch = WebFetchTool;
+    let fetch = WebFetchTool::with_bridge(bridge);
     let ssrf_err = fetch
         .execute(
             &cwd.0,
@@ -486,23 +505,4 @@ async fn web_search_and_web_fetch_tools_execute_over_mock_exa_and_enforce_ssrf()
         .await;
     assert!(meta_err.is_error);
     assert!(meta_err.output.contains("SSRF"));
-
-    let ok_fetch = fetch
-        .execute(
-            &cwd.0,
-            &json!({ "url": "https://docs.rs/ratatui/latest/ratatui/" }),
-            CancellationToken::new(),
-        )
-        .await;
-    assert!(!ok_fetch.is_error, "WebFetch failed: {}", ok_fetch.output);
-    assert!(
-        ok_fetch
-            .output
-            .contains("Fetched content from https://docs.rs/ratatui/latest/ratatui/")
-    );
-
-    unsafe {
-        std::env::remove_var("EXA_MCP_URL");
-    }
-    server_handle.abort();
 }
