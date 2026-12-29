@@ -994,6 +994,11 @@ static BOOL try_ax_press_chain(AXUIElementRef el) {
     return NO;
 }
 
+// Intentional Background-mode click boundary:
+// Uses `kCGEventSourceStatePrivate` + `CGEventPostToPid` (without global cursor motion or
+// `kCGHIDEventTap`) so synthetic Coding Chat Background clicks never hijack the user's physical
+// cursor — intentionally distinct from Wingman / Drive mode's global HID tap + eased cursor glide
+// in `macos/SoteriaApp/Sources/Soteria/Desktop/ClickArchitecture.swift`.
 int soteria_macos_click(int pid,
                         uint32_t wid,
                         double x,
@@ -1084,6 +1089,12 @@ int soteria_macos_click(int pid,
             evDown = kCGEventOtherMouseDown;
             evUp = kCGEventOtherMouseUp;
         }
+        // Unified ClickPhysics timing & event-synthesis profile (parity with Swift ClickPhysics).
+        static const useconds_t kClickHoverSettleUs = 35000;
+        static const useconds_t kClickPressHoldUs = 30000;
+        static const useconds_t kClickInterClickGapUs = 25000;
+        static const useconds_t kClickPostSettleUs = 150000;
+
         int clicks = num_clicks > 0 ? MIN(num_clicks, 3) : 1;
         CGEventRef moveEv = CGEventCreateMouseEvent(src, kCGEventMouseMoved, pt, btn);
         if (moveEv) {
@@ -1091,26 +1102,30 @@ int soteria_macos_click(int pid,
             CGEventPostToPid((pid_t)pid, moveEv);
             CFRelease(moveEv);
         }
+        usleep(kClickHoverSettleUs);
         for (int c = 1; c <= clicks; c++) {
+            int64_t evNum = (int64_t)c;
             CGEventRef dEv = CGEventCreateMouseEvent(src, evDown, pt, btn);
             CGEventRef uEv = CGEventCreateMouseEvent(src, evUp, pt, btn);
             if (dEv) {
                 CGEventSetIntegerValueField(dEv, kCGMouseEventClickState, c);
+                CGEventSetIntegerValueField(dEv, kCGMouseEventNumber, evNum);
                 CGEventSetFlags(dEv, (CGEventFlags)hold_flags);
                 CGEventPostToPid((pid_t)pid, dEv);
                 CFRelease(dEv);
             }
-            usleep(12000);
+            usleep(kClickPressHoldUs);
             if (uEv) {
                 CGEventSetIntegerValueField(uEv, kCGMouseEventClickState, c);
+                CGEventSetIntegerValueField(uEv, kCGMouseEventNumber, evNum);
                 CGEventSetFlags(uEv, (CGEventFlags)hold_flags);
                 CGEventPostToPid((pid_t)pid, uEv);
                 CFRelease(uEv);
             }
-            if (c < clicks) usleep(25000);
+            if (c < clicks) usleep(kClickInterClickGapUs);
         }
         CFRelease(src);
-        usleep(40000);
+        usleep(kClickPostSettleUs);
         if (out_restored) *out_restored = restore_focus_if_stolen(prior_pid, (pid_t)pid);
         copy_cstr(@"PidMouse", channel_buf, channel_cap);
         return 0;
@@ -1240,12 +1255,26 @@ int soteria_macos_type_text(int pid,
         }
         if (has_xy) {
             CGPoint pt = CGPointMake(x, y);
+            // Unified ClickPhysics timing & event-synthesis profile (parity with soteria_macos_click & Swift ClickPhysics).
+            CGEventRef moveEv = CGEventCreateMouseEvent(src, kCGEventMouseMoved, pt, kCGMouseButtonLeft);
+            if (moveEv) { CGEventPostToPid((pid_t)pid, moveEv); CFRelease(moveEv); }
+            usleep(35000);
             CGEventRef dEv = CGEventCreateMouseEvent(src, kCGEventLeftMouseDown, pt, kCGMouseButtonLeft);
             CGEventRef uEv = CGEventCreateMouseEvent(src, kCGEventLeftMouseUp, pt, kCGMouseButtonLeft);
-            if (dEv) { CGEventPostToPid((pid_t)pid, dEv); CFRelease(dEv); }
-            usleep(12000);
-            if (uEv) { CGEventPostToPid((pid_t)pid, uEv); CFRelease(uEv); }
-            usleep(40000);
+            if (dEv) {
+                CGEventSetIntegerValueField(dEv, kCGMouseEventClickState, 1);
+                CGEventSetIntegerValueField(dEv, kCGMouseEventNumber, 1);
+                CGEventPostToPid((pid_t)pid, dEv);
+                CFRelease(dEv);
+            }
+            usleep(30000);
+            if (uEv) {
+                CGEventSetIntegerValueField(uEv, kCGMouseEventClickState, 1);
+                CGEventSetIntegerValueField(uEv, kCGMouseEventNumber, 1);
+                CGEventPostToPid((pid_t)pid, uEv);
+                CFRelease(uEv);
+            }
+            usleep(150000);
         }
         if (overwrite) {
             post_pid_keycode((pid_t)pid, src, 0, kCGEventFlagMaskCommand); // Cmd+A
@@ -1330,9 +1359,10 @@ int soteria_macos_key_and_scroll(int pid,
             return -1;
         }
 
-        // Refuse global OS app/desktop switchers and quit shortcuts
+        // Refuse global OS app/window switchers (Cmd+Tab=48, Cmd+`=50) and quit (Cmd+Q=12).
+        // Note: keycode 49 is Space (Cmd+Space / Spotlight), kept intentional and explicit.
         if (!is_scroll && (cg_flags & kCGEventFlagMaskCommand) &&
-            (keycode == 48 || keycode == 49 || keycode == 12)) {
+            (keycode == 48 || keycode == 50 || keycode == 12)) {
             copy_cstr(@"global_os_shortcut_blocked", channel_buf, channel_cap);
             return -1;
         }

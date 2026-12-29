@@ -303,12 +303,31 @@ fn numbered_page(text: &str, options: &Value) -> (usize, String) {
     )
 }
 
+fn should_skip_non_source_dir(name: &str) -> bool {
+    matches!(
+        name,
+        ".git" | "target" | ".build" | "node_modules" | "DerivedData" | ".next" | "dist"
+    )
+}
+
 fn workspace_files<'a>(
     workspace: &'a Path,
     root: &'a Path,
 ) -> impl Iterator<Item = ignore::DirEntry> + 'a {
     WalkBuilder::new(root)
         .hidden(false)
+        .git_ignore(true)
+        .git_global(true)
+        .git_exclude(true)
+        .filter_entry(|entry| {
+            if entry.file_type().is_some_and(|ft| ft.is_dir())
+                && let Some(name) = entry.file_name().to_str()
+                && should_skip_non_source_dir(name)
+            {
+                return false;
+            }
+            true
+        })
         .build()
         .filter_map(Result::ok)
         .filter(move |entry| {
@@ -741,10 +760,16 @@ impl RuntimeTool for ReadFileTool {
             Err(reason) => return err_res(reason.to_string(), "Path blocked".into()),
         };
         match tokio::fs::read_to_string(source).await {
-            Err(reason) => err_res(
-                format!("Failed to read {path}: {reason}"),
-                format!("Read failed: {reason}"),
-            ),
+            Err(reason) => {
+                let rel = Path::new(path)
+                    .strip_prefix(workspace_root)
+                    .unwrap_or_else(|_| Path::new(path))
+                    .display();
+                err_res(
+                    format!("Failed to read {rel}: {reason}"),
+                    format!("Read failed: {rel} ({reason})"),
+                )
+            }
             Ok(data) => {
                 let total_lines = data.lines().count();
                 let (start_idx, _) = parse_start_and_size(input);
@@ -1702,5 +1727,54 @@ mod batch_regression {
         );
 
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn glob_skips_heavy_non_source_dirs_and_read_error_includes_path() {
+        let dir = std::env::temp_dir().join(format!("soteria-glob-skip-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::create_dir_all(dir.join(".git/objects")).unwrap();
+        std::fs::create_dir_all(dir.join("target/debug")).unwrap();
+        std::fs::create_dir_all(dir.join(".build/checkouts")).unwrap();
+        std::fs::create_dir_all(dir.join("node_modules/pkg")).unwrap();
+        std::fs::write(dir.join("src/main.rs"), "fn main() {}").unwrap();
+        std::fs::write(dir.join(".git/objects/a.rs"), "").unwrap();
+        std::fs::write(dir.join("target/debug/b.rs"), "").unwrap();
+        std::fs::write(dir.join(".build/checkouts/c.rs"), "").unwrap();
+        std::fs::write(dir.join("node_modules/pkg/d.rs"), "").unwrap();
+
+        let res = GlobTool
+            .execute(
+                &dir,
+                &json!({ "pattern": "**/*.rs" }),
+                CancellationToken::new(),
+            )
+            .await;
+        assert!(!res.is_error);
+        assert!(res.output.contains("src/main.rs"), "output: {}", res.output);
+        assert!(!res.output.contains(".git/"), "output: {}", res.output);
+        assert!(!res.output.contains("target/"), "output: {}", res.output);
+        assert!(!res.output.contains(".build/"), "output: {}", res.output);
+        assert!(
+            !res.output.contains("node_modules/"),
+            "output: {}",
+            res.output
+        );
+
+        let missing_res = ReadFileTool
+            .execute(
+                &dir,
+                &json!({ "file_path": "src/does_not_exist.rs" }),
+                CancellationToken::new(),
+            )
+            .await;
+        assert!(missing_res.is_error);
+        assert!(
+            missing_res.summary.contains("src/does_not_exist.rs"),
+            "Read failed summary should include relative path: {}",
+            missing_res.summary
+        );
+
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

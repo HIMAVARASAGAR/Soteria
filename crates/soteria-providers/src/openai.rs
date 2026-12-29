@@ -91,6 +91,25 @@ impl OpenAiCompatibleAdapter {
             };
             body[key] = max.into();
         }
+        // Live-latency hygiene for OpenRouter and NVIDIA NIM fast visual-motor turns.
+        let is_fast_live_turn = req.max_tokens.is_some_and(|m| m <= 768)
+            && matches!(
+                req.reasoning,
+                crate::Reasoning::Effort("none" | "minimal" | "low")
+            );
+        if is_fast_live_turn {
+            if lower_base.contains("openrouter.ai") && body.get("provider").is_none() {
+                body["provider"] = json!({ "sort": "latency" });
+            }
+            let lower_model = req.model.to_ascii_lowercase();
+            let is_nim = lower_base.contains("nvidia.com");
+            let is_deepseek = lower_model.contains("deepseek");
+            let supports_thinking_toggle =
+                lower_model.contains("nemotron") || lower_model.contains("qwen3");
+            if is_nim && supports_thinking_toggle && !is_deepseek {
+                body["chat_template_kwargs"] = json!({ "enable_thinking": false });
+            }
+        }
         body
     }
 }
@@ -197,6 +216,8 @@ struct Responses {
     calls: BTreeMap<usize, PendingCall>,
     tags: ThinkTagFilter,
     finish: Option<String>,
+    saw_done_marker: bool,
+    saw_text: bool,
 }
 
 impl Responses {
@@ -274,24 +295,45 @@ impl Decoder for Responses {
                 .map(|s| StreamChunk::ThinkingDelta(s.into())),
         );
         if let Some(text) = delta["content"].as_str().filter(|s| !s.is_empty()) {
-            separated(self.tags.feed(text), out);
+            let parts = self.tags.feed(text);
+            if !parts.visible.is_empty() {
+                self.saw_text = true;
+            }
+            separated(parts, out);
         }
         for item in delta["tool_calls"].as_array().into_iter().flatten() {
             out.extend(self.fragment(item));
         }
         Ok(())
     }
-    fn finish(mut self) -> Vec<StreamChunk> {
+    fn on_done_marker(&mut self) {
+        self.saw_done_marker = true;
+    }
+    fn finish(mut self) -> Result<Vec<StreamChunk>, ProviderError> {
         let mut out = Vec::new();
-        separated(self.tags.flush(), &mut out);
+        let tail = self.tags.flush();
+        if !tail.visible.is_empty() {
+            self.saw_text = true;
+        }
+        separated(tail, &mut out);
+        let has_calls = !self.calls.is_empty();
         for pending in self.calls.into_values() {
             let fallback = format!("call_{}", pending.name);
             out.push(pending.complete(fallback));
         }
-        out.push(StreamChunk::Done {
-            finish_reason: self.finish.unwrap_or_else(|| "stop".into()),
-        });
-        out
+        let finish_reason = match self.finish {
+            Some(reason) => reason,
+            None if self.saw_done_marker => "stop".into(),
+            None if !self.saw_text && !has_calls => {
+                return Err(ProviderError::Transport(
+                    "Provider stream closed unexpectedly before producing output".into(),
+                ));
+            }
+            None if self.saw_text && !has_calls => "incomplete".into(),
+            None => "tool_calls".into(),
+        };
+        out.push(StreamChunk::Done { finish_reason });
+        Ok(out)
     }
 }
 
@@ -375,7 +417,7 @@ mod stream_tests {
         }
         assert!(matches!(&events[1],StreamChunk::ToolInputDelta{name:Some(n),..} if n=="ad"));
         assert!(
-            matches!(&stream.finish()[..],[StreamChunk::ToolCall(a),StreamChunk::ToolCall(b),StreamChunk::Done{..}] if a.id=="x" && b.id=="call_Read" && b.arguments==json!({}))
+            matches!(&stream.finish().unwrap()[..],[StreamChunk::ToolCall(a),StreamChunk::ToolCall(b),StreamChunk::Done{..}] if a.id=="x" && b.id=="call_Read" && b.arguments==json!({}))
         );
         let mut v = json!({"x_groq":{"usage":{"input_tokens":4}}});
         assert!(matches!(metering(&v),Some(StreamChunk::Usage(u)) if u.input_tokens==4));
@@ -401,7 +443,7 @@ mod stream_tests {
                 }
             }
         }));
-        let finished = stream.finish();
+        let finished = stream.finish().unwrap();
         let StreamChunk::ToolCall(tc) = &finished[0] else {
             panic!("expected ToolCall");
         };
@@ -483,5 +525,40 @@ mod reasoning_contract {
         let body = adapter.build_payload(&req);
         assert_eq!(body["max_tokens"], 4096);
         assert!(body.get("reasoning_effort").is_none());
+    }
+
+    #[test]
+    fn detects_abrupt_eof_and_preserves_clean_done_fallback() {
+        // 1. Abrupt EOF with zero output and no [DONE] / finish_reason -> retryable Transport error
+        let empty = Responses::default();
+        let err = empty.finish().unwrap_err();
+        assert!(
+            matches!(err, ProviderError::Transport(_)),
+            "expected Transport error on empty abrupt EOF, got {err:?}"
+        );
+
+        // 2. Abrupt EOF mid-text without [DONE] / finish_reason -> finish_reason: "incomplete"
+        let mut mid_text = Responses::default();
+        let mut out = Vec::new();
+        mid_text
+            .event(
+                json!({ "choices": [{ "delta": { "content": "partial reply" } }] }),
+                &mut out,
+            )
+            .unwrap();
+        let fin = mid_text.finish().unwrap();
+        assert!(matches!(
+            fin.last(),
+            Some(StreamChunk::Done { finish_reason }) if finish_reason == "incomplete"
+        ));
+
+        // 3. Clean [DONE] without finish_reason -> preserves "stop" fallback
+        let mut clean_done = Responses::default();
+        clean_done.on_done_marker();
+        let fin_done = clean_done.finish().unwrap();
+        assert!(matches!(
+            fin_done.last(),
+            Some(StreamChunk::Done { finish_reason }) if finish_reason == "stop"
+        ));
     }
 }

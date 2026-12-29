@@ -2573,4 +2573,275 @@ final class SoteriaTests: XCTestCase {
 
         state.exitWingman(expandMainWindow: false, resetSession: true)
     }
+
+    func testDisplayCoordinateMapperAllModesAndNegativeOriginSecondaryDisplay() {
+        let primary = CGRect(x: 0, y: 0, width: 1512, height: 982)
+        let secondaryNeg = CGRect(x: -1920, y: -120, width: 1920, height: 1080)
+        let provider: (CGDirectDisplayID) -> CGRect = { id in
+            id == 2 ? secondaryNeg : primary
+        }
+
+        // 1. Primary normalized 0..1000
+        let pNorm = DisplayCoordinateMapper.toQuartzPoint(
+            .normalized(nx: 500, ny: 500, displayID: 1),
+            boundsProvider: provider
+        )
+        XCTAssertEqual(pNorm.x, 756, accuracy: 0.01)
+        XCTAssertEqual(pNorm.y, 491, accuracy: 0.01)
+
+        // 2. Negative-origin secondary display normalized 0..1000 + out-of-range clamp
+        let sNorm = DisplayCoordinateMapper.toQuartzPoint(
+            .normalized(nx: 500, ny: 250, displayID: 2),
+            boundsProvider: provider
+        )
+        XCTAssertEqual(sNorm.x, -960, accuracy: 0.01)
+        XCTAssertEqual(sNorm.y, 150, accuracy: 0.01)
+
+        let sClamped = DisplayCoordinateMapper.toQuartzPoint(
+            .normalized(nx: -50, ny: 1200, displayID: 2),
+            boundsProvider: provider
+        )
+        XCTAssertEqual(sClamped.x, -1920, accuracy: 0.01)
+        XCTAssertEqual(sClamped.y, 960, accuracy: 0.01)
+
+        // 3. Retina 2x imagePixels -> logical display points
+        let rPx = DisplayCoordinateMapper.toQuartzPoint(
+            .imagePixels(px: 1512, py: 982, imageSize: CGSize(width: 3024, height: 1964), displayID: 1),
+            boundsProvider: provider
+        )
+        XCTAssertEqual(rPx.x, 756, accuracy: 0.01)
+        XCTAssertEqual(rPx.y, 491, accuracy: 0.01)
+
+        // 4. Window-relative clamping
+        let winBounds = CGRect(x: 200, y: 150, width: 800, height: 600)
+        let wPt = DisplayCoordinateMapper.toQuartzPoint(
+            .windowRelative(wx: 120, wy: 40, windowBounds: winBounds),
+            boundsProvider: provider
+        )
+        XCTAssertEqual(wPt.x, 320, accuracy: 0.01)
+        XCTAssertEqual(wPt.y, 190, accuracy: 0.01)
+        let wClamped = DisplayCoordinateMapper.toQuartzPoint(
+            .windowRelative(wx: 9999, wy: -20, windowBounds: winBounds),
+            boundsProvider: provider
+        )
+        XCTAssertEqual(wClamped.x, 1000, accuracy: 0.01)
+        XCTAssertEqual(wClamped.y, 150, accuracy: 0.01)
+    }
+
+    func testClickPhysicsDoubleClickStateAndMidClickCancelEmitsSafetyMouseUp() {
+        // 1. Multi-click sequence sets clickState 1, 2 and matching eventNumber per pair
+        let seq = ClickPhysics.buildClickSequence(at: CGPoint(x: 100, y: 200), button: .left, clicks: 2, startingEventNumber: 10)
+        XCTAssertEqual(seq.count, 4)
+        XCTAssertEqual(seq[0].eventType, .leftMouseDown)
+        XCTAssertEqual(seq[0].clickState, 1)
+        XCTAssertEqual(seq[0].eventNumber, 10)
+        XCTAssertEqual(seq[1].eventType, .leftMouseUp)
+        XCTAssertEqual(seq[1].clickState, 1)
+        XCTAssertEqual(seq[1].eventNumber, 10)
+        XCTAssertEqual(seq[2].eventType, .leftMouseDown)
+        XCTAssertEqual(seq[2].clickState, 2)
+        XCTAssertEqual(seq[2].eventNumber, 11)
+        XCTAssertEqual(seq[3].eventType, .leftMouseUp)
+        XCTAssertEqual(seq[3].clickState, 2)
+        XCTAssertEqual(seq[3].eventNumber, 11)
+
+        // 2. Mid-click cancellation after mouseDown MUST guarantee a safety mouseUp
+        var emitted: [ClickPhysics.ClickEventSpec] = []
+        var cancelled = false
+        let completed = ClickPhysics.performClick(
+            at: CGPoint(x: 300, y: 400),
+            from: CGPoint(x: 300, y: 400),
+            button: .left,
+            clicks: 1,
+            isCancelled: { cancelled },
+            postEvent: { spec in
+                emitted.append(spec)
+                if spec.eventType == .leftMouseDown {
+                    // Simulate user hitting stop/Esc while button is held down!
+                    cancelled = true
+                }
+            },
+            sleepFn: { _ in !cancelled }
+        )
+        XCTAssertFalse(completed)
+        XCTAssertEqual(emitted.filter { $0.eventType == .leftMouseDown }.count, 1)
+        XCTAssertEqual(emitted.filter { $0.eventType == .leftMouseUp }.count, 1, "safety mouseUp must fire on mid-click cancel")
+        XCTAssertEqual(emitted.last?.eventType, .leftMouseUp)
+    }
+
+    @MainActor
+    func testOverlayClickGuardTogglesIgnoresMouseEventsAndRestoresOnThrow() {
+        let primaryHeight: CGFloat = 1000
+        let win = NSWindow(
+            contentRect: NSRect(x: 100, y: 400, width: 200, height: 100), // Quartz y = 500..600
+            styleMask: .borderless,
+            backing: .buffered,
+            defer: false
+        )
+        win.ignoresMouseEvents = false
+        win.orderFrontRegardless()
+        defer { win.orderOut(nil) }
+
+        enum TestAbort: Error { case cancelled }
+        var observedDuringClick: Bool?
+        do {
+            try OverlayClickGuard.withPassThrough(
+                at: CGPoint(x: 150, y: 550),
+                overlayWindows: [win],
+                primaryHeight: primaryHeight
+            ) {
+                observedDuringClick = win.ignoresMouseEvents
+                throw TestAbort.cancelled
+            }
+        } catch {}
+
+        XCTAssertEqual(observedDuringClick, true, "overlapping overlay must pass clicks through")
+        XCTAssertFalse(win.ignoresMouseEvents, "ignoresMouseEvents must be restored in defer even on throw")
+    }
+
+    func testZeroLetterboxStreamSizeAXSnappingAndEasedCursorGlide() {
+        // 1. Zero-letterbox stream dimensions match display aspect ratio within 1px
+        for bounds in [
+            CGRect(x: 0, y: 0, width: 1512, height: 982),
+            CGRect(x: 0, y: 0, width: 2560, height: 1440),
+            CGRect(x: 0, y: 0, width: 3440, height: 1440),
+        ] {
+            let size = DisplayCoordinateMapper.zeroLetterboxStreamSize(for: bounds, maxWidth: 1280)
+            let expectedRatio = bounds.width / bounds.height
+            let actualHeight = CGFloat(size.width) / expectedRatio
+            XCTAssertEqual(CGFloat(size.height), actualHeight, accuracy: 1.0)
+            XCTAssertLessThanOrEqual(size.width, 1280)
+        }
+
+        // 2. AX snapping pulls slightly off-center click to small interactive element center
+        let smallBtn = CGRect(x: 100, y: 200, width: 120, height: 40)
+        let snapped = AXElementSnapper.resolveSnapTarget(
+            rawPoint: CGPoint(x: 108, y: 204),
+            role: "AXButton",
+            frame: smallBtn
+        )
+        XCTAssertEqual(snapped.x, 160, accuracy: 0.01)
+        XCTAssertEqual(snapped.y, 220, accuracy: 0.01)
+
+        // Refuses to snap to oversized containers (> 240×120pt)
+        let hugeContainer = CGRect(x: 0, y: 0, width: 800, height: 600)
+        let rawInHuge = CGPoint(x: 112, y: 245)
+        let unsnapped = AXElementSnapper.resolveSnapTarget(
+            rawPoint: rawInHuge,
+            role: "AXButton",
+            frame: hugeContainer
+        )
+        XCTAssertEqual(unsnapped, rawInHuge)
+
+        // Refuses to snap to non-interactive roles
+        let unsnappedGroup = AXElementSnapper.resolveSnapTarget(
+            rawPoint: CGPoint(x: 108, y: 204),
+            role: "AXGroup",
+            frame: smallBtn
+        )
+        XCTAssertEqual(unsnappedGroup.x, 108, accuracy: 0.01)
+
+        // 3. Eased cursor glide interpolates smoothly from start -> exact target and aborts cleanly
+        let start = CGPoint(x: 100, y: 100)
+        let target = CGPoint(x: 400, y: 250)
+        let path = ClickPhysics.glidePoints(from: start, to: target, steps: 6)
+        XCTAssertEqual(path.count, 6)
+        XCTAssertEqual(path.last?.x ?? -1, target.x, accuracy: 0.001)
+        XCTAssertEqual(path.last?.y ?? -1, target.y, accuracy: 0.001)
+        XCTAssertGreaterThan(path[0].x, start.x)
+        XCTAssertLessThan(path[0].x, target.x)
+
+        // Skip interpolation when already within 8pt
+        XCTAssertEqual(ClickPhysics.glidePoints(from: CGPoint(x: 100, y: 100), to: CGPoint(x: 104, y: 103)).count, 1)
+
+        // Abort mid-glide prevents mouseDown from ever firing
+        var glideEvents: [ClickPhysics.ClickEventSpec] = []
+        var moves = 0
+        let finished = ClickPhysics.performClick(
+            at: target,
+            from: start,
+            isCancelled: { moves >= 2 },
+            postEvent: { spec in
+                glideEvents.append(spec)
+                if spec.eventType == .mouseMoved { moves += 1 }
+            },
+            sleepFn: { _ in moves < 2 }
+        )
+        XCTAssertFalse(finished)
+        XCTAssertEqual(glideEvents.filter { $0.eventType == .leftMouseDown }.count, 0)
+    }
+
+    @MainActor
+    func testSecureChainWalksAncestorsFailsClosedConditionalLastClickCancelUnicodeAndMultiDisplay() {
+        // 1. Secure field check fails closed when AX is untrusted
+        XCTAssertTrue(
+            WingmanDesktopExecutor.resolveSecureChain(
+                axTrusted: false,
+                rolesAndSubroles: [("AXButton", "")]
+            )
+        )
+        // Walks parent chain to detect secure ancestor container
+        XCTAssertTrue(
+            WingmanDesktopExecutor.resolveSecureChain(
+                axTrusted: true,
+                rolesAndSubroles: [
+                    ("AXImage", ""),
+                    ("AXGroup", ""),
+                    ("AXTextField", kAXSecureTextFieldSubrole as String),
+                ]
+            )
+        )
+        XCTAssertFalse(
+            WingmanDesktopExecutor.resolveSecureChain(
+                axTrusted: true,
+                rolesAndSubroles: [("AXButton", ""), ("AXGroup", "")]
+            )
+        )
+
+        // 2. recordLastClick is skipped when performClick fails/cancels
+        let stream = LiveScreenStreamEngine()
+        XCTAssertNil(stream.lastClickNormalized)
+        let failed = WingmanDesktopExecutor.performClickAndRecord(
+            at: CGPoint(x: 400, y: 300),
+            screenStream: stream,
+            perform: { false }
+        )
+        XCTAssertFalse(failed)
+        XCTAssertNil(stream.lastClickNormalized, "failed/cancelled click must NOT update lastClickNormalized")
+        let succeeded = WingmanDesktopExecutor.performClickAndRecord(
+            at: CGPoint(x: 400, y: 300),
+            screenStream: stream,
+            perform: { true }
+        )
+        XCTAssertTrue(succeeded)
+        XCTAssertNotNil(stream.lastClickNormalized)
+
+        // 3. postUnicodeTextHID aborts cleanly mid-string on cancellation
+        var chunksEmitted = 0
+        let longText = String(repeating: "hello world ", count: 20)
+        let typedAll = WingmanDesktopExecutor.postUnicodeTextHID(
+            longText,
+            multilineUsesShiftReturn: false,
+            isCancelled: { chunksEmitted >= 2 },
+            emitChunk: { _ in chunksEmitted += 1 }
+        )
+        XCTAssertFalse(typedAll)
+        XCTAssertEqual(chunksEmitted, 2, "must abort immediately after cancel without emitting remaining chunks")
+
+        // 4. Multi-display CoordinateConverter uses target display height rather than hardcoded primary
+        let displays = [
+            CGRect(x: 0, y: 0, width: 1512, height: 982),
+            CGRect(x: 1512, y: 0, width: 2560, height: 1440),
+        ]
+        XCTAssertEqual(
+            CoordinateConverter.primaryDisplayHeight(forDisplayContaining: CGPoint(x: 2000, y: 500), displays: displays),
+            1440,
+            accuracy: 0.01
+        )
+        XCTAssertEqual(
+            CoordinateConverter.primaryDisplayHeight(forDisplayContaining: CGPoint(x: 200, y: 500), displays: displays),
+            982,
+            accuracy: 0.01
+        )
+    }
 }

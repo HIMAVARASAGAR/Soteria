@@ -1660,6 +1660,7 @@ fn step_label_for_tool(name: &str, args: &Value) -> String {
         }
         "scroll" => "Scrolling…".into(),
         "wait" => "Waiting…".into(),
+        "zoom_inspect" => "Inspecting region…".into(),
         "batch_actions" => "Executing steps…".into(),
         "point_at" => "Highlighting…".into(),
         _ => "Working…".into(),
@@ -1946,6 +1947,19 @@ pub fn wingman_tool_specs() -> Vec<ProviderToolSpec> {
         ProviderToolSpec {
             name: "point_at".into(),
             description: "Glide cursor to normalized 0..1000 coordinates (x, y) without clicking to point out an on-screen element.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "x": { "type": "number", "minimum": 0, "maximum": 1000 },
+                    "y": { "type": "number", "minimum": 0, "maximum": 1000 }
+                },
+                "required": ["x", "y"],
+                "additionalProperties": false
+            }),
+        },
+        ProviderToolSpec {
+            name: "zoom_inspect".into(),
+            description: "Capture a high-res ~360x360pt local crop centered at normalized 0..1000 coordinates (x, y) with a 1px crosshair to inspect small targets or retry a missed click precisely.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -2932,5 +2946,33 @@ mod tests {
         assert_eq!(reqs.len(), 2);
         let step2 = serde_json::to_string(&reqs[1]).unwrap();
         assert!(step2.contains("use safari instead"));
+    }
+
+    #[test]
+    fn shared_click_physics_constants_and_display_mapper_parity() {
+        use soteria_agent_s::macos_native;
+        assert_eq!(macos_native::CLICK_ACTIVATION_POLL_MS, 10);
+        assert_eq!(macos_native::CLICK_ACTIVATION_TIMEOUT_MS, 150);
+        assert_eq!(macos_native::CLICK_ACTIVATION_SETTLE_MS, 25);
+        assert_eq!(macos_native::CLICK_GLIDE_DURATION_MS, 70);
+        assert_eq!(macos_native::CLICK_GLIDE_STEPS, 6);
+        assert_eq!(macos_native::CLICK_HOVER_SETTLE_MS, 35);
+        assert_eq!(macos_native::CLICK_PRESS_HOLD_MS, 30);
+        assert_eq!(macos_native::CLICK_INTER_CLICK_GAP_MS, 25);
+        assert_eq!(macos_native::CLICK_POST_SETTLE_MIN_MS, 150);
+        assert_eq!(macos_native::CLICK_POST_SETTLE_MAX_MS, 250);
+
+        // Secondary monitor with negative origin & clamping parity with Swift DisplayCoordinateMapper
+        let (x, y) = macos_native::normalized_to_display_point(
+            500.0, 250.0, -1920.0, -120.0, 1920.0, 1080.0,
+        );
+        assert!((x - (-960.0)).abs() < 0.01);
+        assert!((y - 150.0).abs() < 0.01);
+
+        let (cx, cy) = macos_native::normalized_to_display_point(
+            -50.0, 1200.0, -1920.0, -120.0, 1920.0, 1080.0,
+        );
+        assert!((cx - (-1920.0)).abs() < 0.01);
+        assert!((cy - 960.0).abs() < 0.01);
     }
 }

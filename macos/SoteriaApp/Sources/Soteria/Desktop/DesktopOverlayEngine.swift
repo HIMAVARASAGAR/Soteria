@@ -8,9 +8,40 @@ import SwiftUI
 
 /// Multi-monitor safe Quartz (top-left origin) <-> AppKit (bottom-left origin) math.
 public enum CoordinateConverter {
-    public static func primaryDisplayHeight() -> CGFloat {
-        let h = CGDisplayBounds(CGMainDisplayID()).size.height
-        return h > 0 ? h : 900.0
+    /// Returns the bounds of the display containing `quartzPoint`, falling back to the primary display.
+    public static func displayBounds(
+        containing quartzPoint: CGPoint,
+        displays: [CGRect]? = nil
+    ) -> CGRect {
+        let candidates = displays ?? {
+            var count: UInt32 = 0
+            CGGetActiveDisplayList(0, nil, &count)
+            var ids = [CGDirectDisplayID](repeating: 0, count: Int(count))
+            CGGetActiveDisplayList(count, &ids, &count)
+            return ids.prefix(Int(count)).map { CGDisplayBounds($0) }
+        }()
+        if let hit = candidates.first(where: { $0.contains(quartzPoint) }) {
+            return hit
+        }
+        return candidates.first ?? CGRect(x: 0, y: 0, width: 1440, height: 900)
+    }
+
+    public static func activeDisplayBounds() -> CGRect {
+        if let main = NSScreen.main,
+           let num = main.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber {
+            let b = CGDisplayBounds(CGDirectDisplayID(num.uint32Value))
+            if b.width > 0 && b.height > 0 { return b }
+        }
+        return CGDisplayBounds(CGMainDisplayID())
+    }
+
+    public static func primaryDisplayHeight(forDisplayContaining quartzPoint: CGPoint? = nil, displays: [CGRect]? = nil) -> CGFloat {
+        if let pt = quartzPoint {
+            let b = displayBounds(containing: pt, displays: displays)
+            return b.size.height > 0 ? b.size.height : 900.0
+        }
+        let b = activeDisplayBounds()
+        return b.size.height > 0 ? b.size.height : 900.0
     }
 
     public static func quartzToAppKit(rect: CGRect, primaryHeight: CGFloat) -> NSRect {

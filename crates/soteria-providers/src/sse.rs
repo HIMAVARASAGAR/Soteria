@@ -4,7 +4,13 @@ use crate::types::ProviderError;
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
-const STREAM_CHUNK_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
+/// Prefill / Time-to-First-Token timeout (90–120s window) so large-context prefills
+/// and slow reasoning providers (OpenRouter / NIM) do not abort prematurely.
+pub const STREAM_TTFT_TIMEOUT: Duration = Duration::from_secs(105);
+
+/// Inter-chunk idle timeout (35–45s window) to reap genuinely hung sockets while
+/// allowing active long-running generations to stream indefinitely.
+pub const STREAM_CHUNK_IDLE_TIMEOUT: Duration = Duration::from_secs(40);
 
 /// Buffers raw HTTP response bytes across TCP frames so multi-byte UTF-8 codepoints
 /// are never split and corrupted at chunk boundaries.
@@ -41,18 +47,20 @@ impl SseLineBuffer {
     }
 }
 
-pub async fn next_chunk_with_timeout(
+pub async fn next_chunk_with_budget(
     response: &mut reqwest::Response,
     cancel: &CancellationToken,
+    timeout: Duration,
 ) -> Result<Option<Vec<u8>>, ProviderError> {
     tokio::select! {
         _ = cancel.cancelled() => Err(ProviderError::Cancelled),
-        res = tokio::time::timeout(STREAM_CHUNK_IDLE_TIMEOUT, response.chunk()) => match res {
+        res = tokio::time::timeout(timeout, response.chunk()) => match res {
             Ok(Ok(opt)) => Ok(opt.map(|b| b.to_vec())),
             Ok(Err(e)) => Err(ProviderError::Transport(e.to_string())),
-            Err(_) => Err(ProviderError::Transport(
-                "Provider stream stalled (no SSE chunk received within 120s).".into(),
-            )),
+            Err(_) => Err(ProviderError::Transport(format!(
+                "Provider stream stalled (no SSE chunk received within {}s).",
+                timeout.as_secs()
+            ))),
         },
     }
 }
@@ -62,6 +70,7 @@ use crate::{StreamChunk, ToolCallItem};
 use serde_json::Value;
 
 /// Only retry before a stream starts. Rebuild each request with its own auth policy.
+/// Uses `STREAM_TTFT_TIMEOUT` for prefill/connection wait.
 pub(crate) async fn connect(
     url: &str,
     retries: u32,
@@ -74,8 +83,32 @@ pub(crate) async fn connect(
             return Err(ProviderError::Cancelled);
         }
         let reply = tokio::select! {
-            _=cancellation.cancelled()=>return Err(ProviderError::Cancelled),
-            reply=request().send()=>reply,
+            _ = cancellation.cancelled() => return Err(ProviderError::Cancelled),
+            res = tokio::time::timeout(STREAM_TTFT_TIMEOUT, request().send()) => match res {
+                Ok(r) => r,
+                Err(_) => {
+                    let problem = crate::error_classify::ClassifiedFailure {
+                        category: crate::error_classify::FailureCategory::RequestTimeout,
+                        retryable: true,
+                        status: None,
+                        message: format!(
+                            "Timed out waiting for model prefill/TTFT ({}s).",
+                            STREAM_TTFT_TIMEOUT.as_secs()
+                        ),
+                        hint: Some("Retrying transient prefill timeout.".into()),
+                        retry_after: None,
+                        raw_detail: Some(format!("url={url} ttft_timeout={}s", STREAM_TTFT_TIMEOUT.as_secs())),
+                        recovery_actions: vec![],
+                    };
+                    if used == retries {
+                        return Err(ProviderError::from_classified(problem));
+                    }
+                    let sleep = tokio::time::sleep(compute_retry_delay(used, None, 30_000));
+                    used += 1;
+                    tokio::select! { _ = cancellation.cancelled() => return Err(ProviderError::Cancelled), _ = sleep => {} }
+                    continue;
+                }
+            },
         };
         let (problem, wait) = match reply {
             Ok(response) if response.status().is_success() => return Ok(response),
@@ -124,7 +157,8 @@ impl PendingCall {
 pub(crate) trait Decoder: Send {
     const STOP_AT_DONE: bool;
     fn event(&mut self, value: Value, out: &mut Vec<StreamChunk>) -> Result<(), ProviderError>;
-    fn finish(self) -> Vec<StreamChunk>;
+    fn on_done_marker(&mut self) {}
+    fn finish(self) -> Result<Vec<StreamChunk>, ProviderError>;
 }
 
 pub(crate) async fn receive<D: Decoder>(
@@ -133,17 +167,32 @@ pub(crate) async fn receive<D: Decoder>(
     tx: tokio::sync::mpsc::Sender<StreamChunk>,
     mut decoder: D,
 ) -> Result<(), ProviderError> {
+    let started = std::time::Instant::now();
+    let mut first_chunk = true;
+    let mut ttft_ms: Option<u64> = None;
     let mut buffer = SseLineBuffer::new();
     let mut outgoing = Vec::new();
     'read: loop {
-        let chunk = next_chunk_with_timeout(&mut response, cancel).await?;
+        let budget = if first_chunk {
+            STREAM_TTFT_TIMEOUT
+        } else {
+            STREAM_CHUNK_IDLE_TIMEOUT
+        };
+        let chunk = next_chunk_with_budget(&mut response, cancel, budget).await?;
+        if first_chunk && chunk.is_some() {
+            first_chunk = false;
+            ttft_ms = Some(started.elapsed().as_millis() as u64);
+        }
         let lines = match &chunk {
             Some(bytes) => buffer.push_bytes(bytes),
             None => buffer.flush_tail().into_iter().collect(),
         };
         for line in lines {
             match line.strip_prefix("data:").map(str::trim) {
-                Some("[DONE]") if D::STOP_AT_DONE => break 'read,
+                Some("[DONE]") if D::STOP_AT_DONE => {
+                    decoder.on_done_marker();
+                    break 'read;
+                }
                 None | Some("" | "[DONE]") => continue,
                 Some(data) => {
                     let value = serde_json::from_str(data)
@@ -159,8 +208,16 @@ pub(crate) async fn receive<D: Decoder>(
             break;
         }
     }
-    for event in decoder.finish() {
+    for event in decoder.finish()? {
         let _ = tx.send(event).await;
+    }
+    let total_ms = started.elapsed().as_millis() as u64;
+    let _ = (ttft_ms, total_ms);
+    if std::env::var_os("SOTERIA_LOG_TIMINGS").is_some() {
+        eprintln!(
+            "[soteria-stream] ttft_ms={} total_ms={total_ms}",
+            ttft_ms.unwrap_or(total_ms)
+        );
     }
     Ok(())
 }

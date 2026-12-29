@@ -1,7 +1,7 @@
 //! Convert provider messages and Gemini events at the HTTP boundary.
 
 use crate::error_classify::{classify_http_failure, classify_network_error, compute_retry_delay};
-use crate::sse::{SseLineBuffer, next_chunk_with_timeout};
+use crate::sse::SseLineBuffer;
 use crate::types::{
     ProviderAdapter, ProviderChatRequest, ProviderError, ProviderKind, ProviderMessage,
     ResolvedProviderConfig, StreamChunk, TokenUsage, ToolCallItem,
@@ -243,20 +243,26 @@ fn turn(message: &ProviderMessage) -> Option<Value> {
 
 struct Events {
     sink: mpsc::Sender<StreamChunk>,
-    reason: String,
+    reason: Option<String>,
+    saw_text: bool,
+    saw_tool_call: bool,
 }
 
 impl Events {
-    async fn part(&self, part: &Value) {
+    async fn part(&mut self, part: &Value) {
         if let Some(text) = part["text"].as_str().filter(|s| !s.is_empty()) {
             let delta = match part["thought"].as_bool() {
                 Some(true) => StreamChunk::ThinkingDelta(text.into()),
-                _ => StreamChunk::TextDelta(text.into()),
+                _ => {
+                    self.saw_text = true;
+                    StreamChunk::TextDelta(text.into())
+                }
             };
             let _ = self.sink.send(delta).await;
         }
         let call = &part["functionCall"];
         if let Some(name) = call["name"].as_str() {
+            self.saw_tool_call = true;
             let thought_signature = part["thoughtSignature"]
                 .as_str()
                 .or_else(|| part["thought_signature"].as_str())
@@ -302,12 +308,23 @@ impl Events {
         }
         let primary = &envelope["candidates"][0];
         if let Some(end) = primary["finishReason"].as_str() {
-            self.reason = end.into();
+            self.reason = Some(end.into());
         }
         for part in primary["content"]["parts"].as_array().into_iter().flatten() {
             self.part(part).await;
         }
         Ok(())
+    }
+
+    fn resolve_finish_reason(&self) -> Result<String, ProviderError> {
+        match &self.reason {
+            Some(reason) => Ok(reason.clone()),
+            None if !self.saw_text && !self.saw_tool_call => Err(ProviderError::Transport(
+                "Provider stream closed unexpectedly before producing output".into(),
+            )),
+            None if self.saw_text && !self.saw_tool_call => Ok("incomplete".into()),
+            None => Ok("tool_calls".into()),
+        }
     }
 }
 
@@ -364,10 +381,29 @@ impl ProviderAdapter for GeminiAdapter {
             .await?;
         let mut events = Events {
             sink: tx,
-            reason: "STOP".into(),
+            reason: None,
+            saw_text: false,
+            saw_tool_call: false,
         };
         let mut buffer = SseLineBuffer::new();
-        while let Some(chunk) = next_chunk_with_timeout(&mut response, &cancel).await? {
+        let started = std::time::Instant::now();
+        let mut first_chunk = true;
+        let mut ttft_ms: Option<u64> = None;
+        loop {
+            let budget = if first_chunk {
+                crate::sse::STREAM_TTFT_TIMEOUT
+            } else {
+                crate::sse::STREAM_CHUNK_IDLE_TIMEOUT
+            };
+            let Some(chunk) =
+                crate::sse::next_chunk_with_budget(&mut response, &cancel, budget).await?
+            else {
+                break;
+            };
+            if first_chunk {
+                first_chunk = false;
+                ttft_ms = Some(started.elapsed().as_millis() as u64);
+            }
             for record in buffer.push_bytes(&chunk) {
                 events.accept(&record).await?;
             }
@@ -375,12 +411,15 @@ impl ProviderAdapter for GeminiAdapter {
         if let Some(last) = buffer.flush_tail() {
             events.accept(&last).await?;
         }
-        let _ = events
-            .sink
-            .send(StreamChunk::Done {
-                finish_reason: events.reason,
-            })
-            .await;
+        let total_ms = started.elapsed().as_millis() as u64;
+        if std::env::var_os("SOTERIA_LOG_TIMINGS").is_some() {
+            eprintln!(
+                "[soteria-stream:gemini] ttft_ms={} total_ms={total_ms}",
+                ttft_ms.unwrap_or(total_ms)
+            );
+        }
+        let finish_reason = events.resolve_finish_reason()?;
+        let _ = events.sink.send(StreamChunk::Done { finish_reason }).await;
         Ok(())
     }
 }
@@ -483,7 +522,9 @@ mod regression {
         let (sink, mut rx) = mpsc::channel(8);
         let mut e = Events {
             sink,
-            reason: "STOP".into(),
+            reason: None,
+            saw_text: false,
+            saw_tool_call: false,
         };
         let packet = json!({"usageMetadata":{"promptTokenCount":7},"candidates":[
             {"finishReason":"LIMIT","content":{"parts":[{"text":"t","thought":true},{"text":"λ","functionCall":{"name":"probe"}}]}},
@@ -497,7 +538,7 @@ mod regression {
         assert!(
             matches!(rx.try_recv(),Ok(StreamChunk::ToolCall(c)) if c.name=="probe" && c.arguments==json!({}) && c.id.starts_with("gem_"))
         );
-        assert_eq!(e.reason, "LIMIT");
+        assert_eq!(e.reason.as_deref(), Some("LIMIT"));
         assert!(rx.is_empty());
     }
 
@@ -506,7 +547,9 @@ mod regression {
         let (sink, rx) = mpsc::channel(4);
         let mut e = Events {
             sink,
-            reason: "STOP".into(),
+            reason: None,
+            saw_text: false,
+            saw_tool_call: false,
         };
         for line in [": heartbeat", "data: ", "data: [DONE]", "data: null"] {
             e.accept(line).await.unwrap();
@@ -538,7 +581,9 @@ mod regression {
         let (sink, mut rx) = mpsc::channel(8);
         let mut events = Events {
             sink,
-            reason: "STOP".into(),
+            reason: None,
+            saw_text: false,
+            saw_tool_call: false,
         };
         let sig = "EoYBCk4aTAorChkKBG5hbWUSEQoPUnVudGltZVN0YXR1cw==";
         let sse_frame = json!({
@@ -642,5 +687,35 @@ mod regression {
             contents[2]["parts"][0]["functionResponse"]["name"],
             "RuntimeStatus"
         );
+    }
+
+    #[tokio::test]
+    async fn detects_gemini_abrupt_eof_for_empty_and_partial_streams() {
+        // 1. Zero-output abrupt EOF without finishReason -> retryable Transport error
+        let (tx1, _rx1) = mpsc::channel(8);
+        let empty = Events {
+            sink: tx1,
+            reason: None,
+            saw_text: false,
+            saw_tool_call: false,
+        };
+        assert!(matches!(
+            empty.resolve_finish_reason(),
+            Err(ProviderError::Transport(_))
+        ));
+
+        // 2. Partial-text abrupt EOF without finishReason -> "incomplete"
+        let (tx2, _rx2) = mpsc::channel(8);
+        let mut partial = Events {
+            sink: tx2,
+            reason: None,
+            saw_text: false,
+            saw_tool_call: false,
+        };
+        partial
+            .accept(r#"data: {"candidates":[{"content":{"parts":[{"text":"halfway"}]}}]}"#)
+            .await
+            .unwrap();
+        assert_eq!(partial.resolve_finish_reason().unwrap(), "incomplete");
     }
 }

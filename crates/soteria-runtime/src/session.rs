@@ -699,6 +699,7 @@ struct ProviderStep {
     reasoning: String,
     calls: Vec<soteria_providers::ToolCallItem>,
     usage: Option<TokenUsage>,
+    finish_reason: Option<String>,
     think_filter: ThinkTagFilter,
     active_thought_id: Option<String>,
     active_thought_started: Option<std::time::Instant>,
@@ -789,7 +790,10 @@ impl ProviderStep {
 
     fn accept(&mut self, session: &RuntimeSession, turn_id: &str, event: StreamChunk) {
         match event {
-            StreamChunk::Done { .. } => {
+            StreamChunk::Done { finish_reason } => {
+                if !finish_reason.trim().is_empty() {
+                    self.finish_reason = Some(finish_reason);
+                }
                 self.finish(session, turn_id);
             }
             StreamChunk::ToolCall(call) => {
@@ -1051,6 +1055,73 @@ fn terminal_state(
         RuntimeSessionStatus::Error
     };
     (outcome, status, ExecutionPhase::Completed)
+}
+
+fn is_transient_step_error(err: &ProviderError) -> bool {
+    match err {
+        ProviderError::RateLimit { message, .. } => {
+            let lower = message.to_ascii_lowercase();
+            !(lower.contains("exceeded your current quota")
+                || lower.contains("insufficient_quota")
+                || lower.contains("quota exceeded")
+                || lower.contains("credit balance")
+                || lower.contains("spending cap"))
+        }
+        ProviderError::Transport(msg) | ProviderError::Http { message: msg, .. } => {
+            if let ProviderError::Http { status, .. } = err
+                && matches!(*status, 429 | 500 | 502 | 503 | 504 | 529)
+            {
+                return true;
+            }
+            let lower = msg.to_ascii_lowercase();
+            lower.contains("429")
+                || lower.contains("500")
+                || lower.contains("502")
+                || lower.contains("503")
+                || lower.contains("504")
+                || lower.contains("529")
+                || lower.contains("timeout")
+                || lower.contains("timed out")
+                || lower.contains("stalled")
+                || lower.contains("connection reset")
+                || lower.contains("eof")
+                || lower.contains("broken pipe")
+                || lower.contains("unexpected end")
+                || lower.contains("overloaded")
+        }
+        _ => false,
+    }
+}
+
+fn compute_step_retry_delay(attempt: u32, _err: &ProviderError) -> std::time::Duration {
+    let base_ms: u64 = 1_000u64.saturating_mul(1u64 << attempt.min(3)); // 1s -> 2s -> 4s -> 8s
+    let jitter_ms = (std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_millis() as u64)
+        .unwrap_or(0))
+        % 350;
+    std::time::Duration::from_millis((base_ms + jitter_ms).min(15_000))
+}
+
+const MAX_LENGTH_CONTINUATIONS: usize = 3;
+const MAX_CONTINUATION_OUTPUT_CHARS: usize = 120_000;
+
+fn is_length_truncated(reason: Option<&str>) -> bool {
+    let Some(r) = reason else { return false };
+    matches!(
+        r.trim().to_ascii_lowercase().as_str(),
+        "length" | "max_tokens" | "max_output_tokens" | "incomplete"
+    )
+}
+
+fn should_continue_after_truncation(
+    reason: Option<&str>,
+    continuations_used: usize,
+    collected_chars: usize,
+) -> bool {
+    is_length_truncated(reason)
+        && continuations_used < MAX_LENGTH_CONTINUATIONS
+        && collected_chars < MAX_CONTINUATION_OUTPUT_CHARS
 }
 
 fn is_multimodal_unsupported_error(err: &ProviderError) -> bool {
@@ -4273,12 +4344,17 @@ Permission mode: {perm_label} — {perm_desc}\n\
                 .chain(state.messages.iter().cloned())
                 .collect()
         };
+        let default_max_tokens: u32 = if self.wingman_mode { 1536 } else { 16_384 };
+        let max_tokens = match self.resolved_model_info().limits.max_output_tokens {
+            Some(cap) if cap > 0 => default_max_tokens.min(cap as u32),
+            _ => default_max_tokens,
+        };
         let reasoning_override = Some(self.reasoning_wire_override());
         ProviderChatRequest {
             model: model.into(),
             messages,
             tools: self.active_tool_specs_for_turn(include_cu),
-            max_tokens: Some(if self.wingman_mode { 1536 } else { 4096 }),
+            max_tokens: Some(max_tokens),
             reasoning,
             reasoning_override,
         }
@@ -4291,32 +4367,92 @@ Permission mode: {perm_label} — {perm_desc}\n\
         turn: &str,
         cancel: &CancellationToken,
     ) -> Result<ProviderStep, TurnError> {
-        let (tx, mut rx) = mpsc::channel(256);
-        let route = provider.kind().display_name().to_string();
-        let job =
-            self.scheduler
-                .execute(&route, turn, cancel.clone(), move |_, token| async move {
-                    provider.stream_chat(request, tx, token).await
-                });
-        tokio::pin!(job);
-        let mut reply = ProviderStep::default();
-        // A successful job can still have buffered deltas. An error terminates immediately.
-        let (mut settled, mut drained) = (false, false);
-        while !(settled && drained) {
-            tokio::select! {
-                _=cancel.cancelled()=>return Err(ProviderError::Cancelled.into()),
-                result=&mut job, if !settled=>{
-                    result.map_err(|e|ProviderError::Transport(e.to_string()))??;
-                    settled=true;
-                }
-                event=rx.recv(),if !drained=>match event {
-                    None=>drained=true,
-                    Some(chunk)=>reply.accept(self,turn,chunk),
+        const MAX_STEP_RETRIES: u32 = 4;
+        let mut attempt: u32 = 0;
+
+        loop {
+            if cancel.is_cancelled() {
+                return Err(ProviderError::Cancelled.into());
+            }
+            let step_started = std::time::Instant::now();
+            let (tx, mut rx) = mpsc::channel(256);
+            let route = provider.kind().display_name().to_string();
+            let provider_clone = Arc::clone(&provider);
+            let req_clone = request.clone();
+            let job =
+                self.scheduler
+                    .execute(&route, turn, cancel.clone(), move |_, token| async move {
+                        provider_clone.stream_chat(req_clone, tx, token).await
+                    });
+            tokio::pin!(job);
+            let mut reply = ProviderStep::default();
+            let (mut settled, mut drained) = (false, false);
+            let mut step_err: Option<ProviderError> = None;
+
+            while !(settled && drained) {
+                tokio::select! {
+                    _ = cancel.cancelled() => return Err(ProviderError::Cancelled.into()),
+                    result = &mut job, if !settled => {
+                        match result {
+                            Ok(Ok(())) => settled = true,
+                            Ok(Err(err)) => {
+                                step_err = Some(err);
+                                break;
+                            }
+                            Err(sched_err) => {
+                                step_err = Some(ProviderError::Transport(sched_err.to_string()));
+                                break;
+                            }
+                        }
+                    }
+                    event = rx.recv(), if !drained => match event {
+                        None => drained = true,
+                        Some(chunk) => reply.accept(self, turn, chunk),
+                    }
                 }
             }
+
+            if let Some(err) = step_err {
+                // Never abort the entire multi-step turn on transient blips (429/5xx/529/EOF/reset/stall)
+                // when no partial tool calls were already committed.
+                let can_retry = attempt < MAX_STEP_RETRIES
+                    && reply.answer.is_empty()
+                    && reply.calls.is_empty()
+                    && is_transient_step_error(&err);
+                if can_retry {
+                    let delay = compute_step_retry_delay(attempt, &err);
+                    attempt += 1;
+                    let note = format!(
+                        "Transient provider error — retrying ({attempt}/{MAX_STEP_RETRIES}) in {}s…",
+                        delay.as_secs().max(1)
+                    );
+                    self.set_phase(ExecutionPhase::Reasoning, Some(note.clone()));
+                    let _ = self.events_tx.send(RuntimeEvent::ToolProgress {
+                        session_id: self.session_id.clone(),
+                        tool_use_id: format!("retry-{turn}-{attempt}"),
+                        summary: note,
+                        detail_line: None,
+                    });
+                    tokio::select! {
+                        _ = cancel.cancelled() => return Err(ProviderError::Cancelled.into()),
+                        _ = tokio::time::sleep(delay) => {}
+                    }
+                    continue;
+                }
+                return Err(err.into());
+            }
+
+            reply.finish(self, turn);
+            if std::env::var_os("SOTERIA_LOG_TIMINGS").is_some() {
+                eprintln!(
+                    "[soteria-step] model={} attempt={} total_ms={}",
+                    request.model,
+                    attempt + 1,
+                    step_started.elapsed().as_millis()
+                );
+            }
+            return Ok(reply);
         }
-        reply.finish(self, turn);
-        Ok(reply)
     }
 
     fn save_step(&self, step: &ProviderStep, route: &str, model: &str) {
@@ -4379,12 +4515,20 @@ Permission mode: {perm_label} — {perm_desc}\n\
         let mut text_only_vision_disabled =
             self.resolved_model_info().capabilities.vision == Some(false);
 
-        for _step in 0..24 {
+        const MAX_TURN_STEPS: usize = 64;
+        for _step in 0..MAX_TURN_STEPS {
             if cancel.is_cancelled() {
                 return Err(ProviderError::Cancelled.into());
             }
 
-            if self.context_usage().should_auto_compact {
+            let usage = self.context_usage();
+            let mid_run_threshold = (usage.budget.context_window as f64 * 0.68) as u64;
+            let governing_tokens = usage
+                .provider_measured_input_tokens
+                .unwrap_or(usage.estimated_total_tokens);
+            if usage.should_auto_compact
+                || (mid_run_threshold > 0 && governing_tokens >= mid_run_threshold)
+            {
                 let _ = self.compact_now(6);
             }
 
@@ -4484,12 +4628,54 @@ Permission mode: {perm_label} — {perm_desc}\n\
             let step_provider_name = provider.kind().display_name().to_string();
             self.save_step(&step, &step_provider_name, model);
             let ProviderStep {
-                answer: collected_text,
+                answer: mut collected_text,
                 calls: collected_tools,
+                finish_reason,
                 ..
             } = step;
 
             if collected_tools.is_empty() {
+                // Automatic seamless continuation when output stops due to max_tokens / length / abrupt proxy drop.
+                let mut cur_reason = finish_reason;
+                let mut continuations = 0usize;
+                while should_continue_after_truncation(
+                    cur_reason.as_deref(),
+                    continuations,
+                    collected_text.len(),
+                ) && !cancel.is_cancelled()
+                {
+                    if self.context_usage().should_auto_compact {
+                        let _ = self.compact_now(6);
+                    }
+                    continuations += 1;
+                    self.inner
+                        .lock()
+                        .expect("session mutex")
+                        .messages
+                        .push(ProviderMessage::User {
+                            content: "Continue seamlessly from the exact character where you stopped. Do not repeat prior text.".into(),
+                        });
+                    let cont_req = self.step_request(model, reasoning);
+                    let cont_step = self
+                        .provider_step(provider.clone(), cont_req, turn_id, &cancel)
+                        .await?;
+                    if cont_step.answer.is_empty() && cont_step.calls.is_empty() {
+                        break;
+                    }
+                    self.inner.lock().expect("session mutex").messages.push(
+                        ProviderMessage::Assistant {
+                            content: (!cont_step.answer.is_empty())
+                                .then(|| cont_step.answer.clone()),
+                            tool_calls: cont_step.calls.clone(),
+                        },
+                    );
+                    self.save_step(&cont_step, &step_provider_name, model);
+                    collected_text.push_str(&cont_step.answer);
+                    cur_reason = cont_step.finish_reason;
+                    if !cont_step.calls.is_empty() {
+                        break;
+                    }
+                }
                 return Ok(collected_text);
             }
 
@@ -5040,9 +5226,16 @@ Permission mode: {perm_label} — {perm_desc}\n\
             }
         }
 
-        Err(TurnError::Partial(
-            "Turn reached the tool step limit before a final response".into(),
-        ))
+        let summary = format!(
+            "Reached the {MAX_TURN_STEPS}-step tool limit before finishing. Completed work is saved above — send \"continue\" to keep going."
+        );
+        let _ = self.events_tx.send(RuntimeEvent::StreamDelta {
+            session_id: self.session_id.clone(),
+            turn_id: turn_id.into(),
+            delta_type: StreamDeltaKind::Text,
+            delta: format!("\n\n{summary}"),
+        });
+        Err(TurnError::Partial(summary))
     }
 
     async fn authorize_tool_call(
@@ -6338,7 +6531,7 @@ mod batch_regression {
                             .await;
                         Ok(())
                     }
-                    1 => Err(ProviderError::Http {
+                    1..=5 => Err(ProviderError::Http {
                         status: 503,
                         message: "Spike in demand".into(),
                     }),
@@ -6787,5 +6980,206 @@ mod batch_regression {
         assert!(ws_prompt.contains("use `Edit` or `ApplyPatch`"));
         assert!(!ws_prompt.contains("ComputerUse"));
         let _ = std::fs::remove_dir_all(&ws_dir);
+    }
+
+    #[tokio::test]
+    async fn long_horizon_step_retries_transient_429_and_eof_preserving_prior_tool_state() {
+        struct FlakyStepProvider {
+            attempts: std::sync::atomic::AtomicUsize,
+            seen_requests: Mutex<Vec<Vec<ProviderMessage>>>,
+        }
+
+        #[async_trait::async_trait]
+        impl ProviderAdapter for FlakyStepProvider {
+            fn kind(&self) -> soteria_providers::ProviderKind {
+                soteria_providers::ProviderKind::OpenAiCompatible
+            }
+            fn model(&self) -> &str {
+                "flaky-long-horizon"
+            }
+            async fn stream_chat(
+                &self,
+                req: ProviderChatRequest,
+                tx: mpsc::Sender<StreamChunk>,
+                _cancel: CancellationToken,
+            ) -> Result<(), ProviderError> {
+                self.seen_requests.lock().unwrap().push(req.messages);
+                let n = self
+                    .attempts
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if n == 0 {
+                    // Fail first attempt with transient 429.
+                    return Err(ProviderError::RateLimit {
+                        status: 429,
+                        message: "rate limited".into(),
+                    });
+                }
+                if n == 1 {
+                    // Fail second attempt with unexpected EOF.
+                    return Err(ProviderError::Transport("unexpected EOF".into()));
+                }
+                let _ = tx
+                    .send(StreamChunk::TextDelta("Recovered cleanly.".into()))
+                    .await;
+                let _ = tx
+                    .send(StreamChunk::Done {
+                        finish_reason: "stop".into(),
+                    })
+                    .await;
+                Ok(())
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("soteria-retry-step-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let storage = soteria_storage::StorageDb::open_in_memory().unwrap();
+        let rt = AgentSessionRuntime::new(storage);
+        let session = rt
+            .create_session(&dir, soteria_security::trust::TrustMode::Trusted, None)
+            .unwrap();
+        // Seed prior conversation history to confirm it is preserved across retries.
+        session
+            .inner
+            .lock()
+            .unwrap()
+            .messages
+            .push(ProviderMessage::User {
+                content: "prior context check".into(),
+            });
+        let provider = Arc::new(FlakyStepProvider {
+            attempts: std::sync::atomic::AtomicUsize::new(0),
+            seen_requests: Mutex::new(Vec::new()),
+        });
+        let req = session.step_request("flaky-long-horizon", soteria_providers::Reasoning::Default);
+        let step = session
+            .provider_step(provider.clone(), req, "turn-1", &CancellationToken::new())
+            .await
+            .expect("transient 429 and EOF must retry and succeed");
+        assert_eq!(step.answer, "Recovered cleanly.");
+        assert_eq!(
+            provider.attempts.load(std::sync::atomic::Ordering::SeqCst),
+            3
+        );
+        let reqs = provider.seen_requests.lock().unwrap();
+        assert_eq!(reqs.len(), 3);
+        assert!(
+            serde_json::to_string(&reqs[2])
+                .unwrap()
+                .contains("prior context check")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn finish_reason_length_triggers_automatic_continuation_and_stitches_text() {
+        struct TruncatingProvider {
+            call: std::sync::atomic::AtomicUsize,
+        }
+
+        #[async_trait::async_trait]
+        impl ProviderAdapter for TruncatingProvider {
+            fn kind(&self) -> soteria_providers::ProviderKind {
+                soteria_providers::ProviderKind::OpenAiCompatible
+            }
+            fn model(&self) -> &str {
+                "trunc-model"
+            }
+            async fn stream_chat(
+                &self,
+                _req: ProviderChatRequest,
+                tx: mpsc::Sender<StreamChunk>,
+                _cancel: CancellationToken,
+            ) -> Result<(), ProviderError> {
+                let n = self.call.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if n == 0 {
+                    let _ = tx.send(StreamChunk::TextDelta("First half ".into())).await;
+                    let _ = tx
+                        .send(StreamChunk::Done {
+                            finish_reason: "length".into(),
+                        })
+                        .await;
+                } else {
+                    let _ = tx.send(StreamChunk::TextDelta("second half.".into())).await;
+                    let _ = tx
+                        .send(StreamChunk::Done {
+                            finish_reason: "stop".into(),
+                        })
+                        .await;
+                }
+                Ok(())
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("soteria-length-cont-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let storage = soteria_storage::StorageDb::open_in_memory().unwrap();
+        let rt = AgentSessionRuntime::new(storage);
+        let session = rt
+            .create_session(&dir, soteria_security::trust::TrustMode::Trusted, None)
+            .unwrap();
+        let provider = Arc::new(TruncatingProvider {
+            call: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let stitched = session
+            .run_turn_loop(
+                provider.clone(),
+                "trunc-model",
+                soteria_providers::Reasoning::Default,
+                "turn-len",
+                None,
+                CancellationToken::new(),
+            )
+            .await
+            .expect("length continuation must succeed");
+        assert_eq!(stitched, "First half second half.");
+        assert_eq!(provider.call.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert!(is_length_truncated(Some("length")));
+        assert!(is_length_truncated(Some("max_tokens")));
+        assert!(is_length_truncated(Some("MAX_TOKENS")));
+        assert!(is_length_truncated(Some("max_output_tokens")));
+        assert!(!is_length_truncated(Some("stop")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn transient_error_classifier_handles_529_eof_and_rejects_quota_exhaustion() {
+        assert!(is_transient_step_error(&ProviderError::Http {
+            status: 529,
+            message: "overloaded".into(),
+        }));
+        assert!(is_transient_step_error(&ProviderError::Transport(
+            "connection reset by peer".into()
+        )));
+        assert!(!is_transient_step_error(&ProviderError::RateLimit {
+            status: 429,
+            message: "exceeded your current quota".into(),
+        }));
+        assert!(!is_transient_step_error(&ProviderError::Authentication {
+            status: 401,
+            message: "invalid api key".into(),
+        }));
+    }
+
+    #[test]
+    fn incomplete_triggers_continuation_and_stops_at_output_budget_cap() {
+        assert!(is_length_truncated(Some("incomplete")));
+        assert!(should_continue_after_truncation(
+            Some("incomplete"),
+            0,
+            1_000
+        ));
+        assert!(should_continue_after_truncation(Some("length"), 2, 119_999));
+        // Stops once cumulative stitched output reaches MAX_CONTINUATION_OUTPUT_CHARS (120_000)
+        assert!(!should_continue_after_truncation(
+            Some("length"),
+            0,
+            MAX_CONTINUATION_OUTPUT_CHARS
+        ));
+        // Stops once MAX_LENGTH_CONTINUATIONS (3) are exhausted
+        assert!(!should_continue_after_truncation(
+            Some("incomplete"),
+            MAX_LENGTH_CONTINUATIONS,
+            100
+        ));
     }
 }

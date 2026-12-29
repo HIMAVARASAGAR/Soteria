@@ -20,9 +20,11 @@ public enum WingmanDesktopExecutor {
         params: [String: Any],
         overlay: DesktopOverlayEngine,
         screenStream: LiveScreenStreamEngine,
-        presentOverlays: Bool
+        presentOverlays: Bool,
+        isCancelled: () -> Bool = { false }
     ) async -> [String: Any] {
         let action = ((params["action"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let displayID = screenStream.activeDisplayID
         let displayBounds = screenStream.activeDisplayBounds
         let scale = screenStream.imageToQuartzScale
         let isNormalized = (params["normalized"] as? Bool) ?? true
@@ -32,13 +34,15 @@ public enum WingmanDesktopExecutor {
         let resolvedPoint: CGPoint? = {
             guard let rx = rawX, let ry = rawY else { return nil }
             if isNormalized {
-                return LiveScreenStreamEngine.normalizedToDisplayPoint(
-                    nx: rx,
-                    ny: ry,
-                    displayBounds: displayBounds
+                return DisplayCoordinateMapper.toQuartzPoint(
+                    .normalized(nx: rx, ny: ry, displayID: displayID),
+                    boundsProvider: { _ in displayBounds }
                 )
             }
-            return CGPoint(x: rx * scale, y: ry * scale)
+            return DisplayCoordinateMapper.clampPoint(
+                CGPoint(x: displayBounds.origin.x + rx * scale, y: displayBounds.origin.y + ry * scale),
+                to: displayBounds
+            )
         }()
         let appHint = (params["app"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
 
@@ -59,52 +63,102 @@ public enum WingmanDesktopExecutor {
                 "anchor_rect": rect,
             ]
 
+        case "zoom_inspect":
+            let pt = resolvedPoint ?? CGPoint(x: displayBounds.midX, y: displayBounds.midY)
+            let norm = DisplayCoordinateMapper.displayPointToNormalized(pt, displayBounds: displayBounds)
+            let cropB64 = screenStream.localCropJPEGBase64(around: pt, sizePt: 360.0, drawCrosshair: true)
+            let snap = screenStream.instantCachedTurnContext()
+            return [
+                "ok": cropB64 != nil,
+                "summary": "Zoomed around (\(norm.nx), \(norm.ny))",
+                "screen_jpeg_base64": cropB64 ?? snap.jpegBase64 ?? "",
+                "screen_summary": "local_crop: 360x360pt centered at (\(norm.nx), \(norm.ny)) with 1px crosshair\n\(snap.summary)",
+            ]
+
         case "wait":
             let ms = max(50, min(3000, (params["ms"] as? NSNumber)?.intValue ?? 200))
-            try? await Task.sleep(for: .milliseconds(ms))
+            if !ClickPhysics.sleepCancellable(ms: ms, isCancelled: isCancelled) {
+                return ["ok": false, "summary": "Cancelled during wait"]
+            }
             if skipCapture {
                 return ["ok": true, "summary": "Waited \(ms)ms"]
             }
-            let snap = await screenStream.captureFreshTurnContext(settleMs: 0, requireNewFrame: true, maxWaitMs: 220)
+            let snap = await screenStream.captureFreshTurnContext(settleMs: 0, requireNewFrame: true, maxWaitMs: ClickPhysics.postClickSettleMaxMs)
             return buildResponse(ok: true, summary: "Waited \(ms)ms", appUsed: nil, snapshot: snap)
 
         case "click", "double_click":
-            guard let pt = resolvedPoint else {
+            guard let rawPt = resolvedPoint else {
                 return ["ok": false, "summary": "Missing (x, y) coordinates"]
             }
-            let resolved = resolveTargetApp(at: pt, appHint: appHint)
-            if let resolved, isSecureTextField(pid: resolved.pid, at: pt) {
-                return ["ok": false, "summary": "Skipped password field for safety"]
-            }
-
-            let buttonStr = ((params["button"] as? String) ?? "left").lowercased()
-            let clicks = action == "double_click"
-                ? 2
-                : max(1, min(2, (params["clicks"] as? NSNumber)?.intValue ?? 1))
-            let isRight = (buttonStr == "right")
-
-            // If the target window under (x, y) belongs to an inactive app (e.g. unfocused Chrome
-            // Profile Picker), activate it first so macOS doesn't swallow the click on focus-activation.
+            // Snap slightly off-center clicks onto compact interactive AX controls (≤ 240×120pt),
+            // leaving oversized containers, canvases, and non-AX WebUI cards untouched.
+            let pt = AXElementSnapper.snapPointIfInteractive(rawPt)
+            let resolved = resolveTargetApp(at: pt, appHint: appHint, fallbackDisplayBounds: displayBounds)
             if let resolved {
-                let frontPID = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0
-                if frontPID != resolved.pid {
-                    activateAppBehindOverlay(pid: resolved.pid)
-                    try? await Task.sleep(for: .milliseconds(45))
+                if !AXIsProcessTrusted() {
+                    return ["ok": false, "summary": "Accessibility permission required to safely verify target fields"]
+                }
+                if isSecureTextField(pid: resolved.pid, at: pt) {
+                    return ["ok": false, "summary": "Skipped password field for safety"]
                 }
             }
 
+            let buttonStr = ((params["button"] as? String) ?? "left").lowercased()
+            let button: ClickPhysics.MouseButton = buttonStr == "right" ? .right : (buttonStr == "center" ? .center : .left)
+            let clicks = action == "double_click"
+                ? 2
+                : max(1, min(3, (params["clicks"] as? NSNumber)?.intValue ?? 1))
+            let isRight = (button == .right)
+
+            // Smart unfocused-app activation: poll frontmostApplication in 10ms steps up to 150ms + 25ms settle.
+            if let resolved {
+                let frontPID = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0
+                if frontPID != resolved.pid {
+                    if !ClickPhysics.activateAppAndWait(pid: resolved.pid, isCancelled: isCancelled) {
+                        return ["ok": false, "summary": "Cancelled before click"]
+                    }
+                }
+            }
+
+            if isCancelled() {
+                return ["ok": false, "summary": "Cancelled before click"]
+            }
+
+            let baselineFingerprint = screenStream.latestFrameFingerprint
             if presentOverlays {
                 overlay.moveFloatingCursor(to: pt, click: true)
             }
-            performHIDClick(at: pt, rightButton: isRight, clicks: clicks)
-            screenStream.recordLastClick(at: pt)
+            let overlayWins = OverlayClickGuard.activeRegisteredOverlayWindows()
+            let didClick = OverlayClickGuard.withPassThrough(at: pt, overlayWindows: overlayWins) {
+                performHIDClick(at: pt, button: button, clicks: clicks, isCancelled: isCancelled)
+            }
+            if didClick {
+                screenStream.recordLastClick(at: pt)
+            } else {
+                return ["ok": false, "summary": "Click cancelled safely"]
+            }
 
             let appLabel = resolved?.name ?? appHint ?? "Desktop"
             let label = isRight ? "Right-clicked in \(appLabel)" : (clicks == 2 ? "Double-clicked in \(appLabel)" : "Clicked in \(appLabel)")
             if skipCapture {
                 return ["ok": true, "summary": label, "app_used": appLabel]
             }
-            let snap = await screenStream.captureFreshTurnContext(settleMs: 55, requireNewFrame: true, maxWaitMs: 240)
+            // Adaptive post-click settle (150ms..250ms) so mid-animation transitions aren't misread as missed clicks.
+            let snap = await screenStream.captureFreshTurnContext(
+                settleMs: ClickPhysics.postClickSettleMinMs,
+                requireNewFrame: true,
+                maxWaitMs: ClickPhysics.postClickSettleMaxMs
+            )
+            // If click produced no frame diff, attach a local ~360×360pt crop with a 1px crosshair
+            // at last_click so the VLM can see exact sub-pixel miss offset and correct in 1 step.
+            if screenStream.latestFrameFingerprint == baselineFingerprint && baselineFingerprint != 0,
+               let cropB64 = screenStream.localCropJPEGBase64(around: pt, sizePt: 360.0, drawCrosshair: true) {
+                let norm = DisplayCoordinateMapper.displayPointToNormalized(pt, displayBounds: displayBounds)
+                var res = buildResponse(ok: true, summary: "\(label) (no visual change detected)", appUsed: appLabel, snapshot: snap)
+                res["screen_jpeg_base64"] = cropB64
+                res["screen_summary"] = "retry_crop: 360x360pt centered at last_click (\(norm.nx), \(norm.ny)) with 1px crosshair (no frame diff)\n\(snap.summary)"
+                return res
+            }
             return buildResponse(
                 ok: true,
                 summary: label,
@@ -119,26 +173,41 @@ public enum WingmanDesktopExecutor {
             }
             let submit = (params["submit"] as? Bool) ?? false
             let clearFirst = (params["clear_first"] as? Bool) ?? false
-            let pt = resolvedPoint
-            let resolved = resolveTargetApp(at: pt, appHint: appHint)
+            let pt = resolvedPoint.map { AXElementSnapper.snapPointIfInteractive($0) }
+            let resolved = resolveTargetApp(at: pt, appHint: appHint, fallbackDisplayBounds: displayBounds)
 
             if let pt {
-                if let resolved, isSecureTextField(pid: resolved.pid, at: pt) {
-                    return ["ok": false, "summary": "Skipped password field for safety"]
+                if let resolved {
+                    if !AXIsProcessTrusted() {
+                        return ["ok": false, "summary": "Accessibility permission required to safely verify target fields"]
+                    }
+                    if isSecureTextField(pid: resolved.pid, at: pt) {
+                        return ["ok": false, "summary": "Skipped password field for safety"]
+                    }
                 }
                 if let resolved {
                     let frontPID = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0
                     if frontPID != resolved.pid {
-                        activateAppBehindOverlay(pid: resolved.pid)
-                        try? await Task.sleep(for: .milliseconds(40))
+                        if !ClickPhysics.activateAppAndWait(pid: resolved.pid, isCancelled: isCancelled) {
+                            return ["ok": false, "summary": "Cancelled before typing"]
+                        }
                     }
                 }
                 if presentOverlays {
                     overlay.moveFloatingCursor(to: pt, click: true)
                 }
-                performHIDClick(at: pt, rightButton: false, clicks: 1)
-                screenStream.recordLastClick(at: pt)
-                try? await Task.sleep(for: .milliseconds(45))
+                let overlayWins = OverlayClickGuard.activeRegisteredOverlayWindows()
+                let didClick = OverlayClickGuard.withPassThrough(at: pt, overlayWindows: overlayWins) {
+                    performHIDClick(at: pt, button: .left, clicks: 1, isCancelled: isCancelled)
+                }
+                if didClick {
+                    screenStream.recordLastClick(at: pt)
+                } else {
+                    return ["ok": false, "summary": "Cancelled before typing"]
+                }
+                if !ClickPhysics.sleepCancellable(ms: 45, isCancelled: isCancelled) {
+                    return ["ok": false, "summary": "Cancelled before typing"]
+                }
             }
 
             if let resolved, isFocusedElementSecure(pid: resolved.pid) {
@@ -147,15 +216,21 @@ public enum WingmanDesktopExecutor {
 
             if clearFirst {
                 postHIDKey(keyCode: 0, flags: .maskCommand) // Cmd+A
-                try? await Task.sleep(for: .milliseconds(14))
+                if !ClickPhysics.sleepCancellable(ms: 14, isCancelled: isCancelled) {
+                    return ["ok": false, "summary": "Cancelled while clearing field"]
+                }
                 postHIDKey(keyCode: 51, flags: []) // Delete
-                try? await Task.sleep(for: .milliseconds(14))
+                if !ClickPhysics.sleepCancellable(ms: 14, isCancelled: isCancelled) {
+                    return ["ok": false, "summary": "Cancelled while clearing field"]
+                }
             }
 
-            postUnicodeTextHID(text, multilineUsesShiftReturn: submit)
+            if !postUnicodeTextHID(text, multilineUsesShiftReturn: submit, isCancelled: isCancelled) {
+                return ["ok": false, "summary": "Typing cancelled"]
+            }
 
             if submit {
-                try? await Task.sleep(for: .milliseconds(26))
+                ClickPhysics.sleepCancellable(ms: 26)
                 postHIDKey(keyCode: 36, flags: []) // Return
             }
 
@@ -164,7 +239,7 @@ public enum WingmanDesktopExecutor {
             if skipCapture {
                 return ["ok": true, "summary": label, "app_used": appLabel]
             }
-            let snap = await screenStream.captureFreshTurnContext(settleMs: 60, requireNewFrame: true, maxWaitMs: 240)
+            let snap = await screenStream.captureFreshTurnContext(settleMs: 90, requireNewFrame: true, maxWaitMs: ClickPhysics.postClickSettleMaxMs)
             return buildResponse(
                 ok: true,
                 summary: label,
@@ -256,7 +331,8 @@ public enum WingmanDesktopExecutor {
     public nonisolated static func resolveTargetApp(
         at quartzPoint: CGPoint?,
         appHint: String?,
-        excludedOverlayWindowIDs: Set<CGWindowID> = WingmanOverlayWindowRegistry.shared.excludedWindowIDs()
+        excludedOverlayWindowIDs: Set<CGWindowID> = WingmanOverlayWindowRegistry.shared.excludedWindowIDs(),
+        fallbackDisplayBounds: CGRect? = nil
     ) -> ResolvedTargetApp? {
         let rawList = (CGWindowListCopyWindowInfo(
             [.optionOnScreenOnly, .excludeDesktopElements],
@@ -322,10 +398,13 @@ public enum WingmanDesktopExecutor {
                     hintLower: hintLower
                 )
             }) {
+                let fallbackBounds = fallbackDisplayBounds
+                    ?? quartzPoint.map { CoordinateConverter.displayBounds(containing: $0) }
+                    ?? CoordinateConverter.activeDisplayBounds()
                 return ResolvedTargetApp(
                     pid: running.processIdentifier,
                     name: running.localizedName ?? appHint ?? "App",
-                    windowBounds: CGDisplayBounds(CGMainDisplayID())
+                    windowBounds: fallbackBounds
                 )
             }
         }
@@ -369,8 +448,24 @@ public enum WingmanDesktopExecutor {
 
     // MARK: - Accessibility Safety & Fast Discrete Press
 
+    /// Pure secure-field ancestor-chain decision helper for deterministic unit testing.
+    /// Fails closed (returns `true`) when Accessibility permission is not trusted.
+    public nonisolated static func resolveSecureChain(
+        axTrusted: Bool,
+        rolesAndSubroles: [(role: String, subrole: String)]
+    ) -> Bool {
+        guard axTrusted else { return true }
+        for (role, subrole) in rolesAndSubroles.prefix(4) {
+            if role == "AXSecureTextField" || subrole == (kAXSecureTextFieldSubrole as String) {
+                return true
+            }
+        }
+        return false
+    }
+
     private nonisolated static func isSecureTextField(pid: pid_t, at pt: CGPoint) -> Bool {
-        guard AXIsProcessTrusted(), pid > 0 else { return false }
+        guard AXIsProcessTrusted() else { return true }
+        guard pid > 0 else { return false }
         let appElem = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(appElem, 0.25)
         var hitRef: AXUIElement?
@@ -378,11 +473,12 @@ public enum WingmanDesktopExecutor {
               let hit = hitRef else {
             return false
         }
-        return elementIsSecure(hit)
+        return elementChainIsSecure(hit)
     }
 
     private nonisolated static func isFocusedElementSecure(pid: pid_t) -> Bool {
-        guard AXIsProcessTrusted(), pid > 0 else { return false }
+        guard AXIsProcessTrusted() else { return true }
+        guard pid > 0 else { return false }
         let appElem = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(appElem, 0.25)
         var focRef: CFTypeRef?
@@ -391,7 +487,25 @@ public enum WingmanDesktopExecutor {
             return false
         }
         let foc = unsafeBitCast(focObj, to: AXUIElement.self)
-        return elementIsSecure(foc)
+        return elementChainIsSecure(foc)
+    }
+
+    private nonisolated static func elementChainIsSecure(_ start: AXUIElement) -> Bool {
+        var cur: AXUIElement? = start
+        for _ in 0..<4 {
+            guard let elem = cur else { break }
+            if elementIsSecure(elem) {
+                return true
+            }
+            var parentRef: CFTypeRef?
+            if AXUIElementCopyAttributeValue(elem, kAXParentAttribute as CFString, &parentRef) == .success,
+               let pObj = parentRef {
+                cur = unsafeBitCast(pObj, to: AXUIElement.self)
+            } else {
+                break
+            }
+        }
+        return false
     }
 
     private nonisolated static func elementIsSecure(_ elem: AXUIElement) -> Bool {
@@ -445,36 +559,22 @@ public enum WingmanDesktopExecutor {
 
     // MARK: - CoreGraphics WindowServer HID Input (Works on ALL Apps & WebViews)
 
-    /// Reliable macOS / Chromium click physics:
-    /// `CGEvent(mouseMoved)` to `(x, y)` -> sleep 40ms -> `mouseDown` -> sleep 30ms -> `mouseUp`.
-    /// Leaves the real cursor at `(x, y)` so `SCStreamConfiguration.showsCursor = true` gives
-    /// the VLM direct visual feedback on the next frame.
-    private nonisolated static func performHIDClick(at pt: CGPoint, rightButton: Bool, clicks: Int) {
-        guard let src = CGEventSource(stateID: .hidSystemState) else { return }
-
-        let btn: CGMouseButton = rightButton ? .right : .left
-        let downType: CGEventType = rightButton ? .rightMouseDown : .leftMouseDown
-        let upType: CGEventType = rightButton ? .rightMouseUp : .leftMouseUp
-
-        if let move = CGEvent(mouseEventSource: src, mouseType: .mouseMoved, mouseCursorPosition: pt, mouseButton: .left) {
-            move.post(tap: .cghidEventTap)
-        }
-        usleep(40_000)
-
-        for clickNum in 1...max(1, clicks) {
-            if let down = CGEvent(mouseEventSource: src, mouseType: downType, mouseCursorPosition: pt, mouseButton: btn) {
-                down.setIntegerValueField(.mouseEventClickState, value: Int64(clickNum))
-                down.post(tap: .cghidEventTap)
-            }
-            usleep(30_000)
-            if let up = CGEvent(mouseEventSource: src, mouseType: upType, mouseCursorPosition: pt, mouseButton: btn) {
-                up.setIntegerValueField(.mouseEventClickState, value: Int64(clickNum))
-                up.post(tap: .cghidEventTap)
-            }
-            if clickNum < clicks {
-                usleep(25_000)
-            }
-        }
+    /// Delegates to the unified `ClickPhysics.performClick` implementation (ease-out glide,
+    /// `35ms` hover settle, `30ms` press hold, `25ms` inter-click gap, explicit clickState +
+    /// eventNumber, interruptible waits, and guaranteed `mouseUp` on cancellation).
+    @discardableResult
+    public nonisolated static func performHIDClick(
+        at pt: CGPoint,
+        button: ClickPhysics.MouseButton = .left,
+        clicks: Int,
+        isCancelled: () -> Bool = { false }
+    ) -> Bool {
+        ClickPhysics.performClick(
+            at: pt,
+            button: button,
+            clicks: clicks,
+            isCancelled: isCancelled
+        )
     }
 
     private nonisolated static func performHIDScroll(at pt: CGPoint, dx: Int32, dy: Int32) {
@@ -519,48 +619,82 @@ public enum WingmanDesktopExecutor {
         }
     }
 
-    private nonisolated static func postUnicodeTextHID(_ text: String, multilineUsesShiftReturn: Bool) {
-        guard let src = CGEventSource(stateID: .hidSystemState) else { return }
+    /// Helper for conditional last-click recording (unit-testable).
+    @MainActor
+    @discardableResult
+    public static func performClickAndRecord(
+        at pt: CGPoint,
+        screenStream: LiveScreenStreamEngine,
+        perform: () -> Bool
+    ) -> Bool {
+        let ok = perform()
+        if ok {
+            screenStream.recordLastClick(at: pt)
+        }
+        return ok
+    }
+
+    /// Splits Unicode text into safe UTF-16 chunks (<= 16 units, never splitting surrogate pairs).
+    /// Cancellable between every chunk so long text typing aborts immediately on `stop` / `Esc`.
+    @discardableResult
+    public nonisolated static func postUnicodeTextHID(
+        _ text: String,
+        multilineUsesShiftReturn: Bool,
+        isCancelled: () -> Bool = { false },
+        emitChunk: (([UniChar]) -> Void)? = nil
+    ) -> Bool {
+        let src = emitChunk == nil ? CGEventSource(stateID: .hidSystemState) : nil
+        if emitChunk == nil && src == nil { return false }
         let normalized = text.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
         let utf16 = Array(normalized.utf16)
         var chunk: [UniChar] = []
         chunk.reserveCapacity(16)
 
-        let flushChunk: () -> Void = {
-            guard !chunk.isEmpty else { return }
-            let count = chunk.count
-            chunk.withUnsafeBufferPointer { buf in
-                guard let base = buf.baseAddress else { return }
-                if let kd = CGEvent(keyboardEventSource: src, virtualKey: 0, keyDown: true) {
-                    kd.keyboardSetUnicodeString(stringLength: count, unicodeString: base)
-                    kd.post(tap: .cghidEventTap)
-                }
-                if let ku = CGEvent(keyboardEventSource: src, virtualKey: 0, keyDown: false) {
-                    ku.keyboardSetUnicodeString(stringLength: count, unicodeString: base)
-                    ku.post(tap: .cghidEventTap)
+        func flushChunk() -> Bool {
+            guard !chunk.isEmpty else { return !isCancelled() }
+            if isCancelled() { return false }
+            if let emitChunk {
+                emitChunk(chunk)
+            } else if let src {
+                let count = chunk.count
+                chunk.withUnsafeBufferPointer { buf in
+                    guard let base = buf.baseAddress else { return }
+                    if let kd = CGEvent(keyboardEventSource: src, virtualKey: 0, keyDown: true) {
+                        kd.keyboardSetUnicodeString(stringLength: count, unicodeString: base)
+                        kd.post(tap: .cghidEventTap)
+                    }
+                    if let ku = CGEvent(keyboardEventSource: src, virtualKey: 0, keyDown: false) {
+                        ku.keyboardSetUnicodeString(stringLength: count, unicodeString: base)
+                        ku.post(tap: .cghidEventTap)
+                    }
                 }
             }
             chunk.removeAll(keepingCapacity: true)
-            usleep(2_500)
+            return emitChunk != nil ? !isCancelled() : ClickPhysics.sleepCancellable(ms: 3, isCancelled: isCancelled)
         }
 
         var idx = 0
         while idx < utf16.count {
+            if isCancelled() { return false }
             let unit = utf16[idx]
             if unit == 0x000A { // '\n'
-                flushChunk()
-                postHIDKey(
-                    keyCode: 36,
-                    flags: multilineUsesShiftReturn ? .maskShift : []
-                )
-                usleep(4_000)
+                if !flushChunk() { return false }
+                if emitChunk == nil {
+                    postHIDKey(
+                        keyCode: 36,
+                        flags: multilineUsesShiftReturn ? .maskShift : []
+                    )
+                    if !ClickPhysics.sleepCancellable(ms: 4, isCancelled: isCancelled) { return false }
+                }
                 idx += 1
                 continue
             }
             if unit == 0x0009 { // '\t'
-                flushChunk()
-                postHIDKey(keyCode: 48, flags: [])
-                usleep(4_000)
+                if !flushChunk() { return false }
+                if emitChunk == nil {
+                    postHIDKey(keyCode: 48, flags: [])
+                    if !ClickPhysics.sleepCancellable(ms: 4, isCancelled: isCancelled) { return false }
+                }
                 idx += 1
                 continue
             }
@@ -568,20 +702,20 @@ public enum WingmanDesktopExecutor {
             let isHighSurrogate = (unit >= 0xD800 && unit <= 0xDBFF)
             if isHighSurrogate && idx + 1 < utf16.count {
                 if chunk.count + 2 > 16 {
-                    flushChunk()
+                    if !flushChunk() { return false }
                 }
                 chunk.append(unit)
                 chunk.append(utf16[idx + 1])
                 idx += 2
             } else {
                 if chunk.count + 1 > 16 {
-                    flushChunk()
+                    if !flushChunk() { return false }
                 }
                 chunk.append(unit)
                 idx += 1
             }
         }
-        flushChunk()
+        return flushChunk()
     }
 
     public nonisolated static func parseKeyShortcut(_ raw: String) -> (CGKeyCode, CGEventFlags)? {

@@ -58,6 +58,35 @@ pub struct FrontmostAppInfo {
     pub bundle_id: String,
 }
 
+/// Shared click physics timing constants (exact parity with Swift `ClickPhysics` and `macos_bridge.m`).
+pub const CLICK_ACTIVATION_POLL_MS: u64 = 10;
+pub const CLICK_ACTIVATION_TIMEOUT_MS: u64 = 150;
+pub const CLICK_ACTIVATION_SETTLE_MS: u64 = 25;
+pub const CLICK_GLIDE_DURATION_MS: u64 = 70;
+pub const CLICK_GLIDE_STEPS: usize = 6;
+pub const CLICK_HOVER_SETTLE_MS: u64 = 35;
+pub const CLICK_PRESS_HOLD_MS: u64 = 30;
+pub const CLICK_INTER_CLICK_GAP_MS: u64 = 25;
+pub const CLICK_POST_SETTLE_MIN_MS: u64 = 150;
+pub const CLICK_POST_SETTLE_MAX_MS: u64 = 250;
+
+/// Canonical normalized `0..1000` -> global Quartz display point conversion anchored to
+/// the exact `CGDisplayBounds(display_id)` rect (supports negative/offset secondary monitors).
+pub fn normalized_to_display_point(
+    nx: f64,
+    ny: f64,
+    origin_x: f64,
+    origin_y: f64,
+    width: f64,
+    height: f64,
+) -> (f64, f64) {
+    let cu = nx.clamp(0.0, 1000.0) / 1000.0;
+    let cv = ny.clamp(0.0, 1000.0) / 1000.0;
+    let x = (origin_x + cu * width).clamp(origin_x, origin_x + width);
+    let y = (origin_y + cv * height).clamp(origin_y, origin_y + height);
+    (x, y)
+}
+
 #[derive(Debug, Clone)]
 pub struct MacActionOutcome {
     pub channel: String,

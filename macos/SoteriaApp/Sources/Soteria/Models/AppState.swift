@@ -929,6 +929,19 @@ public final class AppState: ObservableObject {
     @Published public var wingmanCompletedSteps: [String] = []
     @Published public var wingmanTaskStartedAt: Date? = nil
     @Published public var showWingmanStatusCard: Bool = false
+    /// Thread-safe cancellation signal polled by `WingmanDesktopExecutor` / `ClickPhysics`
+    /// so `stop` / `Esc` / pause aborts mid-glide, mid-press (with `defer` safety `mouseUp`),
+    /// or mid-typing instantaneously.
+    public final class AtomicFlag: @unchecked Sendable {
+        private let lock = NSLock()
+        private var _value: Bool = false
+        public var value: Bool {
+            get { lock.withLock { _value } }
+            set { lock.withLock { _value = newValue } }
+        }
+        public init(_ initial: Bool = false) { _value = initial }
+    }
+    private let wingmanActionCancelled = AtomicFlag(false)
     @Published public var wingmanContinuousVoice: Bool {
         didSet {
             defaults.set(wingmanContinuousVoice, forKey: "soteria.wingmanContinuousVoice")
@@ -1307,11 +1320,13 @@ public final class AppState: ObservableObject {
             }
             return outcome.toDictionary()
         case "wingman.execute":
+            let cancelFlag = self.wingmanActionCancelled
             return await WingmanDesktopExecutor.execute(
                 params: params,
                 overlay: overlay,
                 screenStream: screenStream,
-                presentOverlays: presentWingmanOverlaysOnScreen && !isOverlayPaused
+                presentOverlays: presentWingmanOverlaysOnScreen && !isOverlayPaused,
+                isCancelled: { cancelFlag.value }
             )
         default:
             throw UDSFramingError.rpcError(code: -32601, message: "Unknown host capability: \(method)")
@@ -2960,6 +2975,7 @@ public final class AppState: ObservableObject {
     }
 
     public func exitWingman(expandMainWindow: Bool = false, resetSession: Bool = false) {
+        wingmanActionCancelled.value = true
         let closingFlowID = activeWingmanFlowID
         if resetSession {
             activeWingmanFlowID = ""
@@ -3157,6 +3173,7 @@ public final class AppState: ObservableObject {
     }
 
     public func pauseWingmanTask() async {
+        wingmanActionCancelled.value = true
         let flowID = activeWingmanFlowID
         guard !flowID.isEmpty else { return }
         _ = try? await client.call("wingman.pause", params: ["flow_id": flowID])
@@ -3167,6 +3184,7 @@ public final class AppState: ObservableObject {
     }
 
     public func resumeWingmanTask() async {
+        wingmanActionCancelled.value = false
         let flowID = activeWingmanFlowID
         guard !flowID.isEmpty else { return }
         _ = try? await client.call("wingman.resume", params: ["flow_id": flowID])
@@ -3243,6 +3261,7 @@ public final class AppState: ObservableObject {
         wingmanCompletedSteps = []
         wingmanTaskStartedAt = Date()
         wingmanStatusLine = "Working"
+        wingmanActionCancelled.value = false
         isWingmanStreaming = true
 
         // Dismiss any previous reply bubble; NEVER display a "Thinking…" or "Looking at screen…" card.
@@ -3295,6 +3314,7 @@ public final class AppState: ObservableObject {
     }
 
     public func cancelWingmanTurn() async {
+        wingmanActionCancelled.value = true
         let flowID = activeWingmanFlowID
         _ = try? await client.call("wingman.cancel", params: ["flow_id": flowID])
         sessionStreams.removeValue(forKey: Self.wingmanSessionID)
@@ -4051,6 +4071,15 @@ public final class AppState: ObservableObject {
             if let delta = params["delta"] as? String {
                 if !delta.isEmpty {
                     live.finishAnyStreamingThought()
+                    // Separate interleaved narration emitted after a tool call with a blank line
+                    // so distinct assistant segments never merge into one run-on paragraph.
+                    if let lastEntry = live.liveTimeline.last,
+                       case .action = lastEntry,
+                       !live.streamingAssistantText.isEmpty,
+                       !live.streamingAssistantText.hasSuffix("\n\n"),
+                       !delta.hasPrefix("\n") {
+                        live.streamingAssistantText.append(live.streamingAssistantText.hasSuffix("\n") ? "\n" : "\n\n")
+                    }
                 }
                 live.streamingAssistantText.append(delta)
             }

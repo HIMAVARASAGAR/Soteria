@@ -192,7 +192,7 @@ impl Decoder for Blocks {
         }
         Ok(())
     }
-    fn finish(self) -> Vec<StreamChunk> {
+    fn finish(self) -> Result<Vec<StreamChunk>, ProviderError> {
         let mut result: Vec<_> = self
             .calls
             .into_iter()
@@ -203,7 +203,7 @@ impl Decoder for Blocks {
         result.push(StreamChunk::Done {
             finish_reason: self.stop.unwrap_or_else(|| "end_turn".into()),
         });
-        result
+        Ok(result)
     }
 }
 
@@ -279,7 +279,7 @@ mod tests {
             blocks.event(packet, &mut out).unwrap();
         }
         assert_eq!(out.len(), 1);
-        let result = blocks.finish();
+        let result = blocks.finish().unwrap();
         assert!(
             matches!(&result[..],[StreamChunk::ToolCall(c),StreamChunk::Usage(u),StreamChunk::Done{finish_reason}] if c.id=="toolu_7" && u.input_tokens==11 && u.output_tokens==5 && finish_reason=="tool_use")
         );

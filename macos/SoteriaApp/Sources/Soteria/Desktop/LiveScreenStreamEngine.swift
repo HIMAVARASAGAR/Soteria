@@ -18,14 +18,15 @@ public final class LiveScreenStreamEngine: NSObject, ObservableObject {
     @Published public private(set) var latestDesktopSummary: String = ""
     @Published public private(set) var redactedWindowCount: Int = 0
     @Published public private(set) var imageToQuartzScale: Double = 1.0
+    @Published public private(set) var activeDisplayID: CGDirectDisplayID = CGMainDisplayID()
     @Published public private(set) var activeDisplayBounds: CGRect = CGDisplayBounds(CGMainDisplayID())
     @Published public private(set) var frameSequence: UInt64 = 0
+    @Published public private(set) var latestFrameFingerprint: UInt64 = 0
     @Published public var shieldSensitiveWindows: Bool = true
     public private(set) var lastClickNormalized: (nx: Int, ny: Int)?
 
     private var stream: SCStream?
     private var streamOutput: FrameSampleHandler?
-    private var activeDisplayID: CGDirectDisplayID?
     private var overlayRegistryListenerToken: UUID?
     private let captureQueue = DispatchQueue(
         label: "in.himavarasagar.soteria.wingman.screenstream",
@@ -38,18 +39,13 @@ public final class LiveScreenStreamEngine: NSObject, ObservableObject {
     }
 
     /// Canonical `0..1000` normalized coordinate -> macOS Quartz logical display point conversion.
-    /// Maps strictly against `CGDisplayBounds(displayID)` (full logical display points including
-    /// menu bar and notch, top-left origin) — never `NSScreen.visibleFrame` and never raw 2x Retina pixels.
+    /// Delegates to `DisplayCoordinateMapper` anchored strictly to `CGDisplayBounds(displayID)`.
     public nonisolated static func normalizedToDisplayPoint(
         nx: Double,
         ny: Double,
         displayBounds: CGRect
     ) -> CGPoint {
-        let clampedX = min(1000.0, max(0.0, nx))
-        let clampedY = min(1000.0, max(0.0, ny))
-        let x = displayBounds.origin.x + (clampedX / 1000.0) * displayBounds.size.width
-        let y = displayBounds.origin.y + (clampedY / 1000.0) * displayBounds.size.height
-        return CGPoint(x: x, y: y)
+        DisplayCoordinateMapper.normalizedToDisplayPoint(nx: nx, ny: ny, displayBounds: displayBounds)
     }
 
     /// Canonical macOS Quartz logical display point -> `0..1000` normalized integer coordinates
@@ -58,14 +54,103 @@ public final class LiveScreenStreamEngine: NSObject, ObservableObject {
         _ point: CGPoint,
         displayBounds: CGRect
     ) -> (nx: Int, ny: Int) {
-        guard displayBounds.size.width > 0, displayBounds.size.height > 0 else {
-            return (0, 0)
+        DisplayCoordinateMapper.displayPointToNormalized(point, displayBounds: displayBounds)
+    }
+
+    /// Renders a high-res local crop (~`sizePt`×`sizePt` logical points) centered at `quartzPoint`
+    /// from the latest captured JPEG frame, optionally drawing a subtle 1px crosshair ONLY on the
+    /// outbound VLM image at `last_click` so the model sees exact sub-pixel miss offset.
+    public func localCropJPEGBase64(
+        around quartzPoint: CGPoint,
+        sizePt: CGFloat = 360.0,
+        drawCrosshair: Bool = true
+    ) -> String? {
+        guard let b64 = latestFrameJPEGBase64,
+              let data = Data(base64Encoded: b64) else {
+            return nil
         }
-        let rawX = ((point.x - displayBounds.origin.x) / displayBounds.size.width) * 1000.0
-        let rawY = ((point.y - displayBounds.origin.y) / displayBounds.size.height) * 1000.0
-        let nx = Int(min(1000.0, max(0.0, rawX)).rounded())
-        let ny = Int(min(1000.0, max(0.0, rawY)).rounded())
-        return (nx, ny)
+        return Self.renderLocalCropJPEGBase64(
+            jpegData: data,
+            displayBounds: activeDisplayBounds,
+            centerQuartz: quartzPoint,
+            cropSizePt: sizePt,
+            drawCrosshair: drawCrosshair
+        )
+    }
+
+    /// Pure local-crop + optional 1px crosshair renderer for unit-testable VLM retry/zoom grounding.
+    public nonisolated static func renderLocalCropJPEGBase64(
+        jpegData: Data,
+        displayBounds: CGRect,
+        centerQuartz: CGPoint,
+        cropSizePt: CGFloat = 360.0,
+        drawCrosshair: Bool = true
+    ) -> String? {
+        guard displayBounds.width > 0, displayBounds.height > 0,
+              let nsImg = NSImage(data: jpegData),
+              let cgSrc = nsImg.cgImage(forProposedRect: nil, context: nil, hints: nil) else {
+            return nil
+        }
+        let imgW = CGFloat(cgSrc.width)
+        let imgH = CGFloat(cgSrc.height)
+        let scaleX = imgW / displayBounds.width
+        let scaleY = imgH / displayBounds.height
+
+        let halfW = (cropSizePt * 0.5) * scaleX
+        let halfH = (cropSizePt * 0.5) * scaleY
+        let cx = (centerQuartz.x - displayBounds.origin.x) * scaleX
+        let cyTop = (centerQuartz.y - displayBounds.origin.y) * scaleY
+
+        let desired = CGRect(
+            x: cx - halfW,
+            y: cyTop - halfH,
+            width: halfW * 2.0,
+            height: halfH * 2.0
+        )
+        let clamped = desired.intersection(CGRect(x: 0, y: 0, width: imgW, height: imgH))
+        guard !clamped.isNull, clamped.width >= 16, clamped.height >= 16,
+              let cropped = cgSrc.cropping(to: clamped.integral) else {
+            return nil
+        }
+
+        let outW = max(128, Int((cropSizePt * 1.5).rounded()))
+        let outH = max(128, Int((CGFloat(outW) * (clamped.height / clamped.width)).rounded()))
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        let bitmapInfo = CGImageAlphaInfo.premultipliedLast.rawValue
+        guard let ctx = CGContext(
+            data: nil,
+            width: outW,
+            height: outH,
+            bitsPerComponent: 8,
+            bytesPerRow: outW * 4,
+            space: colorSpace,
+            bitmapInfo: bitmapInfo
+        ) else {
+            return nil
+        }
+        ctx.interpolationQuality = .high
+        ctx.draw(cropped, in: CGRect(x: 0, y: 0, width: outW, height: outH))
+
+        if drawCrosshair {
+            let relX = ((cx - clamped.minX) / clamped.width) * CGFloat(outW)
+            let relYTop = ((cyTop - clamped.minY) / clamped.height) * CGFloat(outH)
+            let relY = CGFloat(outH) - relYTop
+            let arm: CGFloat = 14.0
+            ctx.setStrokeColor(CGColor(red: 1.0, green: 0.23, blue: 0.19, alpha: 0.92))
+            ctx.setLineWidth(1.0)
+            ctx.move(to: CGPoint(x: relX - arm, y: relY))
+            ctx.addLine(to: CGPoint(x: relX + arm, y: relY))
+            ctx.move(to: CGPoint(x: relX, y: relY - arm))
+            ctx.addLine(to: CGPoint(x: relX, y: relY + arm))
+            ctx.strokePath()
+        }
+
+        guard let outCG = ctx.makeImage() else { return nil }
+        let rep = NSBitmapImageRep(cgImage: outCG)
+        return rep.representation(
+            using: .jpeg,
+            properties: [.compressionFactor: NSNumber(value: 0.78)]
+        )?.base64EncodedString()
     }
 
     /// Records the most recent Wingman click in canonical `0..1000` coordinates for VLM self-correction.
@@ -461,16 +546,14 @@ public final class LiveScreenStreamEngine: NSObject, ObservableObject {
 
                 let config = SCStreamConfiguration()
                 let canonicalBounds = CGDisplayBounds(display.displayID)
-                let logicalW = max(Double(canonicalBounds.width), 640.0)
-                let logicalH = max(Double(canonicalBounds.height), 400.0)
-                // Downscale to max 1280px wide JPEG for low-latency VLM upload while keeping
-                // canonical 0..1000 coordinate mapping anchored strictly to CGDisplayBounds(displayID).
-                let downscale = min(1.0, 1280.0 / logicalW)
-                let streamW = max(640, Int((logicalW * downscale).rounded()))
-                let streamH = max(360, Int((logicalH * downscale).rounded()))
-                let coordScale = logicalW / Double(streamW)
-                config.width = streamW
-                config.height = streamH
+                // Zero-letterbox aspect-ratio lock strictly proportional to CGDisplayBounds(displayID).
+                let streamSize = DisplayCoordinateMapper.zeroLetterboxStreamSize(
+                    for: canonicalBounds,
+                    maxWidth: 1280.0
+                )
+                let coordScale = Double(canonicalBounds.width) / Double(streamSize.width)
+                config.width = streamSize.width
+                config.height = streamSize.height
                 config.minimumFrameInterval = CMTime(value: 1, timescale: 12) // ~12 FPS (~83ms) for crisp post-action sync
                 config.queueDepth = 2
                 config.pixelFormat = kCVPixelFormatType_32BGRA
@@ -479,6 +562,7 @@ public final class LiveScreenStreamEngine: NSObject, ObservableObject {
 
                 await MainActor.run {
                     self.imageToQuartzScale = coordScale
+                    self.activeDisplayID = display.displayID
                     self.activeDisplayBounds = canonicalBounds
                 }
 
@@ -489,13 +573,14 @@ public final class LiveScreenStreamEngine: NSObject, ObservableObject {
                         let _ = self
                         return shieldFlag
                     },
-                    onFrameEncoded: { [weak self] base64, summary, redactedCount in
+                    onFrameEncoded: { [weak self] base64, summary, redactedCount, fp in
                         Task { @MainActor [weak self] in
                             guard let self else { return }
                             self.latestFrameJPEGBase64 = base64
                             self.latestCapturedAt = Date()
                             self.latestDesktopSummary = summary
                             self.redactedWindowCount = redactedCount
+                            self.latestFrameFingerprint = fp
                             self.frameSequence &+= 1
                         }
                     }
@@ -535,7 +620,8 @@ public final class LiveScreenStreamEngine: NSObject, ObservableObject {
     }
 
     private func refreshContentFilterForOverlayChanges() {
-        guard isStreaming, let scStream = stream, let targetDisplayID = activeDisplayID else { return }
+        guard isStreaming, let scStream = stream else { return }
+        let targetDisplayID = activeDisplayID
         let excludedIDs = WingmanOverlayWindowRegistry.shared.excludedWindowIDs()
         Task {
             guard let content = try? await SCShareableContent.excludingDesktopWindows(
@@ -563,7 +649,8 @@ public final class LiveScreenStreamEngine: NSObject, ObservableObject {
         let existing = stream
         stream = nil
         streamOutput = nil
-        activeDisplayID = nil
+        activeDisplayID = CGMainDisplayID()
+        activeDisplayBounds = CGDisplayBounds(CGMainDisplayID())
         isStreaming = false
         latestFrameJPEGBase64 = nil
         latestCapturedAt = nil
@@ -675,7 +762,7 @@ public final class LiveScreenStreamEngine: NSObject, ObservableObject {
 private final class FrameSampleHandler: NSObject, SCStreamOutput, SCStreamDelegate {
     private let displayFrameQuartz: CGRect
     private let shieldProvider: @Sendable () -> Bool
-    private let onFrameEncoded: @Sendable (String, String, Int) -> Void
+    private let onFrameEncoded: @Sendable (String, String, Int, UInt64) -> Void
 
     private var lastFingerprint: UInt64 = 0
     private var lastEncodeTime: TimeInterval = 0
@@ -699,7 +786,7 @@ private final class FrameSampleHandler: NSObject, SCStreamOutput, SCStreamDelega
     init(
         displayFrameQuartz: CGRect,
         shieldProvider: @escaping @Sendable () -> Bool,
-        onFrameEncoded: @escaping @Sendable (String, String, Int) -> Void
+        onFrameEncoded: @escaping @Sendable (String, String, Int, UInt64) -> Void
     ) {
         self.displayFrameQuartz = displayFrameQuartz
         self.shieldProvider = shieldProvider
@@ -760,7 +847,7 @@ private final class FrameSampleHandler: NSObject, SCStreamOutput, SCStreamDelega
             return
         }
 
-        onFrameEncoded(jpegBase64, winSnap.summary, redactRects.count)
+        onFrameEncoded(jpegBase64, winSnap.summary, redactRects.count, fp)
     }
 
     private static func computeFingerprint(
