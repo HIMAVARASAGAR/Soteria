@@ -88,7 +88,16 @@ impl AnthropicAdapter {
                     content,
                     put_text_last,
                 } => {
-                    let mut parts:Vec<_>=images.iter().map(|i|json!({"type":"image","source":{"type":"base64","media_type":i.media_type,"data":i.base64_data}})).collect();
+                    let mut parts: Vec<_> = images
+                        .iter()
+                        .map(|i| {
+                            if i.media_type.eq_ignore_ascii_case("application/pdf") {
+                                json!({"type":"document","source":{"type":"base64","media_type":"application/pdf","data":i.base64_data}})
+                            } else {
+                                json!({"type":"image","source":{"type":"base64","media_type":i.media_type,"data":i.base64_data}})
+                            }
+                        })
+                        .collect();
                     let position = if *put_text_last { parts.len() } else { 0 };
                     parts.insert(position, json!({"type":"text","text":content}));
                     turns.push(json!({"role":"user","content":parts}));

@@ -514,7 +514,25 @@ fn html_to_markdown(html: &str, base_url: &str) -> (String, String, Vec<BrowserL
         format!("\n\n{} {}\n\n", "#".repeat(level), text)
     });
 
-    let with_breaks = with_headings
+    // Convert inline <a href="...">text</a> into Markdown links [text](url)
+    let with_links = ANCHOR_RE.replace_all(&with_headings, |caps: &regex::Captures| {
+        let href = decode_html_entities(&caps[1]);
+        let abs = parsed_base
+            .as_ref()
+            .and_then(|b| b.join(&href).ok())
+            .map(|u| u.to_string())
+            .unwrap_or(href);
+        let text = strip_tags_clean(&caps[2]);
+        if text.is_empty() {
+            String::new()
+        } else if abs.starts_with("http://") || abs.starts_with("https://") {
+            format!("[{text}]({abs})")
+        } else {
+            text
+        }
+    });
+
+    let with_breaks = with_links
         .replace("</p>", "\n\n")
         .replace("</div>", "\n")
         .replace("</li>", "\n")
@@ -524,6 +542,7 @@ fn html_to_markdown(html: &str, base_url: &str) -> (String, String, Vec<BrowserL
         .replace("<br />", "\n");
 
     let mut md = decode_html_entities(&TAG_RE.replace_all(&with_breaks, ""));
+    md = ensure_inline_markdown_link_spacing(&md);
     let mut normalized_lines = Vec::new();
     let mut blank_run = 0usize;
     for line in md.lines() {
@@ -545,6 +564,15 @@ fn html_to_markdown(html: &str, base_url: &str) -> (String, String, Vec<BrowserL
     }
 
     (title, md.trim().to_string(), links)
+}
+
+/// Ensures a space is preserved before `[text](url)` when an inline link directly follows
+/// non-whitespace text (e.g. `No server audio relay[Read Privacy Policy](...)`).
+fn ensure_inline_markdown_link_spacing(input: &str) -> String {
+    static INLINE_LINK_GLUE_RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"([^\s(\[{<`'"/])(\[[^\]\n]+\]\(https?://[^\s)]+\))"#).unwrap()
+    });
+    INLINE_LINK_GLUE_RE.replace_all(input, "$1 $2").into_owned()
 }
 
 fn paginate_chars(full: &str, offset: usize, max_chars: usize) -> (String, bool, usize) {
@@ -1276,5 +1304,28 @@ print(x)</code></pre>
         assert!(!md.contains("alert(1)"));
         assert!(!md.contains("Pricing"));
         assert!(!md.contains("Copyright"));
+    }
+
+    #[test]
+    fn html_to_markdown_preserves_space_before_inline_links() {
+        let html = r#"
+        <html><body>
+          <p><span>No server audio relay</span><a href="/privacy">Read Privacy Policy</a></p>
+          <p>Already spaced <a href="https://example.com/docs">Docs</a> and (<a href="https://example.com/ref">Ref</a>).</p>
+        </body></html>
+        "#;
+        let (_, md, _) = html_to_markdown(html, "https://example.com/app");
+        assert!(
+            md.contains("No server audio relay [Read Privacy Policy](https://example.com/privacy)"),
+            "Expected space preserved before inline link, got:\n{md}"
+        );
+        assert!(
+            md.contains("Already spaced [Docs](https://example.com/docs)"),
+            "Existing space must not be doubled, got:\n{md}"
+        );
+        assert!(
+            md.contains("([Ref](https://example.com/ref))"),
+            "Opening parenthesis must not gain an extra space, got:\n{md}"
+        );
     }
 }

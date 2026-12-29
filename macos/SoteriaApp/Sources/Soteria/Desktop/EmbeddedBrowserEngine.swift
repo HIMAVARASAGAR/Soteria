@@ -1051,11 +1051,12 @@ public final class EmbeddedBrowserEngine: NSObject, ObservableObject, WKNavigati
         };
 
         let md = walk(root, 0);
-        // Normalize excessive blank lines outside fenced code blocks
+        // Normalize excessive blank lines and ensure inline link spacing outside fenced code blocks
         const parts = md.split(/(```[\\s\\S]*?```)/g);
         md = parts.map((part, i) => {
             if (i % 2 === 1) return part;
             return part
+                .replace(/([^\\s(\\[{<`'"\\/])(\\[[^\\]\\n]+\\]\\(https?:\\/\\/[^\\s)]+\\))/g, '$1 $2')
                 .replace(/[ \\t]+\\n/g, '\\n')
                 .replace(/\\n{3,}/g, '\\n\\n');
         }).join('').trim();

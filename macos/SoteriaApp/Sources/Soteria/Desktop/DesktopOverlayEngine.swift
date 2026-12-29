@@ -3,6 +3,7 @@ import ApplicationServices
 import AVFoundation
 import CoreGraphics
 import ScreenCaptureKit
+import Speech
 import SwiftUI
 
 /// Multi-monitor safe Quartz (top-left origin) <-> AppKit (bottom-left origin) math.
@@ -135,6 +136,11 @@ public final class PrivacyPermissionChecker: ObservableObject {
     @Published public private(set) var screenRecordingGranted: Bool = false
     @Published public private(set) var accessibilityGranted: Bool = false
     @Published public private(set) var microphoneStatus: AVAuthorizationStatus = .notDetermined
+    @Published public private(set) var speechRecognitionStatus: SFSpeechRecognizerAuthorizationStatus = .notDetermined
+
+    public var microphoneAndSpeechGranted: Bool {
+        microphoneStatus == .authorized && speechRecognitionStatus == .authorized
+    }
 
     private var timer: Timer?
 
@@ -146,6 +152,7 @@ public final class PrivacyPermissionChecker: ObservableObject {
         screenRecordingGranted = CGPreflightScreenCaptureAccess()
         accessibilityGranted = AXIsProcessTrusted()
         microphoneStatus = AVCaptureDevice.authorizationStatus(for: .audio)
+        speechRecognitionStatus = SFSpeechRecognizer.authorizationStatus()
     }
 
     public func startPolling() {
@@ -191,10 +198,65 @@ public final class PrivacyPermissionChecker: ObservableObject {
     }
 
     public func requestMicrophone() {
-        AVCaptureDevice.requestAccess(for: .audio) { [weak self] _ in
-            Task { @MainActor [weak self] in
-                self?.refresh()
+        let status = AVCaptureDevice.authorizationStatus(for: .audio)
+        microphoneStatus = status
+        switch status {
+        case .authorized:
+            // Already authorized — never re-prompt or open System Settings.
+            return
+        case .notDetermined:
+            AVCaptureDevice.requestAccess(for: .audio) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.refresh()
+                }
             }
+        case .denied, .restricted:
+            openPrivacyPane("Privacy_Microphone")
+        @unknown default:
+            openPrivacyPane("Privacy_Microphone")
+        }
+    }
+
+    public func requestSpeechRecognition() {
+        let status = SFSpeechRecognizer.authorizationStatus()
+        speechRecognitionStatus = status
+        switch status {
+        case .authorized:
+            return
+        case .notDetermined:
+            SFSpeechRecognizer.requestAuthorization { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.refresh()
+                }
+            }
+        case .denied, .restricted:
+            openPrivacyPane("Privacy_SpeechRecognition")
+        @unknown default:
+            openPrivacyPane("Privacy_SpeechRecognition")
+        }
+    }
+
+    /// Requests only whichever of Microphone or Speech Recognition is not yet authorized.
+    public func requestMicrophoneAndSpeech() {
+        refresh()
+        if microphoneStatus != .authorized {
+            if microphoneStatus == .notDetermined {
+                AVCaptureDevice.requestAccess(for: .audio) { [weak self] granted in
+                    Task { @MainActor [weak self] in
+                        guard let self else { return }
+                        self.refresh()
+                        if granted && self.speechRecognitionStatus != .authorized {
+                            self.requestSpeechRecognition()
+                        }
+                    }
+                }
+            } else {
+                openPrivacyPane("Privacy_Microphone")
+            }
+            return
+        }
+        if speechRecognitionStatus != .authorized {
+            requestSpeechRecognition()
         }
     }
 
@@ -206,6 +268,8 @@ public final class PrivacyPermissionChecker: ObservableObject {
             openPrivacyPane("Privacy_Accessibility")
         case "microphone":
             openPrivacyPane("Privacy_Microphone")
+        case "speech_recognition":
+            openPrivacyPane("Privacy_SpeechRecognition")
         default:
             break
         }
@@ -218,10 +282,116 @@ public final class PrivacyPermissionChecker: ObservableObject {
     }
 }
 
+/// Thread-safe central registry of `CGWindowID` (`windowNumber`) values for Wingman's own
+/// overlay panels (pill/orb, reply bubble, corner controls, keystroke badge, cursor, annotations).
+/// Screen capture and window enumeration exclude ONLY these IDs so Soteria's main coding window
+/// remains 100% visible, inspectable, and controllable like any other macOS app.
+public final class WingmanOverlayWindowRegistry: @unchecked Sendable {
+    public static let shared = WingmanOverlayWindowRegistry()
+
+    private let lock = NSLock()
+    private var windowIDs = Set<CGWindowID>()
+    private var changeListeners: [UUID: @Sendable () -> Void] = [:]
+
+    public init() {}
+
+    @discardableResult
+    public func register(windowID: CGWindowID) -> Bool {
+        guard windowID != kCGNullWindowID else { return false }
+        let inserted: Bool = lock.withLock {
+            windowIDs.insert(windowID).inserted
+        }
+        if inserted {
+            notifyListeners()
+        }
+        return inserted
+    }
+
+    @MainActor
+    @discardableResult
+    public func register(window: NSWindow?) -> Bool {
+        guard let window, window.windowNumber > 0 else { return false }
+        return register(windowID: CGWindowID(window.windowNumber))
+    }
+
+    @discardableResult
+    public func unregister(windowID: CGWindowID) -> Bool {
+        guard windowID != kCGNullWindowID else { return false }
+        let removed: Bool = lock.withLock {
+            windowIDs.remove(windowID) != nil
+        }
+        if removed {
+            notifyListeners()
+        }
+        return removed
+    }
+
+    @MainActor
+    @discardableResult
+    public func unregister(window: NSWindow?) -> Bool {
+        guard let window, window.windowNumber > 0 else { return false }
+        return unregister(windowID: CGWindowID(window.windowNumber))
+    }
+
+    public func replaceAll(with ids: Set<CGWindowID>) {
+        let filtered = ids.filter { $0 != kCGNullWindowID }
+        let changed: Bool = lock.withLock {
+            if windowIDs == filtered { return false }
+            windowIDs = filtered
+            return true
+        }
+        if changed {
+            notifyListeners()
+        }
+    }
+
+    public func clear() {
+        replaceAll(with: [])
+    }
+
+    public func contains(_ windowID: CGWindowID) -> Bool {
+        guard windowID != kCGNullWindowID else { return false }
+        return lock.withLock { windowIDs.contains(windowID) }
+    }
+
+    public func excludedWindowIDs() -> Set<CGWindowID> {
+        lock.withLock { windowIDs }
+    }
+
+    @discardableResult
+    public func addChangeListener(_ listener: @escaping @Sendable () -> Void) -> UUID {
+        let token = UUID()
+        lock.withLock {
+            changeListeners[token] = listener
+        }
+        return token
+    }
+
+    public func removeChangeListener(_ token: UUID) {
+        _ = lock.withLock {
+            changeListeners.removeValue(forKey: token)
+        }
+    }
+
+    private func notifyListeners() {
+        let listeners = lock.withLock { Array(changeListeners.values) }
+        for listener in listeners {
+            listener()
+        }
+    }
+}
+
 /// Key-capable floating NSPanel so Wingman's top-center HUD accepts keyboard input over any app
-/// without resurrecting or activating hidden main Soteria windows.
+/// without activating Soteria or stealing the active app's menu bar.
 final class KeyableWingmanPanel: NSPanel {
     override var canBecomeKey: Bool { true }
+    override var canBecomeMain: Bool { false }
+}
+
+/// Non-activating, non-key floating NSPanel for passive Wingman overlays (reply bubble, pointer,
+/// annotations, keystroke badge, corner controls).
+final class NonActivatingOverlayPanel: NSPanel {
+    override var canBecomeKey: Bool { false }
     override var canBecomeMain: Bool { false }
 }
 
@@ -1191,9 +1361,11 @@ public final class DesktopOverlayEngine: ObservableObject {
     public var onEmergencyStop: (() -> Void)?
     public var onPauseToggle: (() -> Void)?
     public var onToggleWingman: (() -> Void)?
+    public var onToggleVoiceOrb: (() -> Void)?
     public var onToggleWorkLog: (() -> Void)?
     public var onCloseWingman: (() -> Void)?
     public var onDismissReply: (() -> Void)?
+    public var isActiveTaskRunning: (() -> Bool)?
 
     public init() {}
 
@@ -1211,20 +1383,29 @@ public final class DesktopOverlayEngine: ObservableObject {
                     guard let self, self.enableControlSpaceShortcut else { return }
                     self.onToggleWingman?()
                 }
+            } else if code == 2 && flags == [.command] {
+                Task { @MainActor [weak self] in
+                    guard let self, self.wingmanSessionActive else { return }
+                    self.onToggleVoiceOrb?()
+                }
             }
         }
         localKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] ev in
             let code = ev.keyCode
             let flags = ev.modifierFlags.intersection(.deviceIndependentFlagsMask)
             if code == 53 {
-                Task { @MainActor [weak self] in
-                    self?.recordEscapeTap()
-                }
-                return ev
+                let consumed = self?.recordEscapeTap() ?? false
+                return consumed ? nil : ev
             }
             if code == 49 && flags == [.control], self?.enableControlSpaceShortcut == true {
                 Task { @MainActor [weak self] in
                     self?.onToggleWingman?()
+                }
+                return nil
+            }
+            if code == 2 && flags == [.command], self?.wingmanSessionActive == true {
+                Task { @MainActor [weak self] in
+                    self?.onToggleVoiceOrb?()
                 }
                 return nil
             }
@@ -1239,15 +1420,75 @@ public final class DesktopOverlayEngine: ObservableObject {
         localKeyMonitor = nil
     }
 
-    private func recordEscapeTap() {
-        let now = ProcessInfo.processInfo.systemUptime
-        if now - lastEscTime <= 0.45 {
-            lastEscTime = 0
-            hideTransientOverlays(keepSecondCursorIfWingmanActive: true)
-            onEmergencyStop?()
-        } else {
-            lastEscTime = now
+    public enum EscapeAction: Equatable {
+        case ignored
+        case armedDoubleEscape
+        case abortActiveTask
+        case dismissOverlay
+    }
+
+    /// Pure state transition for `Esc` presses:
+    /// - When a Wingman task is actively streaming: double-pressing `Esc` within 1.0s immediately
+    ///   aborts the active task without closing the overlay.
+    /// - When Wingman is active and idle: single `Esc` dismisses Wingman cleanly (leaving nothing on screen).
+    @discardableResult
+    public func handleEscapePress(at now: TimeInterval, isTaskStreaming: Bool) -> EscapeAction {
+        guard wingmanSessionActive else {
+            if isTaskStreaming {
+                if now - lastEscTime <= 1.0 {
+                    lastEscTime = 0
+                    hideTransientOverlays(keepSecondCursorIfWingmanActive: true)
+                    onEmergencyStop?()
+                    return .abortActiveTask
+                }
+                lastEscTime = now
+                return .armedDoubleEscape
+            }
+            return .ignored
         }
+
+        if isTaskStreaming {
+            if now - lastEscTime <= 1.0 {
+                lastEscTime = 0
+                hideTransientOverlays(keepSecondCursorIfWingmanActive: true)
+                onEmergencyStop?()
+                return .abortActiveTask
+            }
+            lastEscTime = now
+            return .armedDoubleEscape
+        }
+
+        lastEscTime = 0
+        onCloseWingman?()
+        return .dismissOverlay
+    }
+
+    @discardableResult
+    private func recordEscapeTap() -> Bool {
+        let now = ProcessInfo.processInfo.systemUptime
+        let streaming = isActiveTaskRunning?() ?? false
+        let action = handleEscapePress(at: now, isTaskStreaming: streaming)
+        return action == .abortActiveTask || action == .dismissOverlay
+    }
+
+    /// Synchronizes all live Wingman overlay panel `windowNumber`s into `WingmanOverlayWindowRegistry.shared`.
+    public func syncOverlayWindowRegistry() {
+        let panels: [NSPanel?] = [
+            wingmanPanel,
+            replyPanel,
+            cornerPanel,
+            keystrokePanel,
+            cursorPanel,
+            pillPanel,
+            annotationPanel,
+        ]
+        var ids = Set<CGWindowID>()
+        for panel in panels {
+            if let num = panel?.windowNumber, num > 0 {
+                ids.insert(CGWindowID(num))
+            }
+        }
+        WingmanOverlayWindowRegistry.shared.replaceAll(with: ids)
     }
 
     // MARK: - Top-Center Floating Wingman Bar + Top-Right Corner Controls
@@ -1333,7 +1574,8 @@ public final class DesktopOverlayEngine: ObservableObject {
             }
         }
 
-        // 3. Reset all published & geometric tracking state.
+        // 3. Reset all published & geometric tracking state and clear overlay window ID registry.
+        WingmanOverlayWindowRegistry.shared.clear()
         activeAnnotations.removeAll()
         isWingmanPanelVisible = false
         isSecondCursorAlive = false
@@ -1380,13 +1622,15 @@ public final class DesktopOverlayEngine: ObservableObject {
         p.hidesOnDeactivate = false
         p.becomesKeyOnlyIfNeeded = false
         p.level = .floating
-        p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
+        p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         p.contentView = hosting
         wingmanPanel = p
+        syncOverlayWindowRegistry()
         userDraggedWingmanPanel = false
         savedWingmanOrigin = nil
 
         positionAndPresentWingmanPanel(p, size: size, focusInput: focusInput)
+        syncOverlayWindowRegistry()
     }
 
     public func resizeWingmanPanelToFit(focusInput: Bool = false) {
@@ -1485,7 +1729,7 @@ public final class DesktopOverlayEngine: ObservableObject {
         hosting.autoresizingMask = [.width, .height]
 
         let panel = cornerPanel ?? {
-            let p = NSPanel(
+            let p = NonActivatingOverlayPanel(
                 contentRect: NSRect(origin: .zero, size: slotSize),
                 styleMask: [.borderless, .nonactivatingPanel],
                 backing: .buffered,
@@ -1496,7 +1740,7 @@ public final class DesktopOverlayEngine: ObservableObject {
             p.hasShadow = false
             p.hidesOnDeactivate = false
             p.level = .floating
-            p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
+            p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
             cornerPanel = p
             return p
         }()
@@ -1513,6 +1757,7 @@ public final class DesktopOverlayEngine: ObservableObject {
         if !panel.isVisible {
             panel.orderFrontRegardless()
         }
+        syncOverlayWindowRegistry()
     }
 
     public func hideCornerControls() {
@@ -1534,7 +1779,7 @@ public final class DesktopOverlayEngine: ObservableObject {
         hosting.autoresizingMask = [.width, .height]
 
         let panel = keystrokePanel ?? {
-            let p = NSPanel(
+            let p = NonActivatingOverlayPanel(
                 contentRect: NSRect(origin: .zero, size: size),
                 styleMask: [.borderless, .nonactivatingPanel],
                 backing: .buffered,
@@ -1545,8 +1790,8 @@ public final class DesktopOverlayEngine: ObservableObject {
             p.ignoresMouseEvents = true
             p.hasShadow = false
             p.hidesOnDeactivate = false
-            p.level = .statusBar
-            p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
+            p.level = .floating
+            p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
             keystrokePanel = p
             return p
         }()
@@ -1567,6 +1812,7 @@ public final class DesktopOverlayEngine: ObservableObject {
         panel.alphaValue = 1.0
         panel.setFrame(NSRect(origin: origin, size: size), display: true)
         panel.orderFrontRegardless()
+        syncOverlayWindowRegistry()
 
         keystrokeHideTask = Task { @MainActor [weak self] in
             try? await Task.sleep(for: .milliseconds(1650))
@@ -1655,7 +1901,7 @@ public final class DesktopOverlayEngine: ObservableObject {
         hosting.autoresizingMask = [.width, .height]
 
         let panel = replyPanel ?? {
-            let p = NSPanel(
+            let p = NonActivatingOverlayPanel(
                 contentRect: NSRect(origin: .zero, size: size),
                 styleMask: [.borderless, .nonactivatingPanel],
                 backing: .buffered,
@@ -1667,7 +1913,7 @@ public final class DesktopOverlayEngine: ObservableObject {
             p.isMovableByWindowBackground = true
             p.hidesOnDeactivate = false
             p.level = .floating
-            p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
+            p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
             replyPanel = p
             return p
         }()
@@ -1680,6 +1926,7 @@ public final class DesktopOverlayEngine: ObservableObject {
         if !panel.isVisible {
             panel.orderFrontRegardless()
         }
+        syncOverlayWindowRegistry()
         updateReplyTargetArrowLink(
             bubbleFrame: panelFrame.insetBy(dx: inset, dy: inset),
             targetQuartzRect: anchorTargetQuartzRect
@@ -1852,7 +2099,7 @@ public final class DesktopOverlayEngine: ObservableObject {
             partial == .zero ? screen.frame : partial.union(screen.frame)
         }
         let frame = unionFrame == .zero ? NSRect(x: 0, y: 0, width: 1440, height: 900) : unionFrame
-        let p = NSPanel(
+        let p = NonActivatingOverlayPanel(
             contentRect: frame,
             styleMask: [.borderless, .nonactivatingPanel],
             backing: .buffered,
@@ -1862,12 +2109,14 @@ public final class DesktopOverlayEngine: ObservableObject {
         p.backgroundColor = .clear
         p.ignoresMouseEvents = true
         p.hasShadow = false
-        p.level = .statusBar
-        p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
+        p.hidesOnDeactivate = false
+        p.level = .floating
+        p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         let canvas = WingmanAnnotationCanvasView(frame: NSRect(origin: .zero, size: frame.size))
         p.contentView = canvas
         annotationPanel = p
         annotationView = canvas
+        syncOverlayWindowRegistry()
     }
 
     private func updateAnnotationCanvasVisibility() {
@@ -2031,7 +2280,7 @@ public final class DesktopOverlayEngine: ObservableObject {
         let size = hosting.fittingSize
 
         let panel = pillPanel ?? {
-            let p = NSPanel(
+            let p = NonActivatingOverlayPanel(
                 contentRect: NSRect(origin: .zero, size: size),
                 styleMask: [.borderless, .nonactivatingPanel],
                 backing: .buffered,
@@ -2040,8 +2289,9 @@ public final class DesktopOverlayEngine: ObservableObject {
             p.isOpaque = false
             p.backgroundColor = .clear
             p.hasShadow = false
-            p.level = .statusBar
-            p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
+            p.hidesOnDeactivate = false
+            p.level = .floating
+            p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
             pillPanel = p
             return p
         }()
@@ -2055,6 +2305,7 @@ public final class DesktopOverlayEngine: ObservableObject {
         )
         panel.setFrame(appKitRect, display: true)
         panel.orderFrontRegardless()
+        syncOverlayWindowRegistry()
     }
 
     public func hideTransientOverlays(
@@ -2093,13 +2344,14 @@ public final class DesktopOverlayEngine: ObservableObject {
         guard CGPreflightScreenCaptureAccess() else { return [] }
         do {
             let content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true)
-            let selfPID = ProcessInfo.processInfo.processIdentifier
+            let excludedOverlayIDs = WingmanOverlayWindowRegistry.shared.excludedWindowIDs()
             var seenPIDs = Set<pid_t>()
             var result: [RunningWindowApp] = []
             for win in content.windows {
+                if excludedOverlayIDs.contains(win.windowID) { continue }
                 guard let app = win.owningApplication else { continue }
                 let pid = app.processID
-                if pid == selfPID || seenPIDs.contains(pid) { continue }
+                if seenPIDs.contains(pid) { continue }
                 let bundle = app.bundleIdentifier
                 if bundle.isEmpty { continue }
                 guard win.frame.width >= 200 && win.frame.height >= 160 else { continue }
@@ -2122,7 +2374,7 @@ public final class DesktopOverlayEngine: ObservableObject {
 
     private func ensureCursorPanel() {
         guard cursorPanel == nil else { return }
-        let p = NSPanel(
+        let p = NonActivatingOverlayPanel(
             contentRect: NSRect(origin: .zero, size: WingmanCursorView.panelSize),
             styleMask: [.borderless, .nonactivatingPanel],
             backing: .buffered,
@@ -2132,12 +2384,14 @@ public final class DesktopOverlayEngine: ObservableObject {
         p.backgroundColor = .clear
         p.ignoresMouseEvents = true
         p.hasShadow = false
-        p.level = .statusBar
-        p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
+        p.hidesOnDeactivate = false
+        p.level = .floating
+        p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         let view = WingmanCursorView(frame: NSRect(origin: .zero, size: WingmanCursorView.panelSize))
         p.contentView = view
         cursorPanel = p
         cursorView = view
+        syncOverlayWindowRegistry()
     }
 
     private func tickCursor() {

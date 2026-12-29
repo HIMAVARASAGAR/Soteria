@@ -70,6 +70,18 @@ enum SoteriaLauncher {
         SoteriaApp.main()
     }
 
+    private static let guiLaunchFlags: Set<String> = [
+        "--reset-onboarding",
+        "--wingman",
+        "--changes",
+        "--inspect-runtime",
+        "--model-picker",
+        "--slash-demo",
+        "--settings-providers",
+        "--settings-computer-use",
+        "--settings-usage",
+    ]
+
     private static func isSystemLaunchArgument(_ arg: String) -> Bool {
         arg.hasPrefix("-psn_")
             || arg.hasPrefix("-NS")
@@ -77,6 +89,7 @@ enum SoteriaLauncher {
             || arg.hasPrefix("-XCTest")
             || arg == "YES"
             || arg == "NO"
+            || guiLaunchFlags.contains(arg)
     }
 
     private static func shouldDispatchToBundledCLI() -> Bool {
@@ -198,7 +211,7 @@ struct SoteriaApp: App {
             }
             Divider()
             Button("Show Soteria") {
-                state.exitWingman(expandMainWindow: true)
+                state.showMainWindow()
             }
             Button("New Quick Chat") {
                 NSApp.activate(ignoringOtherApps: true)

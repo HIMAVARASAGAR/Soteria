@@ -321,6 +321,7 @@ public struct WingmanHUDView: View {
     @ObservedObject var overlay: DesktopOverlayEngine
     @ObservedObject var screenStream: LiveScreenStreamEngine
     @FocusState private var promptFocused: Bool
+    @State private var hoveringOrb: Bool = false
 
     public init(
         privacy: PrivacyPermissionChecker,
@@ -359,8 +360,10 @@ public struct WingmanHUDView: View {
         Self.preferredCapsuleWidth(for: state.wingmanDraftPrompt)
     }
 
+    public static let voiceOrbDiameter: CGFloat = 52
+
     private var isCollapsedVoiceCircle: Bool {
-        state.wingmanCompactOrbMode && !hasDraft
+        state.wingmanCompactOrbMode
     }
 
     private var hasAttachedDrawer: Bool {
@@ -370,6 +373,12 @@ public struct WingmanHUDView: View {
     public var body: some View {
         VStack(alignment: .center, spacing: 10) {
             morphingLiquidGlassHUD
+
+            if state.showWingmanStatusCard {
+                liveStatusCard
+                    .frame(width: 348)
+                    .transition(.opacity.combined(with: .move(edge: .top)))
+            }
 
             if hasAttachedDrawer {
                 attachedCardsStack
@@ -392,6 +401,11 @@ public struct WingmanHUDView: View {
                 }
             }
         }
+        .onChange(of: state.showWingmanStatusCard) { _, _ in
+            DispatchQueue.main.async {
+                state.refreshWingmanPanelLayout(focusInput: false)
+            }
+        }
         .onAppear {
             if !state.wingmanCompactOrbMode {
                 promptFocused = true
@@ -399,7 +413,7 @@ public struct WingmanHUDView: View {
         }
     }
 
-    // MARK: - Morphing Liquid Frosted Glass HUD (44x44 Circular Voice Icon <-> Full Control Pill)
+    // MARK: - Morphing Liquid Frosted Glass HUD (52x52 Round Voice Orb <-> Full Control Pill)
 
     private var showStopCircleInCapsule: Bool {
         !hasDraft || state.isWingmanStreaming || state.isDictating
@@ -407,31 +421,83 @@ public struct WingmanHUDView: View {
 
     private var morphingLiquidGlassHUD: some View {
         let collapsed = isCollapsedVoiceCircle
-        let targetW: CGFloat = collapsed ? 44 : capsuleWidth
-        let targetH: CGFloat = collapsed ? 44 : 48
+        let orbSize = Self.voiceOrbDiameter
+        let targetW: CGFloat = collapsed ? orbSize : capsuleWidth
+        let targetH: CGFloat = collapsed ? orbSize : 48
+        let amp = (collapsed && state.isDictating)
+            ? min(1.0, max(0.0, state.dictationAudioLevel))
+            : 0.0
 
         return ZStack {
             if collapsed {
-                Button {
-                    state.muteAndExpandWingmanBar()
-                } label: {
-                    ZStack {
-                        if state.isWingmanStreaming && !state.isDictating {
-                            WingmanCircularWorkingGlyph()
-                                .transition(.opacity.combined(with: .scale(scale: 0.84)))
-                        } else {
-                            WingmanCircularWaveformGlyph(
-                                audioLevel: state.dictationAudioLevel,
-                                isListening: state.isDictating
+                ZStack {
+                    // Subtle live mic-amplitude pulse ring around the frosted glass orb
+                    if state.isDictating {
+                        Circle()
+                            .stroke(
+                                Color(hex: 0x1A73FF).opacity(0.22 + 0.34 * amp),
+                                lineWidth: 1.5 + 1.5 * amp
                             )
-                            .transition(.opacity.combined(with: .scale(scale: 0.84)))
+                            .frame(width: orbSize + 4 + 8 * amp, height: orbSize + 4 + 8 * amp)
+                            .animation(.easeOut(duration: 0.09), value: amp)
+                    }
+
+                    Button {
+                        state.toggleWingmanVoiceOrb()
+                    } label: {
+                        ZStack {
+                            if hoveringOrb {
+                                VStack(spacing: 1) {
+                                    Image(systemName: "keyboard")
+                                        .font(.system(size: 13.5, weight: .semibold))
+                                        .foregroundStyle(Self.capsuleInk.opacity(0.88))
+                                    Text("Type")
+                                        .font(.system(size: 8.5, weight: .semibold))
+                                        .foregroundStyle(Self.capsuleInk.opacity(0.68))
+                                }
+                                .transition(.opacity.combined(with: .scale(scale: 0.88)))
+                            } else if state.isWingmanStreaming && !state.isDictating {
+                                WingmanCircularWorkingGlyph()
+                                    .transition(.opacity.combined(with: .scale(scale: 0.84)))
+                            } else {
+                                WingmanCircularWaveformGlyph(
+                                    audioLevel: state.dictationAudioLevel,
+                                    isListening: state.isDictating
+                                )
+                                .transition(.opacity.combined(with: .scale(scale: 0.84)))
+                            }
+                        }
+                        .frame(width: orbSize, height: orbSize)
+                        .contentShape(Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .help("Click or press ⌘D to switch to typing (keeps live session active)")
+                    .onHover { inside in
+                        withAnimation(.easeOut(duration: 0.14)) {
+                            hoveringOrb = inside
                         }
                     }
-                    .frame(width: 44, height: 44)
-                    .contentShape(Circle())
+
+                    // Tiny hover stop affordance badge when actively streaming
+                    if hoveringOrb && state.isWingmanStreaming {
+                        Button {
+                            Task { await state.cancelWingmanTurn() }
+                        } label: {
+                            Image(systemName: "stop.fill")
+                                .font(.system(size: 7.5, weight: .bold))
+                                .foregroundStyle(Color.white)
+                                .frame(width: 18, height: 18)
+                                .background(Color(hex: 0x0E1014), in: Circle())
+                                .overlay(Circle().stroke(Color.white.opacity(0.9), lineWidth: 1.0))
+                        }
+                        .buttonStyle(.plain)
+                        .offset(x: orbSize * 0.34, y: -orbSize * 0.34)
+                        .help("Stop active task (Esc × 2)")
+                        .transition(.scale(scale: 0.75).combined(with: .opacity))
+                    }
                 }
-                .buttonStyle(.plain)
-                .help("Click to mute and type")
+                .scaleEffect(state.isDictating ? (1.0 + 0.045 * amp) : 1.0)
+                .animation(.easeOut(duration: 0.09), value: amp)
                 .transition(.opacity.combined(with: .scale(scale: 0.86)))
             } else {
                 HStack(spacing: 10) {
@@ -463,13 +529,9 @@ public struct WingmanHUDView: View {
                             .help("\(screenStream.redactedWindowCount) sensitive window(s) masked from live screen feed")
                     }
 
-                    // Clean outline microphone icon (`🎙️`) -> collapses into single 44x44 circular voice icon
+                    // Clean outline microphone icon (`🎙️`) -> morphs into 52x52 round voice orb (`⌘D`)
                     Button {
-                        if state.isDictating {
-                            state.muteAndExpandWingmanBar()
-                        } else {
-                            state.startWingmanVoice(collapseToCompactOrb: true)
-                        }
+                        state.toggleWingmanVoiceOrb()
                     } label: {
                         Image(systemName: state.isDictating ? "waveform" : "mic")
                             .font(.system(size: 16.5, weight: .medium))
@@ -478,9 +540,9 @@ public struct WingmanHUDView: View {
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
-                    .help("Speak to Wingman")
+                    .help("Speak to Wingman (⌘D)")
 
-                    // Solid black circular stop / collapse button (`[■]`)
+                    // Solid black circular stop / close button (`[■]`)
                     if showStopCircleInCapsule {
                         Button {
                             if state.isWingmanStreaming {
@@ -488,7 +550,7 @@ public struct WingmanHUDView: View {
                             } else if state.isDictating {
                                 state.muteAndExpandWingmanBar()
                             } else {
-                                state.exitWingman(expandMainWindow: true)
+                                state.exitWingman(expandMainWindow: false)
                             }
                         } label: {
                             ZStack {
@@ -501,7 +563,7 @@ public struct WingmanHUDView: View {
                             }
                         }
                         .buttonStyle(.plain)
-                        .help(state.isWingmanStreaming ? "Stop Wingman (Esc × 2)" : "Stop & close Wingman")
+                        .help(state.isWingmanStreaming ? "Stop Wingman (Esc × 2)" : "Close Wingman (Esc)")
                         .transition(.scale(scale: 0.85).combined(with: .opacity))
                     }
                 }
@@ -518,9 +580,9 @@ public struct WingmanHUDView: View {
                     .fill(
                         LinearGradient(
                             colors: [
-                                Color.white.opacity(0.46),
+                                Color.white.opacity(0.48),
                                 Color.white.opacity(0.24),
-                                Color.white.opacity(0.34),
+                                Color.white.opacity(0.36),
                             ],
                             startPoint: .top,
                             endPoint: .bottom
@@ -550,10 +612,133 @@ public struct WingmanHUDView: View {
                 )
         )
         .shadow(color: Color.black.opacity(0.18), radius: 13, x: 0, y: 5)
-        .animation(.spring(response: 0.28, dampingFraction: 0.82), value: collapsed)
+        .animation(.spring(response: 0.30, dampingFraction: 0.80), value: collapsed)
         .animation(.spring(response: 0.24, dampingFraction: 0.86), value: capsuleWidth)
         .animation(.easeOut(duration: 0.16), value: showStopCircleInCapsule)
         .animation(.easeInOut(duration: 0.20), value: state.isWingmanStreaming)
+    }
+
+    // MARK: - Expandable Live Status Card (shown only when user explicitly asks for an update)
+
+    private var liveStatusCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Text(state.wingmanTaskGoal.isEmpty ? "Wingman Status" : state.wingmanTaskGoal)
+                    .font(.system(size: 12.5, weight: .semibold))
+                    .foregroundStyle(Color.primary)
+                    .lineLimit(2)
+                Spacer(minLength: 6)
+                if let startedAt = state.wingmanTaskStartedAt,
+                   state.wingmanTaskPhase == .running || state.wingmanTaskPhase == .paused {
+                    TimelineView(.periodic(from: .now, by: 1.0)) { context in
+                        Text(Self.formatElapsed(from: startedAt, to: context.date))
+                            .font(.system(size: 11, weight: .medium, design: .monospaced))
+                            .foregroundStyle(Color.secondary)
+                    }
+                }
+                Button {
+                    state.showWingmanStatusCard = false
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(Color.secondary)
+                        .frame(width: 18, height: 18)
+                }
+                .buttonStyle(.plain)
+                .help("Hide status card")
+            }
+
+            let recentSteps = Array(state.wingmanCompletedSteps.suffix(4))
+            if !recentSteps.isEmpty {
+                VStack(alignment: .leading, spacing: 4) {
+                    ForEach(Array(recentSteps.enumerated()), id: \.offset) { _, step in
+                        HStack(alignment: .top, spacing: 6) {
+                            Image(systemName: "checkmark.circle.fill")
+                                .font(.system(size: 10.5))
+                                .foregroundStyle(Color.secondary)
+                                .padding(.top, 1.5)
+                            Text(step)
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(Color.secondary)
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                        }
+                    }
+                }
+            }
+
+            if !state.wingmanCurrentStepLabel.isEmpty {
+                HStack(spacing: 6) {
+                    if state.wingmanTaskPhase == .paused {
+                        Image(systemName: "pause.circle")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(Color.primary.opacity(0.8))
+                    } else if state.wingmanTaskPhase == .running {
+                        ProgressView()
+                            .controlSize(.mini)
+                            .scaleEffect(0.78)
+                    } else {
+                        Image(systemName: "waveform")
+                            .font(.system(size: 10.5, weight: .medium))
+                            .foregroundStyle(Color.secondary)
+                    }
+                    Text(state.wingmanCurrentStepLabel)
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(Color.primary)
+                        .lineLimit(1)
+                }
+            }
+
+            if state.wingmanTaskPhase == .running || state.wingmanTaskPhase == .paused {
+                Divider().opacity(0.45)
+                HStack(spacing: 8) {
+                    Button {
+                        Task {
+                            if state.wingmanTaskPhase == .paused {
+                                await state.resumeWingmanTask()
+                            } else {
+                                await state.pauseWingmanTask()
+                            }
+                        }
+                    } label: {
+                        Label(
+                            state.wingmanTaskPhase == .paused ? "Resume" : "Pause",
+                            systemImage: state.wingmanTaskPhase == .paused ? "play.fill" : "pause.fill"
+                        )
+                        .font(.system(size: 11.5, weight: .medium))
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+
+                    Button {
+                        Task { await state.cancelWingmanTurn() }
+                    } label: {
+                        Label("Stop", systemImage: "stop.fill")
+                            .font(.system(size: 11.5, weight: .medium))
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+
+                    Spacer()
+                }
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 12)
+        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .strokeBorder(Color.primary.opacity(0.10), lineWidth: 0.8)
+        )
+        .shadow(color: Color.black.opacity(0.14), radius: 12, x: 0, y: 4)
+    }
+
+    private static func formatElapsed(from start: Date, to now: Date) -> String {
+        let secs = max(0, Int(now.timeIntervalSince(start)))
+        if secs < 60 {
+            return "\(secs)s"
+        }
+        return String(format: "%dm %02ds", secs / 60, secs % 60)
     }
 
     private var capsulePlaceholder: String {

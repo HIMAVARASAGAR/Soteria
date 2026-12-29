@@ -145,10 +145,17 @@ fn chat_turn_with_google_sig(message: &ProviderMessage, allow_google_extra: bool
             images,
             put_text_last,
         } => {
-            let mut items:Vec<_>=images.iter().map(|image|{
-                let data=format!("data:{};base64,{}",image.media_type,image.base64_data);
-                json!({"type":"image_url","image_url":{"url":data,"detail":image.detail.as_deref().unwrap_or("high")}})
-            }).collect();
+            let mut items: Vec<_> = images
+                .iter()
+                .map(|image| {
+                    let data = format!("data:{};base64,{}", image.media_type, image.base64_data);
+                    if image.media_type.eq_ignore_ascii_case("application/pdf") {
+                        json!({"type":"file","file":{"filename":image.detail.as_deref().unwrap_or("document.pdf"),"file_data":data}})
+                    } else {
+                        json!({"type":"image_url","image_url":{"url":data,"detail":image.detail.as_deref().unwrap_or("high")}})
+                    }
+                })
+                .collect();
             let pos = if *put_text_last { items.len() } else { 0 };
             items.insert(pos, json!({"type":"text","text":content}));
             json!({"role":"user","content":items})

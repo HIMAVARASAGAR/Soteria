@@ -187,9 +187,8 @@ fn model_entry_json(
         .to_reasoning_capability(soteria_providers::ReasoningWireOverride::Auto)
         .slider_efforts();
     let lower = id.to_ascii_lowercase();
-    let vision = resolved.capabilities.vision.unwrap_or_else(|| {
-        lower.contains("-vl") || lower.contains("vision") || lower.contains("4o")
-    });
+    let vision = resolved.supports_vision();
+    let supports_pdf = resolved.supports_pdf();
     let reasoning = (!supported_efforts.is_empty())
         || resolved.capabilities.reasoning.unwrap_or_else(|| {
             lower.contains("reasoning")
@@ -204,6 +203,8 @@ fn model_entry_json(
         "id": id,
         "label": short_model_label(id),
         "vision": vision,
+        "supports_vision": vision,
+        "supports_pdf": supports_pdf,
         "reasoning": reasoning,
         "tools": tools,
         "supported_efforts": supported_efforts,

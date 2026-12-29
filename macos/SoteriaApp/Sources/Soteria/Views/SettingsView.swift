@@ -6,6 +6,7 @@ public enum SettingsTab: String, CaseIterable, Identifiable {
     case general = "General"
     case accounts = "Providers"
     case computerUse = "Computer Use"
+    case memory = "Memory"
     case usage = "Usage"
     case appsPrivacy = "Apps & Privacy"
     case plugins = "Plugins & MCP"
@@ -18,6 +19,7 @@ public enum SettingsTab: String, CaseIterable, Identifiable {
         case .general: return "slider.horizontal.3"
         case .accounts: return "key.horizontal"
         case .computerUse: return "cursorarrow.motionlines"
+        case .memory: return "brain.head.profile"
         case .usage: return "chart.bar.xaxis"
         case .appsPrivacy: return "lock.shield"
         case .plugins: return "puzzlepiece.extension"
@@ -33,6 +35,8 @@ public enum SettingsTab: String, CaseIterable, Identifiable {
             return "Connect AI providers and manage macOS Keychain API credentials."
         case .computerUse:
             return "Wingman live second-cursor & voice coworker, privacy shield, shortcuts, and optional vision routing."
+        case .memory:
+            return "Persistent ~/.soteria/memories/ profile, active digest, and background distillation."
         case .usage:
             return "Token consumption, request volume, and model activity across projects."
         case .appsPrivacy:
@@ -164,6 +168,8 @@ struct SettingsView: View {
                                     selectedTab = nextTab
                                 }
                             }
+                        case .memory:
+                            MemorySettingsSection()
                         case .usage:
                             UsageSettingsSection()
                         case .appsPrivacy:
@@ -188,6 +194,7 @@ struct SettingsView: View {
             Task {
                 await state.refreshSettings()
                 await state.refreshComputerUse()
+                await state.refreshUserMemory()
                 await state.refreshApps()
             }
         }
@@ -202,6 +209,7 @@ struct SettingsView: View {
 
 private struct GeneralSettingsSection: View {
     @EnvironmentObject var state: AppState
+    @State private var confirmFreshStart: Bool = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
@@ -290,6 +298,36 @@ private struct GeneralSettingsSection: View {
                 }
                 .padding(14)
             }
+
+            SettingsGroupTitle("Fresh Start")
+            SettingsCard {
+                HStack(spacing: 12) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Reset History & Onboarding")
+                            .font(.system(size: 13.5, weight: .medium))
+                            .foregroundStyle(SoteriaTheme.textPrimary)
+                        Text("Clears old chat sessions and replays onboarding. API keys and connected providers are preserved.")
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(SoteriaTheme.textTertiary)
+                    }
+                    Spacer()
+                    Button("Reset…") {
+                        confirmFreshStart = true
+                    }
+                    .buttonStyle(SoteriaSecondaryButtonStyle())
+                }
+                .padding(14)
+            }
+        }
+        .alert("Reset chat history and onboarding?", isPresented: $confirmFreshStart) {
+            Button("Reset History & Onboarding", role: .destructive) {
+                Task {
+                    await state.resetHistoryAndOnboarding(presentOnboarding: true)
+                }
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("Clears all saved chats, cached session history, Wingman work records, and resets first-run onboarding.\n\nPreserved: all connected AI providers, model settings, and API keys stored in macOS Keychain.")
         }
     }
 }
@@ -937,9 +975,9 @@ private struct AppsPrivacySection: View {
                     PermissionRow(
                         title: "Speech Recognition",
                         detail: "Converts voice dictation locally into composer text.",
-                        allowed: SFSpeechRecognizer.authorizationStatus() == .authorized,
+                        allowed: state.privacy.speechRecognitionStatus == .authorized,
                         onEnable: {
-                            SFSpeechRecognizer.requestAuthorization { _ in }
+                            state.privacy.requestSpeechRecognition()
                         }
                     )
                 }
@@ -1241,5 +1279,238 @@ struct HairlineSeparator: View {
             .fill(SoteriaTheme.subtleDivider)
             .frame(height: 1)
             .padding(.horizontal, 14)
+    }
+}
+
+private struct MemorySettingsSection: View {
+    @EnvironmentObject var state: AppState
+    @State private var newFact: String = ""
+    @State private var newCategory: String = "identity_preferences"
+    @State private var showRawEditor: Bool = false
+    @State private var rawMarkdownDraft: String = ""
+    @State private var confirmClear: Bool = false
+
+    private let categoryOptions: [(slug: String, label: String)] = [
+        ("identity_preferences", "Identity & Preferences"),
+        ("environment_tools", "Environment & Tools"),
+        ("active_projects", "Active Projects"),
+        ("working_style", "Working Style"),
+    ]
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            SettingsGroupTitle("Automatic Distillation")
+            SettingsCard {
+                HStack(spacing: 12) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Distill durable facts after turns")
+                            .font(.system(size: 13.5, weight: .medium))
+                            .foregroundStyle(SoteriaTheme.textPrimary)
+                        Text("Asynchronously extracts preferences, tools, and active projects into ~/.soteria/memories/ with zero live-turn latency. Secrets are never saved.")
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(SoteriaTheme.textTertiary)
+                    }
+                    Spacer()
+                    Toggle(
+                        "",
+                        isOn: Binding(
+                            get: { state.userMemory.autoDistill },
+                            set: { next in Task { await state.setMemoryAutoDistill(next) } }
+                        )
+                    )
+                    .labelsHidden()
+                    .toggleStyle(.switch)
+                    .tint(SoteriaTheme.teal)
+                }
+                .padding(14)
+            }
+
+            HStack {
+                SettingsGroupTitle("Active Prompt Digest (memory_summary.md)")
+                Spacer()
+                StatusChip(
+                    "\(state.userMemory.summaryBytes) / \(state.userMemory.maxSummaryBytes) B",
+                    color: state.userMemory.summaryBytes > state.userMemory.maxSummaryBytes - 128
+                        ? SoteriaTheme.amber
+                        : SoteriaTheme.teal,
+                    bg: SoteriaTheme.chipFill
+                )
+            }
+            SettingsCard {
+                VStack(alignment: .leading, spacing: 8) {
+                    if state.userMemory.summaryMarkdown.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        Text("No memory summary yet. Facts saved here or via `/memory add …` are injected once at session start so provider KV-caches stay warm.")
+                            .font(.system(size: 12))
+                            .foregroundStyle(SoteriaTheme.textSecondary)
+                    } else {
+                        Text(state.userMemory.summaryMarkdown)
+                            .font(.system(size: 11.5, design: .monospaced))
+                            .foregroundStyle(SoteriaTheme.textPrimary)
+                            .textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                }
+                .padding(14)
+            }
+
+            HStack {
+                SettingsGroupTitle("Saved Profile (MEMORY.md)")
+                Spacer()
+                Button(showRawEditor ? "List View" : "Edit Raw Markdown") {
+                    if !showRawEditor {
+                        rawMarkdownDraft = state.userMemory.memoryMarkdown
+                    }
+                    showRawEditor.toggle()
+                }
+                .buttonStyle(SoteriaSecondaryButtonStyle())
+
+                Button("Open Folder") {
+                    state.revealMemoriesDir()
+                }
+                .buttonStyle(SoteriaSecondaryButtonStyle())
+
+                if !state.userMemory.entries.isEmpty {
+                    Button("Clear All") {
+                        confirmClear = true
+                    }
+                    .buttonStyle(SoteriaSecondaryButtonStyle())
+                }
+            }
+
+            if showRawEditor {
+                SettingsCard {
+                    VStack(alignment: .leading, spacing: 10) {
+                        TextEditor(text: $rawMarkdownDraft)
+                            .font(.system(size: 12, design: .monospaced))
+                            .frame(minHeight: 220)
+                            .scrollContentBackground(.hidden)
+                            .padding(8)
+                            .background(SoteriaTheme.well, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+
+                        HStack {
+                            Text("Saving deduplicates entries and rebuilds memory_summary.md (≤ 2 KiB).")
+                                .font(.system(size: 11))
+                                .foregroundStyle(SoteriaTheme.textTertiary)
+                            Spacer()
+                            Button("Save MEMORY.md") {
+                                Task {
+                                    await state.saveUserMemoryMarkdown(rawMarkdownDraft)
+                                    rawMarkdownDraft = state.userMemory.memoryMarkdown
+                                }
+                            }
+                            .buttonStyle(SoteriaPrimaryButtonStyle())
+                        }
+                    }
+                    .padding(14)
+                }
+            } else {
+                SettingsCard {
+                    VStack(alignment: .leading, spacing: 0) {
+                        HStack(spacing: 8) {
+                            TextField("Add a durable fact (e.g. Prefers Rust for CLI tools)", text: $newFact)
+                                .textFieldStyle(.plain)
+                                .font(.system(size: 12.5))
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 7)
+                                .background(SoteriaTheme.well, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                                .onSubmit {
+                                    submitNewFact()
+                                }
+
+                            Picker("", selection: $newCategory) {
+                                ForEach(categoryOptions, id: \.slug) { item in
+                                    Text(item.label).tag(item.slug)
+                                }
+                            }
+                            .labelsHidden()
+                            .frame(width: 175)
+
+                            Button("Add") {
+                                submitNewFact()
+                            }
+                            .buttonStyle(SoteriaPrimaryButtonStyle())
+                            .disabled(newFact.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        }
+                        .padding(12)
+
+                        if state.userMemory.entries.isEmpty {
+                            HairlineSeparator()
+                            Text("No saved memory entries yet.")
+                                .font(.system(size: 12))
+                                .foregroundStyle(SoteriaTheme.textSecondary)
+                                .padding(14)
+                        } else {
+                            ForEach(state.userMemory.entries) { entry in
+                                HairlineSeparator()
+                                HStack(alignment: .top, spacing: 10) {
+                                    VStack(alignment: .leading, spacing: 3) {
+                                        Text(entry.fact)
+                                            .font(.system(size: 12.5, weight: .medium))
+                                            .foregroundStyle(SoteriaTheme.textPrimary)
+                                            .textSelection(.enabled)
+                                        HStack(spacing: 8) {
+                                            StatusChip(
+                                                entry.categoryHeading,
+                                                color: SoteriaTheme.textSecondary,
+                                                bg: SoteriaTheme.chipFill
+                                            )
+                                            if !entry.date.isEmpty {
+                                                Text(entry.date)
+                                                    .font(.system(size: 10.5, design: .monospaced))
+                                                    .foregroundStyle(SoteriaTheme.textTertiary)
+                                            }
+                                        }
+                                    }
+                                    Spacer()
+                                    Button {
+                                        Task {
+                                            await state.deleteUserMemory(query: entry.fact)
+                                            state.showToast("Updated memory")
+                                        }
+                                    } label: {
+                                        Image(systemName: "trash")
+                                            .font(.system(size: 11, weight: .medium))
+                                    }
+                                    .buttonStyle(SoteriaIconButtonStyle(size: 26, cornerRadius: 7, tint: SoteriaTheme.vermilion, filled: true))
+                                    .help("Delete memory entry")
+                                }
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 10)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        .onAppear {
+            Task {
+                await state.refreshUserMemory()
+                rawMarkdownDraft = state.userMemory.memoryMarkdown
+            }
+        }
+        .alert("Clear all persistent user memory?", isPresented: $confirmClear) {
+            Button("Clear Memory", role: .destructive) {
+                Task {
+                    await state.clearUserMemory()
+                    rawMarkdownDraft = ""
+                    state.showToast("Cleared memory")
+                }
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("This clears raw_memories.md, MEMORY.md, and memory_summary.md in ~/.soteria/memories/.")
+        }
+    }
+
+    private func submitNewFact() {
+        let trimmed = newFact.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        newFact = ""
+        Task {
+            let ok = await state.addUserMemory(fact: trimmed, category: newCategory)
+            if ok {
+                state.showToast("Updated memory")
+            }
+        }
     }
 }

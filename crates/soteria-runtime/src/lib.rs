@@ -9,6 +9,7 @@ pub mod export;
 pub mod hooks;
 pub mod loop_guard;
 pub mod mcp;
+pub mod memory;
 pub mod orchestrator;
 pub mod plugins;
 pub mod profiles;
@@ -31,6 +32,12 @@ pub use mcp::{
     McpResourceContent, McpResourceInfo, McpServerConfig, McpServerEntryState, McpToolAnnotations,
     McpToolInfo, StdioMcpClient, StreamableHttpMcpClient, expand_env_vars,
 };
+pub use memory::{
+    MAX_MEMORY_SUMMARY_BYTES, MemoryCategory, MemoryConfig, MemoryEntry, MemorySnapshot,
+    MemoryToolOutcome, UserMemoryStore, build_memory_summary, consolidate_entries, contains_secret,
+    execute_memory_tool, extract_durable_facts_from_turn, format_user_memory_block, is_memory_tool,
+    memory_tool_specs, spawn_background_distill,
+};
 pub use orchestrator::{
     EffectiveSubagentPermissions, OrchestrationMetricsSnapshot, OrchestrationTelemetryCollector,
     PermissionBoundary, SubagentExecutionTelemetry, SubagentOrchestrator, SubagentResult,
@@ -40,7 +47,7 @@ pub use plugins::{
     LoadedPlugin, PluginAgentDef, PluginCommandDef, PluginManager, PluginManifest, PluginScope,
 };
 pub use scheduler::{ExecutionScheduler, SchedulerConfig, SchedulerDiagnostics, SchedulerError};
-pub use session::{AgentSessionRuntime, LiveScreenTurnContext, RuntimeSession};
+pub use session::{AgentSessionRuntime, LiveScreenTurnContext, RuntimeSession, UserTurnAttachment};
 pub use skills::{ActiveSkillRegistry, SkillDefinition, discover_skills_in_dir};
 pub use tasks::{TaskItem, TaskStatus, TaskStore};
 pub use web_search::{
@@ -49,8 +56,9 @@ pub use web_search::{
     register_host_browser_bridge,
 };
 pub use wingman::{
-    HostWingmanBridge, WingmanActionRequest, WingmanActionResponse, WingmanFlowEngine,
-    WingmanStreamEvent, WingmanTurnInput, active_host_wingman_bridge, register_host_wingman_bridge,
-    wingman_tool_specs,
+    HostWingmanBridge, LiveControlMsg, LiveInputIntent, LiveInputOutcome, WingmanActionRequest,
+    WingmanActionResponse, WingmanFlowEngine, WingmanStreamEvent, WingmanTaskPhase,
+    WingmanTaskState, WingmanTurnInput, active_host_wingman_bridge, classify_live_input,
+    is_conversational_only_prompt, register_host_wingman_bridge, wingman_tool_specs,
 };
 pub use worktree::{WorktreeHandle, create_worktree, remove_worktree, validate_worktree_slug};

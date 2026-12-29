@@ -19,9 +19,9 @@ use soteria_core::workbench::ApprovalChoice;
 use soteria_providers::{ResolvedProviderConfig, build_provider_adapter};
 use soteria_runtime::{
     AgentSessionRuntime, BrowserFetchResponse, BrowserSearchResponse, HostBrowserBridge,
-    HostWingmanBridge, RuntimeSession, WingmanActionRequest, WingmanActionResponse,
-    WingmanFlowEngine, WingmanStreamEvent, WingmanTurnInput, register_host_browser_bridge,
-    register_host_wingman_bridge,
+    HostWingmanBridge, LiveInputOutcome, RuntimeSession, WingmanActionRequest,
+    WingmanActionResponse, WingmanFlowEngine, WingmanStreamEvent, WingmanTurnInput,
+    register_host_browser_bridge, register_host_wingman_bridge,
 };
 use soteria_security::trust::{PermissionMode, TrustMode};
 use soteria_storage::{StorageDb, resolve_config_dir};
@@ -760,9 +760,17 @@ async fn handle_request(
         }
         "wingman.start" => {
             let _ = state.storage.purge_wingman_ephemeral_session();
-            let requested_id = req.params["flow_id"].as_str();
-            let flow_id = state.wingman_flow.start_new_flow(requested_id);
-            RpcResponse::ok(id, json!({ "ok": true, "flow_id": flow_id }))
+            let requested_id = req.params["wingman_session_id"]
+                .as_str()
+                .or_else(|| req.params["flow_id"].as_str());
+            let reset = req.params["reset"].as_bool().unwrap_or(false);
+            let flow_id = state
+                .wingman_flow
+                .resume_or_start_session(requested_id, reset);
+            RpcResponse::ok(
+                id,
+                json!({ "ok": true, "flow_id": flow_id, "wingman_session_id": flow_id }),
+            )
         }
         "wingman.cancel" => {
             let cancelled = state.wingman_flow.cancel_active_turn();
@@ -865,7 +873,7 @@ async fn handle_request(
                                     jsonrpc: "2.0".to_string(),
                                     method: "runtime.event".to_string(),
                                     params: json!({
-                                        "kind": "wingman_delta",
+                                        "kind": "wingman.reply_delta",
                                         "flow_id": flow_id,
                                         "delta": delta,
                                     }),
@@ -889,6 +897,58 @@ async fn handle_request(
                                         "summary": summary,
                                         "app_used": app_used,
                                         "anchor_rect": anchor_rect,
+                                    }),
+                                })
+                                .unwrap_or_default(),
+                            );
+                        }
+                        WingmanStreamEvent::StatusTick { flow_id, state } => {
+                            let _ = tx_stream.send(
+                                serde_json::to_value(RpcNotification {
+                                    jsonrpc: "2.0".to_string(),
+                                    method: "runtime.event".to_string(),
+                                    params: json!({
+                                        "kind": "wingman_status_tick",
+                                        "flow_id": flow_id,
+                                        "state": state,
+                                    }),
+                                })
+                                .unwrap_or_default(),
+                            );
+                        }
+                        WingmanStreamEvent::StatusReport {
+                            flow_id,
+                            summary,
+                            state,
+                        } => {
+                            let _ = tx_stream.send(
+                                serde_json::to_value(RpcNotification {
+                                    jsonrpc: "2.0".to_string(),
+                                    method: "runtime.event".to_string(),
+                                    params: json!({
+                                        "kind": "wingman_status_report",
+                                        "flow_id": flow_id,
+                                        "summary": summary,
+                                        "state": state,
+                                    }),
+                                })
+                                .unwrap_or_default(),
+                            );
+                        }
+                        WingmanStreamEvent::SteerAck {
+                            flow_id,
+                            text,
+                            message,
+                        } => {
+                            let _ = tx_stream.send(
+                                serde_json::to_value(RpcNotification {
+                                    jsonrpc: "2.0".to_string(),
+                                    method: "runtime.event".to_string(),
+                                    params: json!({
+                                        "kind": "wingman_steer_ack",
+                                        "flow_id": flow_id,
+                                        "text": text,
+                                        "ack": message,
                                     }),
                                 })
                                 .unwrap_or_default(),
@@ -938,15 +998,466 @@ async fn handle_request(
 
             RpcResponse::ok(id, json!({ "ok": true, "flow_id": flow_id }))
         }
+        "wingman.live_input" => {
+            let raw_text = req.params["text"]
+                .as_str()
+                .or_else(|| req.params["prompt"].as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let flow_id = req.params["flow_id"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| state.wingman_flow.active_flow_id());
+
+            if raw_text.is_empty() {
+                return RpcResponse::ok(id, json!({ "ok": true, "kind": "ignored" }));
+            }
+
+            let outcome = state.wingman_flow.handle_live_input(&flow_id, &raw_text);
+            match outcome {
+                LiveInputOutcome::Ignored => {
+                    RpcResponse::ok(id, json!({ "ok": true, "kind": "ignored" }))
+                }
+                LiveInputOutcome::Stopped { state: task_state } => {
+                    let _ = out_tx.send(
+                        serde_json::to_value(RpcNotification {
+                            jsonrpc: "2.0".to_string(),
+                            method: "runtime.event".to_string(),
+                            params: json!({
+                                "kind": "wingman_status_tick",
+                                "flow_id": flow_id,
+                                "state": task_state,
+                            }),
+                        })
+                        .unwrap_or_default(),
+                    );
+                    RpcResponse::ok(
+                        id,
+                        json!({ "ok": true, "kind": "stopped", "state": task_state }),
+                    )
+                }
+                LiveInputOutcome::Paused { state: task_state } => {
+                    let _ = out_tx.send(
+                        serde_json::to_value(RpcNotification {
+                            jsonrpc: "2.0".to_string(),
+                            method: "runtime.event".to_string(),
+                            params: json!({
+                                "kind": "wingman_status_tick",
+                                "flow_id": flow_id,
+                                "state": task_state,
+                            }),
+                        })
+                        .unwrap_or_default(),
+                    );
+                    RpcResponse::ok(
+                        id,
+                        json!({ "ok": true, "kind": "paused", "state": task_state }),
+                    )
+                }
+                LiveInputOutcome::Resumed { state: task_state } => {
+                    let _ = out_tx.send(
+                        serde_json::to_value(RpcNotification {
+                            jsonrpc: "2.0".to_string(),
+                            method: "runtime.event".to_string(),
+                            params: json!({
+                                "kind": "wingman_status_tick",
+                                "flow_id": flow_id,
+                                "state": task_state,
+                            }),
+                        })
+                        .unwrap_or_default(),
+                    );
+                    RpcResponse::ok(
+                        id,
+                        json!({ "ok": true, "kind": "resumed", "state": task_state }),
+                    )
+                }
+                LiveInputOutcome::StatusReport {
+                    summary,
+                    state: task_state,
+                } => {
+                    let _ = out_tx.send(
+                        serde_json::to_value(RpcNotification {
+                            jsonrpc: "2.0".to_string(),
+                            method: "runtime.event".to_string(),
+                            params: json!({
+                                "kind": "wingman_status_report",
+                                "flow_id": flow_id,
+                                "summary": summary,
+                                "state": task_state,
+                            }),
+                        })
+                        .unwrap_or_default(),
+                    );
+                    RpcResponse::ok(
+                        id,
+                        json!({
+                            "ok": true,
+                            "kind": "status_report",
+                            "summary": summary,
+                            "state": task_state,
+                        }),
+                    )
+                }
+                LiveInputOutcome::Steered {
+                    text,
+                    ack,
+                    state: task_state,
+                } => {
+                    let _ = out_tx.send(
+                        serde_json::to_value(RpcNotification {
+                            jsonrpc: "2.0".to_string(),
+                            method: "runtime.event".to_string(),
+                            params: json!({
+                                "kind": "wingman_steer_ack",
+                                "flow_id": flow_id,
+                                "text": text,
+                                "ack": ack,
+                            }),
+                        })
+                        .unwrap_or_default(),
+                    );
+                    let _ = out_tx.send(
+                        serde_json::to_value(RpcNotification {
+                            jsonrpc: "2.0".to_string(),
+                            method: "runtime.event".to_string(),
+                            params: json!({
+                                "kind": "wingman_status_tick",
+                                "flow_id": flow_id,
+                                "state": task_state,
+                            }),
+                        })
+                        .unwrap_or_default(),
+                    );
+                    RpcResponse::ok(
+                        id,
+                        json!({
+                            "ok": true,
+                            "kind": "steered",
+                            "text": text,
+                            "ack": ack,
+                            "state": task_state,
+                        }),
+                    )
+                }
+                LiveInputOutcome::SideQuestion {
+                    text,
+                    state: task_state,
+                } => {
+                    let active_session_hint = req.params["active_session_id"]
+                        .as_str()
+                        .map(str::trim)
+                        .unwrap_or("");
+                    let adapter = match state.resolve_provider(active_session_hint).and_then(
+                        |opt| match opt {
+                            Some(a) => Ok(Some(a)),
+                            None => state.resolve_provider(""),
+                        },
+                    ) {
+                        Ok(Some(a)) => a,
+                        Ok(None) => {
+                            return RpcResponse::err(
+                                id,
+                                ERR_INTERNAL,
+                                "Connect an AI provider in Settings → Providers first.",
+                            );
+                        }
+                        Err(e) => return RpcResponse::err(id, ERR_INTERNAL, e),
+                    };
+                    let model_override = req.params["model"]
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                    let input = WingmanTurnInput {
+                        flow_id: flow_id.clone(),
+                        prompt: text,
+                        screen_jpeg_base64: req.params["live_screen_jpeg_base64"]
+                            .as_str()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string),
+                        screen_media_type: req.params["live_screen_media_type"]
+                            .as_str()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string),
+                        screen_summary: req.params["live_screen_summary"]
+                            .as_str()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string),
+                    };
+                    let flow_engine = Arc::clone(&state.wingman_flow);
+                    let tx_events = out_tx.clone();
+                    let fid_clone = flow_id.clone();
+                    tokio::spawn(async move {
+                        let tx_stream = tx_events.clone();
+                        if let Ok(reply) = flow_engine
+                            .run_side_question(adapter, model_override, input, move |ev| {
+                                if let WingmanStreamEvent::TextDelta { flow_id, delta } = ev {
+                                    let _ = tx_stream.send(
+                                        serde_json::to_value(RpcNotification {
+                                            jsonrpc: "2.0".to_string(),
+                                            method: "runtime.event".to_string(),
+                                            params: json!({
+                                                "kind": "wingman_delta",
+                                                "flow_id": flow_id,
+                                                "delta": delta,
+                                            }),
+                                        })
+                                        .unwrap_or_default(),
+                                    );
+                                }
+                            })
+                            .await
+                            && !reply.is_empty()
+                        {
+                            let snap = flow_engine.task_state_snapshot();
+                            let _ = tx_events.send(
+                                serde_json::to_value(RpcNotification {
+                                    jsonrpc: "2.0".to_string(),
+                                    method: "runtime.event".to_string(),
+                                    params: json!({
+                                        "kind": "wingman_status_report",
+                                        "flow_id": fid_clone,
+                                        "summary": reply,
+                                        "state": snap,
+                                        "is_side_question": true,
+                                    }),
+                                })
+                                .unwrap_or_default(),
+                            );
+                        }
+                    });
+                    RpcResponse::ok(
+                        id,
+                        json!({
+                            "ok": true,
+                            "kind": "side_question",
+                            "state": task_state,
+                        }),
+                    )
+                }
+                LiveInputOutcome::StartNewTurn { text } => {
+                    let active_session_hint = req.params["active_session_id"]
+                        .as_str()
+                        .map(str::trim)
+                        .unwrap_or("");
+                    let adapter = match state.resolve_provider(active_session_hint).and_then(
+                        |opt| match opt {
+                            Some(a) => Ok(Some(a)),
+                            None => state.resolve_provider(""),
+                        },
+                    ) {
+                        Ok(Some(a)) => a,
+                        Ok(None) => {
+                            return RpcResponse::err(
+                                id,
+                                ERR_INTERNAL,
+                                "Connect an AI provider in Settings → Providers first.",
+                            );
+                        }
+                        Err(e) => return RpcResponse::err(id, ERR_INTERNAL, e),
+                    };
+                    let model_override = req.params["model"]
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                    let input = WingmanTurnInput {
+                        flow_id: flow_id.clone(),
+                        prompt: text,
+                        screen_jpeg_base64: req.params["live_screen_jpeg_base64"]
+                            .as_str()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string),
+                        screen_media_type: req.params["live_screen_media_type"]
+                            .as_str()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string),
+                        screen_summary: req.params["live_screen_summary"]
+                            .as_str()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string),
+                    };
+                    let flow_engine = Arc::clone(&state.wingman_flow);
+                    let tx_events = out_tx.clone();
+                    let err_flow_id = flow_id.clone();
+                    tokio::spawn(async move {
+                        let tx_stream = tx_events.clone();
+                        let res = flow_engine
+                            .run_turn(adapter, model_override, input, move |ev| {
+                                let payload = match ev {
+                                    WingmanStreamEvent::TextDelta { flow_id, delta } => json!({
+                                        "kind": "wingman.reply_delta",
+                                        "flow_id": flow_id,
+                                        "delta": delta,
+                                    }),
+                                    WingmanStreamEvent::ActionExecuted {
+                                        flow_id,
+                                        summary,
+                                        app_used,
+                                        anchor_rect,
+                                    } => json!({
+                                        "kind": "wingman_action",
+                                        "flow_id": flow_id,
+                                        "summary": summary,
+                                        "app_used": app_used,
+                                        "anchor_rect": anchor_rect,
+                                    }),
+                                    WingmanStreamEvent::StatusTick { flow_id, state } => json!({
+                                        "kind": "wingman_status_tick",
+                                        "flow_id": flow_id,
+                                        "state": state,
+                                    }),
+                                    WingmanStreamEvent::StatusReport {
+                                        flow_id,
+                                        summary,
+                                        state,
+                                    } => json!({
+                                        "kind": "wingman_status_report",
+                                        "flow_id": flow_id,
+                                        "summary": summary,
+                                        "state": state,
+                                    }),
+                                    WingmanStreamEvent::SteerAck {
+                                        flow_id,
+                                        text,
+                                        message,
+                                    } => json!({
+                                        "kind": "wingman_steer_ack",
+                                        "flow_id": flow_id,
+                                        "text": text,
+                                        "ack": message,
+                                    }),
+                                    WingmanStreamEvent::Completed {
+                                        flow_id,
+                                        reply,
+                                        actions,
+                                        apps_used,
+                                        cancelled,
+                                    } => json!({
+                                        "kind": "wingman_done",
+                                        "flow_id": flow_id,
+                                        "reply": reply,
+                                        "actions": actions,
+                                        "apps_used": apps_used,
+                                        "cancelled": cancelled,
+                                    }),
+                                };
+                                let _ = tx_stream.send(
+                                    serde_json::to_value(RpcNotification {
+                                        jsonrpc: "2.0".to_string(),
+                                        method: "runtime.event".to_string(),
+                                        params: payload,
+                                    })
+                                    .unwrap_or_default(),
+                                );
+                            })
+                            .await;
+                        if let Err(err_msg) = res {
+                            let _ = tx_events.send(
+                                serde_json::to_value(RpcNotification {
+                                    jsonrpc: "2.0".to_string(),
+                                    method: "runtime.event".to_string(),
+                                    params: json!({
+                                        "kind": "wingman_error",
+                                        "flow_id": err_flow_id,
+                                        "message": err_msg,
+                                    }),
+                                })
+                                .unwrap_or_default(),
+                            );
+                        }
+                    });
+                    RpcResponse::ok(
+                        id,
+                        json!({ "ok": true, "kind": "start_turn", "flow_id": flow_id }),
+                    )
+                }
+            }
+        }
+        "wingman.pause" => {
+            let flow_id = req.params["flow_id"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| state.wingman_flow.active_flow_id());
+            let outcome = state.wingman_flow.handle_live_input(&flow_id, "pause");
+            if let LiveInputOutcome::Paused { state: task_state } = outcome {
+                let _ = out_tx.send(
+                    serde_json::to_value(RpcNotification {
+                        jsonrpc: "2.0".to_string(),
+                        method: "runtime.event".to_string(),
+                        params: json!({
+                            "kind": "wingman_status_tick",
+                            "flow_id": flow_id,
+                            "state": task_state,
+                        }),
+                    })
+                    .unwrap_or_default(),
+                );
+                RpcResponse::ok(id, json!({ "ok": true, "state": task_state }))
+            } else {
+                RpcResponse::ok(
+                    id,
+                    json!({ "ok": true, "state": state.wingman_flow.task_state_snapshot() }),
+                )
+            }
+        }
+        "wingman.resume" => {
+            let flow_id = req.params["flow_id"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| state.wingman_flow.active_flow_id());
+            let outcome = state.wingman_flow.handle_live_input(&flow_id, "resume");
+            if let LiveInputOutcome::Resumed { state: task_state } = outcome {
+                let _ = out_tx.send(
+                    serde_json::to_value(RpcNotification {
+                        jsonrpc: "2.0".to_string(),
+                        method: "runtime.event".to_string(),
+                        params: json!({
+                            "kind": "wingman_status_tick",
+                            "flow_id": flow_id,
+                            "state": task_state,
+                        }),
+                    })
+                    .unwrap_or_default(),
+                );
+                RpcResponse::ok(id, json!({ "ok": true, "state": task_state }))
+            } else {
+                RpcResponse::ok(
+                    id,
+                    json!({ "ok": true, "state": state.wingman_flow.task_state_snapshot() }),
+                )
+            }
+        }
         "run.submit_turn" => {
-            let (Some(sid), Some(prompt)) = (
-                req.params["session_id"].as_str(),
-                req.params["prompt"].as_str(),
-            ) else {
-                return RpcResponse::err(id, ERR_INVALID_PARAMS, "Missing session_id or prompt");
+            let Some(sid) = req.params["session_id"].as_str() else {
+                return RpcResponse::err(id, ERR_INVALID_PARAMS, "Missing session_id");
             };
-            let prompt = prompt.trim().to_string();
-            if prompt.is_empty() {
+            let prompt = req.params["prompt"]
+                .as_str()
+                .map(str::trim)
+                .unwrap_or("")
+                .to_string();
+            let attachments: Vec<soteria_runtime::UserTurnAttachment> = req
+                .params
+                .get("attachments")
+                .cloned()
+                .and_then(|v| serde_json::from_value(v).ok())
+                .unwrap_or_default();
+            if prompt.is_empty() && attachments.is_empty() {
                 return RpcResponse::err(id, ERR_INVALID_PARAMS, "Prompt cannot be empty");
             }
             let session = match state.get_or_resume_session(sid).await {
@@ -959,6 +1470,9 @@ async fn handle_request(
                     ERR_INTERNAL,
                     "No AI provider configured yet. Add an API key or select a profile in Settings.",
                 );
+            }
+            if let Err(validation_err) = session.validate_attachments_for_model(&attachments) {
+                return RpcResponse::err(id, ERR_INVALID_PARAMS, validation_err);
             }
 
             let wingman_mode = req.params["wingman_mode"].as_bool().unwrap_or(false)
@@ -1218,7 +1732,7 @@ async fn handle_request(
                     }
                 });
                 let _ = turn_session
-                    .submit_user_turn_with_screen_context(&prompt, live_screen)
+                    .submit_user_turn_with_attachments(&prompt, attachments, live_screen)
                     .await;
                 let _ = forward.await;
             });
@@ -1762,6 +2276,72 @@ async fn handle_request(
                 }),
             )
         }
+        "memory.get" => {
+            let store = soteria_runtime::UserMemoryStore::open_default();
+            let snap = store.snapshot();
+            RpcResponse::ok(id, serde_json::to_value(snap).unwrap_or_else(|_| json!({})))
+        }
+        "memory.save_markdown" => {
+            let markdown = req.params["markdown"].as_str().unwrap_or("");
+            let store = soteria_runtime::UserMemoryStore::open_default();
+            match store.save_edited_memory_markdown(markdown) {
+                Ok(snap) => {
+                    RpcResponse::ok(id, serde_json::to_value(snap).unwrap_or_else(|_| json!({})))
+                }
+                Err(e) => RpcResponse::err(id, ERR_INTERNAL, e),
+            }
+        }
+        "memory.add_entry" => {
+            let fact = req.params["fact"].as_str().unwrap_or("");
+            let category = req.params["category"]
+                .as_str()
+                .map(soteria_runtime::MemoryCategory::from_str_loose)
+                .unwrap_or(soteria_runtime::MemoryCategory::IdentityPreferences);
+            let store = soteria_runtime::UserMemoryStore::open_default();
+            match store.save_fact(fact, category, None) {
+                Ok(_) => {
+                    let snap = store.snapshot();
+                    RpcResponse::ok(id, serde_json::to_value(snap).unwrap_or_else(|_| json!({})))
+                }
+                Err(e) => RpcResponse::err(id, ERR_INVALID_PARAMS, e),
+            }
+        }
+        "memory.delete_entry" => {
+            let query = req.params["query"].as_str().unwrap_or("");
+            let store = soteria_runtime::UserMemoryStore::open_default();
+            match store.forget(query) {
+                Ok(removed) => {
+                    let snap = store.snapshot();
+                    let mut val = serde_json::to_value(snap).unwrap_or_else(|_| json!({}));
+                    if let Some(obj) = val.as_object_mut() {
+                        obj.insert("removed".into(), json!(removed));
+                    }
+                    RpcResponse::ok(id, val)
+                }
+                Err(e) => RpcResponse::err(id, ERR_INVALID_PARAMS, e),
+            }
+        }
+        "memory.set_auto_distill" => {
+            let enabled = req.params["enabled"].as_bool().unwrap_or(true);
+            let store = soteria_runtime::UserMemoryStore::open_default();
+            match store.set_auto_distill(enabled) {
+                Ok(_) => {
+                    let snap = store.snapshot();
+                    RpcResponse::ok(id, serde_json::to_value(snap).unwrap_or_else(|_| json!({})))
+                }
+                Err(e) => RpcResponse::err(id, ERR_INTERNAL, e),
+            }
+        }
+        "memory.clear" => {
+            let store = soteria_runtime::UserMemoryStore::open_default();
+            match store.clear_all() {
+                Ok(()) => {
+                    let snap = store.snapshot();
+                    RpcResponse::ok(id, serde_json::to_value(snap).unwrap_or_else(|_| json!({})))
+                }
+                Err(e) => RpcResponse::err(id, ERR_INTERNAL, e),
+            }
+        }
         "command.list" => {
             // Keep setup/admin/CLI-only commands out of the desktop app slash popup;
             // they belong in Settings, composer pills, or right-click menus.
@@ -2259,6 +2839,8 @@ fn build_computer_use_payload(
             "model": model,
             "inherited": inherited,
             "vision": info.capabilities.vision,
+            "supports_vision": info.supports_vision(),
+            "supports_pdf": info.supports_pdf(),
             "tools": info.capabilities.tools,
         })
     };

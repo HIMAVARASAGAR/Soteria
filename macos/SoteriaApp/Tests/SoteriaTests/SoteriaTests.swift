@@ -1,6 +1,8 @@
 import AppKit
+import AVFoundation
 import CoreGraphics
 import Foundation
+import Speech
 import SwiftUI
 import XCTest
 @testable import Soteria
@@ -1659,8 +1661,8 @@ final class SoteriaTests: XCTestCase {
         XCTAssertEqual(rec1.actions.count, 1)
         XCTAssertTrue(rec1.reply.contains("All set!"))
 
-        // Exiting and re-entering Wingman rotates flow_id and clears any previous streaming reply
-        state.exitWingman(expandMainWindow: false)
+        // Explicitly resetting on exit rotates wingmanSessionId and clears any previous streaming reply
+        state.exitWingman(expandMainWindow: false, resetSession: true)
         XCTAssertEqual(state.activeWingmanFlowID, "")
         state.enterWingman(hideMainWindow: false, presentPanel: false)
         let secondFlowID = state.activeWingmanFlowID
@@ -2018,5 +2020,557 @@ final class SoteriaTests: XCTestCase {
             AppTargetResolver.matchBest(query: "TotallyNonexistentAppXYZ999", candidates: candidates),
             "Genuine unknown app must return nil"
         )
+    }
+
+    func testWindowIDOnlyExclusionLeavesMainSoteriaWindowVisible() {
+        let registry = WingmanOverlayWindowRegistry()
+        let mainSoteriaWindowID: CGWindowID = 1001
+        let wingmanPillWindowID: CGWindowID = 2001
+        let wingmanReplyWindowID: CGWindowID = 2002
+        let wingmanCursorWindowID: CGWindowID = 2003
+        let safariWindowID: CGWindowID = 3001
+
+        registry.register(windowID: wingmanPillWindowID)
+        registry.register(windowID: wingmanReplyWindowID)
+        registry.register(windowID: wingmanCursorWindowID)
+
+        let excluded = registry.excludedWindowIDs()
+        XCTAssertTrue(LiveScreenStreamEngine.shouldExcludeWindow(windowID: wingmanPillWindowID, excludedOverlayWindowIDs: excluded))
+        XCTAssertTrue(LiveScreenStreamEngine.shouldExcludeWindow(windowID: wingmanReplyWindowID, excludedOverlayWindowIDs: excluded))
+        XCTAssertTrue(LiveScreenStreamEngine.shouldExcludeWindow(windowID: wingmanCursorWindowID, excludedOverlayWindowIDs: excluded))
+        XCTAssertFalse(
+            LiveScreenStreamEngine.shouldExcludeWindow(windowID: mainSoteriaWindowID, excludedOverlayWindowIDs: excluded),
+            "Main Soteria coding window must NEVER be excluded"
+        )
+        XCTAssertFalse(LiveScreenStreamEngine.shouldExcludeWindow(windowID: safariWindowID, excludedOverlayWindowIDs: excluded))
+
+        let visible = LiveScreenStreamEngine.filterVisibleWindowIDs(
+            candidateWindowIDs: [mainSoteriaWindowID, wingmanPillWindowID, wingmanReplyWindowID, wingmanCursorWindowID, safariWindowID],
+            excludedOverlayWindowIDs: excluded
+        )
+        XCTAssertEqual(visible, [mainSoteriaWindowID, safariWindowID])
+
+        registry.clear()
+        XCTAssertTrue(registry.excludedWindowIDs().isEmpty)
+    }
+
+    @MainActor
+    func testWingmanPillToOrbVoiceMorphAndEscapeTransitions() {
+        let state = AppState()
+        // Summoning Wingman always opens as the typing pill (never an always-on resting dot).
+        state.enterWingman(hideMainWindow: false, presentPanel: false)
+        XCTAssertTrue(state.isWingmanActive)
+        XCTAssertFalse(state.wingmanCompactOrbMode, "Wingman should open as typing pill, not orb/dot")
+        XCTAssertGreaterThanOrEqual(WingmanHUDView.voiceOrbDiameter, 48)
+        XCTAssertLessThanOrEqual(WingmanHUDView.voiceOrbDiameter, 56)
+
+        // Pressing ⌘D / clicking mic morphs the horizontal pill -> compact round voice orb.
+        state.toggleWingmanVoiceOrb(startVoiceCapture: false)
+        XCTAssertTrue(state.wingmanCompactOrbMode, "⌘D / mic toggle should morph pill into round orb")
+
+        // Pressing ⌘D again (or clicking orb to type) morphs cleanly back into the typing pill.
+        state.toggleWingmanVoiceOrb(startVoiceCapture: false)
+        XCTAssertFalse(state.wingmanCompactOrbMode, "Second ⌘D should morph orb back into typing pill")
+
+        // Double-Esc within 1.0s while streaming aborts active task WITHOUT closing the overlay.
+        var emergencyStops = 0
+        var closeCalls = 0
+        state.overlay.onEmergencyStop = { emergencyStops += 1 }
+        state.overlay.onCloseWingman = { closeCalls += 1 }
+
+        XCTAssertEqual(state.overlay.handleEscapePress(at: 10.0, isTaskStreaming: true), .armedDoubleEscape)
+        XCTAssertEqual(emergencyStops, 0)
+        XCTAssertEqual(closeCalls, 0)
+
+        XCTAssertEqual(state.overlay.handleEscapePress(at: 10.75, isTaskStreaming: true), .abortActiveTask)
+        XCTAssertEqual(emergencyStops, 1)
+        XCTAssertEqual(closeCalls, 0, "Double-Esc while streaming must abort task without closing overlay")
+        XCTAssertTrue(state.isWingmanActive)
+
+        // Single-Esc when idle dismisses Wingman cleanly leaving nothing on screen.
+        XCTAssertEqual(state.overlay.handleEscapePress(at: 12.0, isTaskStreaming: false), .dismissOverlay)
+        XCTAssertEqual(closeCalls, 1)
+
+        state.exitWingman(expandMainWindow: false)
+        XCTAssertFalse(state.isWingmanActive)
+        XCTAssertFalse(state.overlay.hasAnyLiveWingmanPanel)
+    }
+
+    func testVoicePermissionEvaluationSeparatesMicrophoneAndSpeechRecognition() {
+        // Both authorized -> ready immediately (never re-prompts).
+        XCTAssertEqual(
+            VoiceDictationManager.evaluatePermissions(micStatus: .authorized, speechStatus: .authorized),
+            .ready
+        )
+        // Mic authorized, Speech missing -> requests Speech only, NEVER blames Microphone.
+        XCTAssertEqual(
+            VoiceDictationManager.evaluatePermissions(micStatus: .authorized, speechStatus: .notDetermined),
+            .requestSpeechRecognition
+        )
+        if case .blocked(let msg) = VoiceDictationManager.evaluatePermissions(micStatus: .authorized, speechStatus: .denied) {
+            XCTAssertTrue(msg.contains("Speech Recognition"))
+            XCTAssertFalse(msg.contains("Microphone"), "Missing Speech Recognition must never falsely blame Microphone")
+        } else {
+            XCTFail("Expected blocked speech recognition outcome")
+        }
+        // Mic denied -> explicitly blames Microphone.
+        if case .blocked(let msg) = VoiceDictationManager.evaluatePermissions(micStatus: .denied, speechStatus: .authorized) {
+            XCTAssertTrue(msg.contains("Microphone"))
+        } else {
+            XCTFail("Expected blocked microphone outcome")
+        }
+    }
+
+    @MainActor
+    func testOnboardingSeedEntriesAndFreshStartResetPreservesProviderCredentials() async {
+        let profile = OnboardingProfileInput(
+            preferredName: "Sagar",
+            role: "Developer",
+            workspaceFocuses: ["Code & Repositories", "Terminal & Systems"],
+            stackNote: "Rust, Swift, Python"
+        )
+        let seeded = profile.memorySeedEntries()
+        XCTAssertEqual(seeded.count, 4)
+        XCTAssertEqual(seeded[0].category, "identity_preferences")
+        XCTAssertEqual(seeded[0].fact, "Name: Sagar")
+        XCTAssertEqual(seeded[1].fact, "Role: Developer")
+        XCTAssertEqual(seeded[2].category, "working_style")
+        XCTAssertTrue(seeded[2].fact.contains("Code & Repositories"))
+        XCTAssertEqual(seeded[3].category, "environment_tools")
+        XCTAssertEqual(seeded[3].fact, "Primary stack & tools: Rust, Swift, Python")
+
+        let suiteName = "soteria.test.freshstart.\(UUID().uuidString)"
+        let testDefaults = UserDefaults(suiteName: suiteName)!
+        defer { testDefaults.removePersistentDomain(forName: suiteName) }
+
+        let state = AppState(defaults: testDefaults)
+        state.hasCompletedOnboarding = true
+        state.messages = [
+            ChatMessage(id: "m1", role: "user", content: "Old chat", toolSteps: [], errorBanner: nil)
+        ]
+        state.profiles = [
+            ProviderAccountItem(
+                id: "p-openai",
+                name: "OpenAI",
+                provider: "openai",
+                endpoint: "https://api.openai.com/v1",
+                model: "gpt-4o",
+                credentialMode: "keychain",
+                hasKey: true,
+                active: true
+            )
+        ]
+
+        await state.resetHistoryAndOnboarding(presentOnboarding: true)
+
+        XCTAssertFalse(state.hasCompletedOnboarding, "Fresh-start reset must clear onboarding flag")
+        XCTAssertTrue(state.showOnboarding, "Fresh-start reset should present onboarding")
+        XCTAssertTrue(state.messages.isEmpty, "Fresh-start reset must clear chat history")
+        XCTAssertEqual(state.profiles.count, 1, "Fresh-start reset must strictly preserve provider credentials")
+        XCTAssertEqual(state.profiles.first?.hasKey, true)
+    }
+
+    func testAttachmentPipelineClassificationNormalizationPDFAndBinaryRejection() throws {
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("soteria-att-test-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        // 1. PNG & TIFF image normalization (TIFF simulates macOS ⌘⌃⇧4 clipboard screenshots)
+        let imgSize = NSSize(width: 64, height: 48)
+        let sampleImage = NSImage(size: imgSize)
+        sampleImage.lockFocus()
+        NSColor.systemTeal.setFill()
+        NSRect(origin: .zero, size: imgSize).fill()
+        sampleImage.unlockFocus()
+
+        let tiffURL = tmpDir.appendingPathComponent("screenshot.tiff")
+        try XCTUnwrap(sampleImage.tiffRepresentation).write(to: tiffURL)
+        let tiffOutcome = AttachmentPipeline.ingestFile(url: tiffURL)
+        guard case .attached(let tiffAtt) = tiffOutcome else {
+            return XCTFail("Expected TIFF image to attach, got: \(tiffOutcome)")
+        }
+        XCTAssertEqual(tiffAtt.kind, .image)
+        XCTAssertTrue(tiffAtt.mimeType == "image/png" || tiffAtt.mimeType == "image/jpeg")
+        XCTAssertNotNil(tiffAtt.base64Data)
+        XCTAssertNotNil(tiffAtt.thumbnailData)
+
+        let clipOutcome = AttachmentPipeline.ingestClipboardImage(sampleImage)
+        guard case .attached(let clipAtt) = clipOutcome else {
+            return XCTFail("Expected clipboard image to attach, got: \(clipOutcome)")
+        }
+        XCTAssertTrue(clipAtt.name.hasPrefix("clipboard-image-"))
+
+        // 2. UTF-8 text/code file ingestion
+        let swiftURL = tmpDir.appendingPathComponent("Sample.swift")
+        try "struct Sample { let x = 42 }\n".write(to: swiftURL, atomically: true, encoding: .utf8)
+        let textOutcome = AttachmentPipeline.ingestFile(url: swiftURL)
+        guard case .attached(let textAtt) = textOutcome else {
+            return XCTFail("Expected Swift source file to attach, got: \(textOutcome)")
+        }
+        XCTAssertEqual(textAtt.kind, .text)
+        XCTAssertEqual(textAtt.mimeType, "text/x-swift")
+        XCTAssertTrue(textAtt.textContent?.contains("let x = 42") == true)
+
+        // 3. PDF ingestion via PDFKit
+        let pdfURL = tmpDir.appendingPathComponent("report.pdf")
+        let pdfData = NSMutableData()
+        var mediaBox = CGRect(x: 0, y: 0, width: 300, height: 200)
+        if let consumer = CGDataConsumer(data: pdfData as CFMutableData),
+           let ctx = CGContext(consumer: consumer, mediaBox: &mediaBox, nil)
+        {
+            ctx.beginPDFPage(nil)
+            let attrStr = NSAttributedString(
+                string: "Soteria PDF Verification Text",
+                attributes: [.font: NSFont.systemFont(ofSize: 14)]
+            )
+            let line = CTLineCreateWithAttributedString(attrStr)
+            ctx.textPosition = CGPoint(x: 24, y: 120)
+            CTLineDraw(line, ctx)
+            ctx.endPDFPage()
+            ctx.closePDF()
+        }
+        try (pdfData as Data).write(to: pdfURL)
+        let pdfOutcome = AttachmentPipeline.ingestFile(url: pdfURL)
+        guard case .attached(let pdfAtt) = pdfOutcome else {
+            return XCTFail("Expected PDF to attach, got: \(pdfOutcome)")
+        }
+        XCTAssertEqual(pdfAtt.kind, .pdf)
+        XCTAssertEqual(pdfAtt.mimeType, "application/pdf")
+        XCTAssertNotNil(pdfAtt.base64Data)
+        XCTAssertTrue(pdfAtt.textContent?.contains("Soteria PDF Verification Text") == true)
+
+        // 4. Unsupported binary rejection
+        let dmgURL = tmpDir.appendingPathComponent("Installer.dmg")
+        try Data([0x00, 0x01, 0x02, 0x03]).write(to: dmgURL)
+        let dmgOutcome = AttachmentPipeline.ingestFile(url: dmgURL)
+        XCTAssertEqual(dmgOutcome, .unsupported(message: "Unsupported file type: .dmg"))
+    }
+
+    func testComposerSendGuardBlocksImagesOnNonVisionModelAndUnblocksOnSwitchOrRemoval() {
+        let imageAtt = PendingAttachment(
+            kind: .image,
+            name: "diagram.png",
+            mimeType: "image/png",
+            sizeBytes: 1024,
+            base64Data: "iVBORw0KGgo="
+        )
+        let textAtt = PendingAttachment(
+            kind: .text,
+            name: "notes.md",
+            mimeType: "text/markdown",
+            sizeBytes: 256,
+            textContent: "# Notes"
+        )
+
+        // Non-vision model with image staged -> Send blocked + calm inline banner
+        let blocked = AttachmentPipeline.composerSendGuard(
+            draftText: "Explain this",
+            attachments: [imageAtt],
+            activeModelSupportsVision: false,
+            activeModelName: "llama3.2"
+        )
+        XCTAssertFalse(blocked.canSend)
+        XCTAssertEqual(blocked.visionBlockedBanner, "llama3.2 doesn't support image input")
+
+        // Switching to a vision-capable model immediately unblocks Send
+        let unblockedVision = AttachmentPipeline.composerSendGuard(
+            draftText: "Explain this",
+            attachments: [imageAtt],
+            activeModelSupportsVision: true,
+            activeModelName: "gemini-2.5-flash"
+        )
+        XCTAssertTrue(unblockedVision.canSend)
+        XCTAssertNil(unblockedVision.visionBlockedBanner)
+
+        // Removing images (leaving only text attachment) allows Send on non-vision model
+        let textOnlyAllowed = AttachmentPipeline.composerSendGuard(
+            draftText: "",
+            attachments: [textAtt],
+            activeModelSupportsVision: false,
+            activeModelName: "llama3.2"
+        )
+        XCTAssertTrue(textOnlyAllowed.canSend)
+        XCTAssertNil(textOnlyAllowed.visionBlockedBanner)
+    }
+
+    func testResponseSpeechManagerStripsMarkdownForNaturalSpokenOutput() {
+        let md = """
+        ## Summary
+        Here is **bold** text and [a link](https://example.com) with `inlineCode`.
+
+        ```swift
+        let hidden = 123
+        ```
+        - First item
+        """
+        let spoken = ResponseSpeechManager.plainSpokenText(from: md)
+        XCTAssertTrue(spoken.contains("Summary"))
+        XCTAssertTrue(spoken.contains("Here is bold text and a link with inlineCode."))
+        XCTAssertTrue(spoken.contains("First item"))
+        XCTAssertFalse(spoken.contains("https://example.com"))
+        XCTAssertFalse(spoken.contains("let hidden = 123"))
+        XCTAssertFalse(spoken.contains("**"))
+    }
+
+    @MainActor
+    func testWingmanListeningFirstOrbWhenAuthorizedVsTypingPillFallback() {
+        let state = AppState()
+
+        // Both Microphone & Speech authorized -> opens immediately in listening-first orb.
+        state.enterWingman(
+            hideMainWindow: false,
+            presentPanel: false,
+            micStatusOverride: .authorized,
+            speechStatusOverride: .authorized
+        )
+        XCTAssertTrue(state.isWingmanActive)
+        XCTAssertTrue(state.wingmanCompactOrbMode)
+        XCTAssertEqual(state.wingmanTaskPhase, .listening)
+        XCTAssertNil(state.wingmanErrorMessage)
+        state.exitWingman(expandMainWindow: false)
+
+        // Mic not determined -> silently falls back to typing pill with zero error/nagging.
+        state.enterWingman(
+            hideMainWindow: false,
+            presentPanel: false,
+            micStatusOverride: .notDetermined,
+            speechStatusOverride: .authorized
+        )
+        XCTAssertTrue(state.isWingmanActive)
+        XCTAssertFalse(state.wingmanCompactOrbMode)
+        XCTAssertEqual(state.wingmanTaskPhase, .idle)
+        XCTAssertNil(state.wingmanErrorMessage)
+        state.exitWingman(expandMainWindow: false)
+
+        // Speech denied -> silently falls back to typing pill with zero false mic error.
+        state.enterWingman(
+            hideMainWindow: false,
+            presentPanel: false,
+            micStatusOverride: .authorized,
+            speechStatusOverride: .denied
+        )
+        XCTAssertTrue(state.isWingmanActive)
+        XCTAssertFalse(state.wingmanCompactOrbMode)
+        XCTAssertNil(state.wingmanErrorMessage)
+        state.exitWingman(expandMainWindow: false)
+    }
+
+    @MainActor
+    func testWingmanCommandDTogglesOrbAndTypingPillWithoutTerminatingSession() {
+        let state = AppState()
+        state.enterWingman(
+            hideMainWindow: false,
+            presentPanel: false,
+            micStatusOverride: .authorized,
+            speechStatusOverride: .authorized
+        )
+        let originalFlowID = state.activeWingmanFlowID
+        XCTAssertFalse(originalFlowID.isEmpty)
+        XCTAssertTrue(state.wingmanCompactOrbMode)
+
+        // Simulate an active running task via status tick
+        state.processNotification([
+            "kind": "wingman_status_tick",
+            "flow_id": originalFlowID,
+            "state": [
+                "goal": "Open Brave and check docs",
+                "phase": "running",
+                "current_step_label": "Opening Brave…",
+                "completed_steps": ["Focused desktop"],
+            ],
+        ])
+        XCTAssertTrue(state.isWingmanStreaming)
+        XCTAssertEqual(state.wingmanTaskPhase, .running)
+
+        // Pressing ⌘D morphs orb -> typing pill WITHOUT terminating session or task
+        state.toggleWingmanVoiceOrb(startVoiceCapture: false)
+        XCTAssertFalse(state.wingmanCompactOrbMode)
+        XCTAssertTrue(state.isWingmanActive)
+        XCTAssertEqual(state.activeWingmanFlowID, originalFlowID)
+        XCTAssertTrue(state.isWingmanStreaming)
+        XCTAssertEqual(state.wingmanTaskPhase, .running)
+
+        // Pressing ⌘D again morphs typing pill -> orb within the exact same session
+        state.toggleWingmanVoiceOrb(startVoiceCapture: false)
+        XCTAssertTrue(state.wingmanCompactOrbMode)
+        XCTAssertEqual(state.activeWingmanFlowID, originalFlowID)
+        XCTAssertTrue(state.isWingmanStreaming)
+
+        state.exitWingman(expandMainWindow: false)
+    }
+
+    @MainActor
+    func testWingmanContinuousVADEndpointingEchoGatingAndFullDuplexLifecycle() {
+        // 1. Short deterministic interrupt phrases endpoint faster (~300ms) than normal utterances (~600ms),
+        // and standalone backchannel fillers are filtered out.
+        XCTAssertTrue(VoiceDictationManager.isShortInterruptPhrase("stop"))
+        XCTAssertTrue(VoiceDictationManager.isShortInterruptPhrase("Hold on."))
+        XCTAssertTrue(VoiceDictationManager.isShortInterruptPhrase("resume"))
+        XCTAssertFalse(VoiceDictationManager.isShortInterruptPhrase("open Brave and search"))
+        for filler in ["yeah", "yes", "ok", "okay", "uh", "um", "hmm", "nice", "cool", "alright", "right", "Okay."] {
+            XCTAssertTrue(VoiceDictationManager.isBackchannelFiller(filler), "\(filler) should be filtered as backchannel")
+        }
+        XCTAssertFalse(VoiceDictationManager.isBackchannelFiller("use Brave instead"))
+        XCTAssertEqual(
+            VoiceDictationManager.silenceEndpointDuration(for: "stop", defaultSeconds: 0.42),
+            0.28,
+            accuracy: 0.001
+        )
+        XCTAssertEqual(
+            VoiceDictationManager.silenceEndpointDuration(for: "open Brave instead", defaultSeconds: 0.42),
+            0.42,
+            accuracy: 0.001
+        )
+
+        // 2. Echo suppression gates low-energy audio during local TTS, but allows loud user barge-in
+        XCTAssertTrue(VoiceDictationManager.shouldGateVoiceEnergy(rms: 0.03, isSpeakingTTS: true))
+        XCTAssertFalse(VoiceDictationManager.shouldGateVoiceEnergy(rms: 0.14, isSpeakingTTS: true))
+        XCTAssertFalse(VoiceDictationManager.shouldGateVoiceEnergy(rms: 0.03, isSpeakingTTS: false))
+
+        // 3. Full-duplex lifecycle transitions: idle -> running -> paused -> running -> dismiss cleanup
+        let state = AppState()
+        state.enterWingman(
+            hideMainWindow: false,
+            presentPanel: false,
+            micStatusOverride: .authorized,
+            speechStatusOverride: .authorized
+        )
+        let fid = state.activeWingmanFlowID
+        XCTAssertEqual(state.wingmanTaskPhase, .listening)
+
+        state.processNotification([
+            "kind": "wingman_status_tick",
+            "flow_id": fid,
+            "state": ["goal": "Export PDF", "phase": "running", "current_step_label": "Opening menu…"],
+        ])
+        XCTAssertEqual(state.wingmanTaskPhase, .running)
+        XCTAssertEqual(state.wingmanCurrentStepLabel, "Opening menu…")
+        XCTAssertFalse(state.showWingmanStatusCard, "status card must stay hidden until user explicitly asks")
+
+        state.processNotification([
+            "kind": "wingman_status_tick",
+            "flow_id": fid,
+            "state": ["goal": "Export PDF", "phase": "paused", "current_step_label": "Paused"],
+        ])
+        XCTAssertEqual(state.wingmanTaskPhase, .paused)
+        XCTAssertTrue(state.isOverlayPaused)
+
+        state.processNotification([
+            "kind": "wingman_status_report",
+            "flow_id": fid,
+            "summary": "Paused on Export PDF",
+            "state": ["goal": "Export PDF", "phase": "paused", "current_step_label": "Paused"],
+        ])
+        XCTAssertTrue(state.showWingmanStatusCard)
+
+        state.processNotification([
+            "kind": "wingman_steer_ack",
+            "flow_id": fid,
+            "text": "use Brave instead",
+            "ack": "Got it — adjusting…",
+        ])
+
+        state.processNotification([
+            "kind": "wingman_status_tick",
+            "flow_id": fid,
+            "state": ["goal": "Export PDF", "phase": "running", "current_step_label": "Resuming…"],
+        ])
+        XCTAssertEqual(state.wingmanTaskPhase, .running)
+        XCTAssertFalse(state.isOverlayPaused)
+
+        // Clean teardown on dismiss leaves nothing active on screen
+        state.exitWingman(expandMainWindow: false)
+        XCTAssertFalse(state.isWingmanActive)
+        XCTAssertEqual(state.wingmanTaskPhase, .idle)
+        XCTAssertFalse(state.showWingmanStatusCard)
+        XCTAssertFalse(state.isDictating)
+    }
+
+    func testNormalizedDisplayCoordinateConversionHandlesNotchRetinaAndOffsets() {
+        // MacBook Pro 14" logical CGDisplayBounds (1512x982, includes notch/menu bar at y=0..38;
+        // 2x Retina pixels are 3024x1964, and VLM receives 1280px downscaled JPEG — canonical
+        // normalized 0..1000 coordinates map strictly to logical CGDisplayBounds with zero drift).
+        let mbpBounds = CGRect(x: 0, y: 0, width: 1512, height: 982)
+        let topLeft = LiveScreenStreamEngine.normalizedToDisplayPoint(nx: 0, ny: 0, displayBounds: mbpBounds)
+        XCTAssertEqual(topLeft.x, 0, accuracy: 0.01)
+        XCTAssertEqual(topLeft.y, 0, accuracy: 0.01)
+
+        let center = LiveScreenStreamEngine.normalizedToDisplayPoint(nx: 500, ny: 500, displayBounds: mbpBounds)
+        XCTAssertEqual(center.x, 756, accuracy: 0.01)
+        XCTAssertEqual(center.y, 491, accuracy: 0.01)
+
+        // Menu bar / notch region (ny = 20 -> y ~ 19.64pt, strictly anchored to CGDisplayBounds top)
+        let menuBar = LiveScreenStreamEngine.normalizedToDisplayPoint(nx: 250, ny: 20, displayBounds: mbpBounds)
+        XCTAssertEqual(menuBar.x, 378, accuracy: 0.01)
+        XCTAssertEqual(menuBar.y, 19.64, accuracy: 0.01)
+
+        // Secondary display with non-zero CGDisplayBounds origin
+        let externalBounds = CGRect(x: 1512, y: -120, width: 2560, height: 1440)
+        let extPt = LiveScreenStreamEngine.normalizedToDisplayPoint(nx: 500, ny: 250, displayBounds: externalBounds)
+        XCTAssertEqual(extPt.x, 2792, accuracy: 0.01)
+        XCTAssertEqual(extPt.y, 240, accuracy: 0.01)
+
+        // Exact round-trip displayPointToNormalized
+        let rt = LiveScreenStreamEngine.displayPointToNormalized(extPt, displayBounds: externalBounds)
+        XCTAssertEqual(rt.nx, 500)
+        XCTAssertEqual(rt.ny, 250)
+    }
+
+    @MainActor
+    func testWingmanKeepsSingleContinuousSessionAcrossSummonsAndStreamsReplyDelta() {
+        let state = AppState()
+        state.enterWingman(
+            hideMainWindow: false,
+            presentPanel: false,
+            micStatusOverride: .authorized,
+            speechStatusOverride: .authorized
+        )
+        let sessionID = state.wingmanSessionId
+        XCTAssertFalse(sessionID.isEmpty)
+
+        // Toggle ⌘D to typing pill and back to orb — session ID stays identical
+        state.toggleWingmanVoiceOrb(startVoiceCapture: false)
+        XCTAssertEqual(state.wingmanSessionId, sessionID)
+        state.toggleWingmanVoiceOrb(startVoiceCapture: false)
+        XCTAssertEqual(state.wingmanSessionId, sessionID)
+
+        // Dismiss and re-summon Wingman — continuous live session ID is preserved
+        state.exitWingman(expandMainWindow: false)
+        state.enterWingman(
+            hideMainWindow: false,
+            presentPanel: false,
+            micStatusOverride: .authorized,
+            speechStatusOverride: .authorized
+        )
+        XCTAssertEqual(state.wingmanSessionId, sessionID)
+
+        // Stream incremental wingman.reply_delta tokens into the HUD reply bubble
+        state.processNotification([
+            "kind": "wingman.reply_delta",
+            "flow_id": sessionID,
+            "delta": "Opened ",
+        ])
+        XCTAssertEqual(state.wingmanStreamingReply, "Opened ")
+        XCTAssertEqual(state.overlay.currentOnScreenReplyText, "Opened")
+
+        state.processNotification([
+            "kind": "wingman.reply_delta",
+            "flow_id": sessionID,
+            "delta": "Chrome.",
+        ])
+        XCTAssertEqual(state.wingmanStreamingReply, "Opened Chrome.")
+        XCTAssertEqual(state.overlay.currentOnScreenReplyText, "Opened Chrome.")
+
+        // Conversational fast-path classification
+        XCTAssertTrue(AppState.isConversationalWingmanPrompt("what did you just do?"))
+        XCTAssertTrue(AppState.isConversationalWingmanPrompt("Thanks!"))
+        XCTAssertFalse(AppState.isConversationalWingmanPrompt("click the Chrome icon in the Dock"))
+
+        // Explicit reset rotates wingmanSessionId
+        state.resetWingmanSession()
+        XCTAssertNotEqual(state.wingmanSessionId, sessionID)
+
+        state.exitWingman(expandMainWindow: false, resetSession: true)
     }
 }

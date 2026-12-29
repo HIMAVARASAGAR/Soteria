@@ -80,6 +80,10 @@ struct ContentView: View {
             SettingsView()
                 .environmentObject(state)
         }
+        .sheet(isPresented: $state.showOnboarding) {
+            OnboardingView()
+                .environmentObject(state)
+        }
         .sheet(isPresented: $state.showCommandPalette) {
             CommandPaletteSheet()
                 .environmentObject(state)
@@ -740,6 +744,7 @@ private struct MainConversationPane: View {
     @EnvironmentObject var state: AppState
     @Binding var isSidebarVisible: Bool
     var composerFocused: FocusState<Bool>.Binding
+    @State private var isCanvasDropTargeted: Bool = false
 
     var body: some View {
         VStack(spacing: 0) {
@@ -890,9 +895,17 @@ private struct MainConversationPane: View {
                             } else {
                                 ForEach(Array(state.messages.enumerated()), id: \.element.id) { idx, msg in
                                     let prevRole = idx > 0 ? state.messages[idx - 1].role : nil
+                                    let nextRole = idx + 1 < state.messages.count ? state.messages[idx + 1].role : nil
                                     let consecutiveAssistant = prevRole == "assistant" && msg.role == "assistant"
-                                    MessageRow(msg: msg, showHeader: !consecutiveAssistant)
-                                        .padding(.top, idx == 0 ? 0 : (consecutiveAssistant ? 5 : 18))
+                                    let isEndOfAssistantTurn = msg.role == "assistant"
+                                        && nextRole != "assistant"
+                                        && !(idx == state.messages.count - 1 && state.isStreaming)
+                                    MessageRow(
+                                        msg: msg,
+                                        showHeader: !consecutiveAssistant,
+                                        showFooterActions: isEndOfAssistantTurn
+                                    )
+                                    .padding(.top, idx == 0 ? 0 : (consecutiveAssistant ? 5 : 18))
                                 }
 
                                 if state.isStreaming {
@@ -946,6 +959,21 @@ private struct MainConversationPane: View {
                 .padding(.bottom, 14)
                 .zIndex(25)
         }
+        .overlay {
+            if isCanvasDropTargeted {
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .strokeBorder(Color(nsColor: .controlAccentColor).opacity(0.6), lineWidth: 1.5)
+                    .background(
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .fill(Color(nsColor: .controlAccentColor).opacity(0.04))
+                    )
+                    .padding(10)
+                    .allowsHitTesting(false)
+            }
+        }
+        .onDrop(of: AttachmentDropHandler.supportedTypes, isTargeted: $isCanvasDropTargeted) { providers in
+            AttachmentDropHandler.handleDrop(providers: providers, into: state)
+        }
     }
 }
 
@@ -977,35 +1005,19 @@ private struct EmptyWorkspacePrompt: View {
     }
 
     var body: some View {
-        VStack(spacing: 12) {
+        VStack(spacing: 10) {
             SoteriaBrandMark()
-                .frame(width: 44, height: 44)
-                .padding(.bottom, 2)
+                .frame(width: 40, height: 40)
+                .padding(.bottom, 4)
 
-            Text(Self.greetingHeadline())
-                .font(.system(size: 24, weight: .semibold))
+            Text(Self.greetingHeadline(fullName: state.effectiveUserFirstName))
+                .font(.system(size: 23, weight: .semibold))
                 .foregroundStyle(SoteriaTheme.textPrimary)
 
             if let ws = state.activeSession?.workspaceRoot {
-                Text("What should we build in this project?")
-                    .font(.system(size: 13.5))
-                    .foregroundStyle(SoteriaTheme.textSecondary)
-
-                HStack(spacing: 5) {
-                    Image(systemName: "folder")
-                        .font(.system(size: 11.5))
-                    Text(AppState.displayFolderName(root: ws, fallback: URL(fileURLWithPath: ws).lastPathComponent))
-                        .font(.system(size: 12.5, weight: .medium))
-                }
-                .foregroundStyle(SoteriaTheme.textTertiary)
-                .padding(.horizontal, 10)
-                .padding(.vertical, 4)
-                .background(SoteriaTheme.hoverWash, in: Capsule())
-                .padding(.top, 2)
-            } else {
-                Text("What would you like to explore or build today?")
-                    .font(.system(size: 13.5))
-                    .foregroundStyle(SoteriaTheme.textSecondary)
+                Text(AppState.displayFolderName(root: ws, fallback: URL(fileURLWithPath: ws).lastPathComponent))
+                    .font(.system(size: 13))
+                    .foregroundStyle(SoteriaTheme.textTertiary)
             }
         }
         .frame(maxWidth: .infinity, alignment: .center)
@@ -1167,22 +1179,30 @@ private struct MessageRow: View {
     @EnvironmentObject var state: AppState
     let msg: ChatMessage
     var showHeader: Bool = true
+    var showFooterActions: Bool = false
 
     var body: some View {
         if msg.role == "user" {
             HStack {
                 Spacer(minLength: 80)
-                Text(msg.content)
-                    .font(.system(size: 14.5))
-                    .lineSpacing(4)
-                    .foregroundStyle(SoteriaTheme.textPrimary)
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 11)
-                    .background(
-                        SoteriaTheme.well,
-                        in: RoundedRectangle(cornerRadius: SoteriaTheme.radiusWell, style: .continuous)
-                    )
-                    .textSelection(.enabled)
+                VStack(alignment: .trailing, spacing: 6) {
+                    if !msg.attachments.isEmpty {
+                        SentAttachmentsStrip(attachments: msg.attachments)
+                    }
+                    if !msg.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        Text(msg.content)
+                            .font(.system(size: 14.5))
+                            .lineSpacing(4)
+                            .foregroundStyle(SoteriaTheme.textPrimary)
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 11)
+                            .background(
+                                SoteriaTheme.well,
+                                in: RoundedRectangle(cornerRadius: SoteriaTheme.radiusWell, style: .continuous)
+                            )
+                            .textSelection(.enabled)
+                    }
+                }
             }
         } else {
             VStack(alignment: .leading, spacing: 7) {
@@ -1233,7 +1253,92 @@ private struct MessageRow: View {
                         onEditProvider: { state.openSettings(tab: .accounts) }
                     )
                 }
+
+                if showFooterActions && !msg.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    AssistantResponseActionBar(
+                        messageID: msg.id,
+                        content: msg.content,
+                        canRegenerate: !state.isStreaming,
+                        speech: state.speech,
+                        onRegenerate: {
+                            Task { await state.regenerateResponse(forMessageID: msg.id) }
+                        }
+                    )
+                    .padding(.top, 2)
+                }
             }
+        }
+    }
+}
+
+private struct AssistantResponseActionBar: View {
+    let messageID: String
+    let content: String
+    let canRegenerate: Bool
+    @ObservedObject var speech: ResponseSpeechManager
+    let onRegenerate: () -> Void
+
+    @State private var copied: Bool = false
+    @State private var hoveringCopy: Bool = false
+    @State private var hoveringRegenerate: Bool = false
+    @State private var hoveringSpeak: Bool = false
+
+    private var isSpeakingThis: Bool {
+        speech.speakingMessageID == messageID
+    }
+
+    var body: some View {
+        HStack(spacing: 4) {
+            // Copy response
+            Button {
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(content, forType: .string)
+                copied = true
+                Task { @MainActor in
+                    try? await Task.sleep(nanoseconds: 1_600_000_000)
+                    copied = false
+                }
+            } label: {
+                Image(systemName: copied ? "checkmark" : "doc.on.doc")
+                    .font(.system(size: 12, weight: .regular))
+                    .foregroundStyle(copied ? SoteriaTheme.teal : (hoveringCopy ? SoteriaTheme.textPrimary : SoteriaTheme.textTertiary))
+                    .frame(width: 26, height: 26)
+                    .background(hoveringCopy ? SoteriaTheme.hoverWash : Color.clear, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+            }
+            .buttonStyle(.plain)
+            .onHover { hoveringCopy = $0 }
+            .help(copied ? "Copied" : "Copy response")
+
+            // Regenerate response
+            Button(action: onRegenerate) {
+                Image(systemName: "arrow.clockwise")
+                    .font(.system(size: 12, weight: .regular))
+                    .foregroundStyle(hoveringRegenerate ? SoteriaTheme.textPrimary : SoteriaTheme.textTertiary)
+                    .frame(width: 26, height: 26)
+                    .background(hoveringRegenerate ? SoteriaTheme.hoverWash : Color.clear, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+            }
+            .buttonStyle(.plain)
+            .disabled(!canRegenerate)
+            .opacity(canRegenerate ? 1 : 0.45)
+            .onHover { hoveringRegenerate = $0 }
+            .help("Regenerate response")
+
+            // Read aloud / dictate response
+            Button {
+                speech.toggleSpeak(messageID: messageID, markdown: content)
+            } label: {
+                Image(systemName: isSpeakingThis ? "stop.circle" : "speaker.wave.2")
+                    .font(.system(size: 12, weight: .regular))
+                    .foregroundStyle(isSpeakingThis ? SoteriaTheme.teal : (hoveringSpeak ? SoteriaTheme.textPrimary : SoteriaTheme.textTertiary))
+                    .frame(width: 26, height: 26)
+                    .background(
+                        (isSpeakingThis ? SoteriaTheme.selectedWash : (hoveringSpeak ? SoteriaTheme.hoverWash : Color.clear)),
+                        in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    )
+            }
+            .buttonStyle(.plain)
+            .onHover { hoveringSpeak = $0 }
+            .help(isSpeakingThis ? "Stop reading aloud" : "Read response aloud")
         }
     }
 }
@@ -1381,6 +1486,7 @@ private struct ComposerDock: View {
     @State private var hoveringPlus: Bool = false
     @State private var hoveringPermission: Bool = false
     @State private var hoveringModelPill: Bool = false
+    @State private var isComposerDropTargeted: Bool = false
     @StateObject private var hitTracker = ComposerPopoverHitTracker()
 
     private var matchingSlashCommands: [SlashCommandItem] {
@@ -1408,6 +1514,30 @@ private struct ComposerDock: View {
             if let approval = state.pendingApproval {
                 InlineApprovalDock(prompt: approval)
                     .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
+
+            if let visionBanner = state.composerSendGuard.visionBlockedBanner {
+                ComposerVisionGuardBanner(
+                    message: visionBanner,
+                    onRemoveImages: {
+                        withAnimation(.spring(response: 0.22, dampingFraction: 0.85)) {
+                            state.removeAllImageAttachments()
+                        }
+                    },
+                    onSwitchModel: {
+                        withAnimation(SoteriaTheme.motionPill) {
+                            state.toggleComposerPopover(.modelEffort)
+                        }
+                    }
+                )
+                .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
+
+            if let notice = state.attachmentNotice {
+                AttachmentNoticePill(message: notice) {
+                    state.attachmentNotice = nil
+                }
+                .transition(.opacity)
             }
 
             if !matchingSlashCommands.isEmpty {
@@ -1522,6 +1652,12 @@ private struct ComposerDock: View {
 
                 // 2. Main Short & Wide Composer Card
                 VStack(alignment: .leading, spacing: 10) {
+                    if !state.pendingAttachments.isEmpty {
+                        ComposerAttachmentStrip()
+                            .environmentObject(state)
+                            .transition(.opacity.combined(with: .move(edge: .top)))
+                    }
+
                     TextField("Ask anything, or type / for commands...", text: $state.draftPrompt, axis: .vertical)
                         .textFieldStyle(.plain)
                         .font(.system(size: 14.5))
@@ -1710,7 +1846,7 @@ private struct ComposerDock: View {
                             .soteriaInteractiveHover(cornerRadius: 14)
                             .help(state.isDictating ? "Stop voice input" : "Voice input")
 
-                            let canSend = !state.draftPrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                            let canSend = state.composerSendGuard.canSend
                             Button {
                                 state.dismissComposerPopovers()
                                 if state.isStreaming {
@@ -1743,11 +1879,25 @@ private struct ComposerDock: View {
                 .padding(.bottom, 10)
                 .frame(minHeight: 82, alignment: .top)
                 .background(SoteriaTheme.floating)
+                .background(
+                    ComposerPasteMonitor(
+                        isFocused: composerFocused.wrappedValue,
+                        onInterceptPaste: { state.ingestClipboardPaste(.general) }
+                    )
+                )
                 .overlay(
                     RoundedRectangle(cornerRadius: SoteriaTheme.radiusComposer, style: .continuous)
-                        .strokeBorder(SoteriaTheme.hairlineBorder, lineWidth: 1)
+                        .strokeBorder(
+                            isComposerDropTargeted
+                                ? Color(nsColor: .controlAccentColor).opacity(0.75)
+                                : SoteriaTheme.hairlineBorder,
+                            lineWidth: isComposerDropTargeted ? 1.5 : 1
+                        )
                 )
                 .softSquircleElevation(radius: SoteriaTheme.radiusComposer, shadowRadius: 20, yOffset: 6)
+                .onDrop(of: AttachmentDropHandler.supportedTypes, isTargeted: $isComposerDropTargeted) { providers in
+                    AttachmentDropHandler.handleDrop(providers: providers, into: state)
+                }
                 .zIndex(10)
             }
             .overlay(alignment: .top) {

@@ -130,6 +130,132 @@ pub struct ResolvedModelInfo {
 }
 
 impl ResolvedModelInfo {
+    /// Returns whether this model accepts image inputs.
+    ///
+    /// Uses explicit capability metadata first (native/models.dev/probe), then
+    /// input modalities, and finally accurate provider/model-id heuristics.
+    /// Local/Ollama models default to `false` unless known vision-capable.
+    pub fn supports_vision(&self) -> bool {
+        if let Some(v) = self.capabilities.vision {
+            return v;
+        }
+        if !self.modalities.input.is_empty() {
+            return self
+                .modalities
+                .input
+                .iter()
+                .any(|m| m.eq_ignore_ascii_case("image"));
+        }
+        let lower = self.id.to_ascii_lowercase();
+        let is_local = self.provider_kind == ProviderKind::Ollama
+            || self.endpoint.as_deref().is_some_and(|ep| {
+                let e = ep.to_ascii_lowercase();
+                e.contains("localhost") || e.contains("127.0.0.1") || e.contains(":11434")
+            });
+        if is_local {
+            return lower.contains("-vl")
+                || lower.contains("vl:")
+                || lower.contains("llava")
+                || lower.contains("bakllava")
+                || lower.contains("pixtral")
+                || lower.contains("gemma3")
+                || lower.contains("gemma-3")
+                || lower.contains("moondream")
+                || lower.contains("minicpm-v")
+                || lower.contains("vision");
+        }
+        match self.provider_kind {
+            ProviderKind::Gemini => {
+                (lower.contains("gemini-") || lower.contains("gemini/"))
+                    && !lower.contains("embedding")
+                    && !lower.contains("aqa")
+            }
+            ProviderKind::Anthropic => {
+                lower.contains("claude-3")
+                    || lower.contains("claude-4")
+                    || lower.contains("claude-sonnet-4")
+                    || lower.contains("claude-opus-4")
+                    || lower.contains("claude-haiku-4")
+            }
+            _ => {
+                lower.contains("-vl")
+                    || lower.contains("vision")
+                    || lower.contains("llava")
+                    || lower.contains("pixtral")
+                    || lower.contains("gemma3")
+                    || lower.contains("gemma-3")
+                    || lower.contains("gpt-4o")
+                    || lower.contains("gpt-4.1")
+                    || lower.contains("gpt-4.5")
+                    || lower.contains("gpt-5")
+                    || lower.contains("gpt-4-turbo")
+                    || lower.starts_with("o1")
+                    || lower.starts_with("o3")
+                    || lower.starts_with("o4")
+                    || lower.contains("/o1")
+                    || lower.contains("/o3")
+                    || lower.contains("/o4")
+                    || lower.contains("gemini-")
+                    || lower.contains("claude-3")
+                    || lower.contains("claude-4")
+                    || lower.contains("claude-sonnet-4")
+                    || lower.contains("claude-opus-4")
+                    || lower.contains("claude-haiku-4")
+            }
+        }
+    }
+
+    /// Returns whether this model accepts native PDF document attachments.
+    pub fn supports_pdf(&self) -> bool {
+        if self
+            .modalities
+            .input
+            .iter()
+            .any(|m| m.eq_ignore_ascii_case("pdf"))
+        {
+            return true;
+        }
+        let lower = self.id.to_ascii_lowercase();
+        let is_local = self.provider_kind == ProviderKind::Ollama
+            || self.endpoint.as_deref().is_some_and(|ep| {
+                let e = ep.to_ascii_lowercase();
+                e.contains("localhost") || e.contains("127.0.0.1") || e.contains(":11434")
+            });
+        if is_local {
+            return false;
+        }
+        match self.provider_kind {
+            ProviderKind::Gemini => self.supports_vision(),
+            ProviderKind::Anthropic => {
+                lower.contains("claude-3-5")
+                    || lower.contains("claude-3.5")
+                    || lower.contains("claude-3-7")
+                    || lower.contains("claude-3.7")
+                    || lower.contains("claude-4")
+                    || lower.contains("claude-sonnet-4")
+                    || lower.contains("claude-opus-4")
+                    || lower.contains("claude-haiku-4")
+            }
+            _ => {
+                lower.contains("gpt-4o")
+                    || lower.contains("gpt-4.1")
+                    || lower.contains("gpt-5")
+                    || lower.starts_with("o1")
+                    || lower.starts_with("o3")
+                    || lower.starts_with("o4")
+                    || lower.contains("/o1")
+                    || lower.contains("/o3")
+                    || lower.contains("/o4")
+                    || lower.contains("gemini-")
+                    || lower.contains("claude-3-5")
+                    || lower.contains("claude-3.5")
+                    || lower.contains("claude-3-7")
+                    || lower.contains("claude-3.7")
+                    || lower.contains("claude-4")
+            }
+        }
+    }
+
     pub fn to_reasoning_capability(
         &self,
         override_mode: ReasoningWireOverride,

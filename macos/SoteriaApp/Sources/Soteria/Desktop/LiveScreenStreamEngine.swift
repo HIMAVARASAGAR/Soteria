@@ -18,11 +18,15 @@ public final class LiveScreenStreamEngine: NSObject, ObservableObject {
     @Published public private(set) var latestDesktopSummary: String = ""
     @Published public private(set) var redactedWindowCount: Int = 0
     @Published public private(set) var imageToQuartzScale: Double = 1.0
+    @Published public private(set) var activeDisplayBounds: CGRect = CGDisplayBounds(CGMainDisplayID())
     @Published public private(set) var frameSequence: UInt64 = 0
     @Published public var shieldSensitiveWindows: Bool = true
+    public private(set) var lastClickNormalized: (nx: Int, ny: Int)?
 
     private var stream: SCStream?
     private var streamOutput: FrameSampleHandler?
+    private var activeDisplayID: CGDirectDisplayID?
+    private var overlayRegistryListenerToken: UUID?
     private let captureQueue = DispatchQueue(
         label: "in.himavarasagar.soteria.wingman.screenstream",
         qos: .utility
@@ -31,6 +35,66 @@ public final class LiveScreenStreamEngine: NSObject, ObservableObject {
 
     public override init() {
         super.init()
+    }
+
+    /// Canonical `0..1000` normalized coordinate -> macOS Quartz logical display point conversion.
+    /// Maps strictly against `CGDisplayBounds(displayID)` (full logical display points including
+    /// menu bar and notch, top-left origin) — never `NSScreen.visibleFrame` and never raw 2x Retina pixels.
+    public nonisolated static func normalizedToDisplayPoint(
+        nx: Double,
+        ny: Double,
+        displayBounds: CGRect
+    ) -> CGPoint {
+        let clampedX = min(1000.0, max(0.0, nx))
+        let clampedY = min(1000.0, max(0.0, ny))
+        let x = displayBounds.origin.x + (clampedX / 1000.0) * displayBounds.size.width
+        let y = displayBounds.origin.y + (clampedY / 1000.0) * displayBounds.size.height
+        return CGPoint(x: x, y: y)
+    }
+
+    /// Canonical macOS Quartz logical display point -> `0..1000` normalized integer coordinates
+    /// against `CGDisplayBounds(displayID)`.
+    public nonisolated static func displayPointToNormalized(
+        _ point: CGPoint,
+        displayBounds: CGRect
+    ) -> (nx: Int, ny: Int) {
+        guard displayBounds.size.width > 0, displayBounds.size.height > 0 else {
+            return (0, 0)
+        }
+        let rawX = ((point.x - displayBounds.origin.x) / displayBounds.size.width) * 1000.0
+        let rawY = ((point.y - displayBounds.origin.y) / displayBounds.size.height) * 1000.0
+        let nx = Int(min(1000.0, max(0.0, rawX)).rounded())
+        let ny = Int(min(1000.0, max(0.0, rawY)).rounded())
+        return (nx, ny)
+    }
+
+    /// Records the most recent Wingman click in canonical `0..1000` coordinates for VLM self-correction.
+    public func recordLastClick(at quartzPoint: CGPoint) {
+        lastClickNormalized = Self.displayPointToNormalized(quartzPoint, displayBounds: activeDisplayBounds)
+    }
+
+    /// Current live mouse cursor position in canonical `0..1000` normalized coordinates.
+    public func currentCursorNormalized() -> (nx: Int, ny: Int) {
+        let pt = CGEvent(source: nil)?.location ?? .zero
+        return Self.displayPointToNormalized(pt, displayBounds: activeDisplayBounds)
+    }
+
+    /// Pure window-ID-only exclusion helper: excludes ONLY registered Wingman overlay window IDs,
+    /// leaving Soteria's main coding window and all other macOS app windows visible and inspectable.
+    public nonisolated static func shouldExcludeWindow(
+        windowID: CGWindowID,
+        excludedOverlayWindowIDs: Set<CGWindowID>
+    ) -> Bool {
+        windowID != kCGNullWindowID && excludedOverlayWindowIDs.contains(windowID)
+    }
+
+    /// Filters a list of candidate `(windowID, ownerPID)` pairs using window-ID-only exclusion.
+    /// Same-PID non-overlay windows (such as Soteria's main coding window) are preserved.
+    public nonisolated static func filterVisibleWindowIDs(
+        candidateWindowIDs: [CGWindowID],
+        excludedOverlayWindowIDs: Set<CGWindowID>
+    ) -> [CGWindowID] {
+        candidateWindowIDs.filter { !shouldExcludeWindow(windowID: $0, excludedOverlayWindowIDs: excludedOverlayWindowIDs) }
     }
 
     // MARK: - Pure Privacy & Desktop Metadata Inspection
@@ -235,13 +299,17 @@ public final class LiveScreenStreamEngine: NSObject, ObservableObject {
         return CGRect(origin: pt, size: sz)
     }
 
-    /// Snapshots visible macOS windows in Quartz coordinates, excluding Soteria's own windows.
-    public nonisolated static func snapshotVisibleWindows(includeAXControls: Bool = false) -> (
+    /// Snapshots visible macOS windows in Quartz coordinates, excluding ONLY registered Wingman
+    /// overlay window IDs (never the entire `Soteria.app` process/PID) so Soteria's main coding
+    /// window stays 100% visible, inspectable, and controllable.
+    public nonisolated static func snapshotVisibleWindows(
+        includeAXControls: Bool = false,
+        excludedOverlayWindowIDs: Set<CGWindowID> = WingmanOverlayWindowRegistry.shared.excludedWindowIDs()
+    ) -> (
         windows: [VisibleWindowSnapshot],
         summary: String,
         sensitiveRects: [CGRect]
     ) {
-        let selfPID = ProcessInfo.processInfo.processIdentifier
         let rawList = (CGWindowListCopyWindowInfo(
             [.optionOnScreenOnly, .excludeDesktopElements],
             kCGNullWindowID
@@ -255,8 +323,12 @@ public final class LiveScreenStreamEngine: NSObject, ObservableObject {
             guard let layer = entry[kCGWindowLayer as String] as? Int, layer >= 0, layer <= 25 else {
                 continue
             }
+            let rawWinNum = (entry[kCGWindowNumber as String] as? NSNumber)?.uint32Value ?? 0
+            let windowID = CGWindowID(rawWinNum)
+            if shouldExcludeWindow(windowID: windowID, excludedOverlayWindowIDs: excludedOverlayWindowIDs) {
+                continue
+            }
             let pid = (entry[kCGWindowOwnerPID as String] as? pid_t) ?? 0
-            if pid == selfPID { continue }
             let alpha = (entry[kCGWindowAlpha as String] as? Double) ?? 1.0
             if alpha <= 0.05 { continue }
 
@@ -301,9 +373,9 @@ public final class LiveScreenStreamEngine: NSObject, ObservableObject {
         var targetAppIsSensitive = false
         let effectiveFrontName: String = {
             if let front = frontApp,
-               front.processIdentifier != selfPID,
                let name = front.localizedName,
-               !name.isEmpty {
+               !name.isEmpty,
+               snapshots.contains(where: { $0.ownerPID == front.processIdentifier }) {
                 targetPIDForAX = front.processIdentifier
                 targetAppIsSensitive = isSensitiveWindow(
                     ownerName: name,
@@ -378,20 +450,22 @@ public final class LiveScreenStreamEngine: NSObject, ObservableObject {
                 guard let display = Self.pickActiveDisplay(from: content.displays) else {
                     return
                 }
-                let selfPID = ProcessInfo.processInfo.processIdentifier
-                let excludedApps = content.applications.filter { $0.processID == selfPID }
+                let excludedIDs = WingmanOverlayWindowRegistry.shared.excludedWindowIDs()
+                let excludedWindows = content.windows.filter {
+                    Self.shouldExcludeWindow(windowID: $0.windowID, excludedOverlayWindowIDs: excludedIDs)
+                }
                 let filter = SCContentFilter(
                     display: display,
-                    excludingApplications: excludedApps,
-                    exceptingWindows: []
+                    excludingWindows: excludedWindows
                 )
 
                 let config = SCStreamConfiguration()
-                let logicalW = max(Double(display.frame.width), 640.0)
-                let logicalH = max(Double(display.frame.height), 400.0)
-                // Capture at 1:1 logical display points (up to 2560px) so every image pixel (x, y)
-                // maps directly to logical Quartz screen coordinates with zero coordinate drift.
-                let downscale = min(1.0, 2560.0 / logicalW)
+                let canonicalBounds = CGDisplayBounds(display.displayID)
+                let logicalW = max(Double(canonicalBounds.width), 640.0)
+                let logicalH = max(Double(canonicalBounds.height), 400.0)
+                // Downscale to max 1280px wide JPEG for low-latency VLM upload while keeping
+                // canonical 0..1000 coordinate mapping anchored strictly to CGDisplayBounds(displayID).
+                let downscale = min(1.0, 1280.0 / logicalW)
                 let streamW = max(640, Int((logicalW * downscale).rounded()))
                 let streamH = max(360, Int((logicalH * downscale).rounded()))
                 let coordScale = logicalW / Double(streamW)
@@ -400,13 +474,15 @@ public final class LiveScreenStreamEngine: NSObject, ObservableObject {
                 config.minimumFrameInterval = CMTime(value: 1, timescale: 12) // ~12 FPS (~83ms) for crisp post-action sync
                 config.queueDepth = 2
                 config.pixelFormat = kCVPixelFormatType_32BGRA
-                config.showsCursor = false
+                // Always show the real macOS cursor so the VLM literally sees where the cursor sits.
+                config.showsCursor = true
 
                 await MainActor.run {
                     self.imageToQuartzScale = coordScale
+                    self.activeDisplayBounds = canonicalBounds
                 }
 
-                let displayFrame = display.frame
+                let displayFrame = canonicalBounds
                 let handler = FrameSampleHandler(
                     displayFrameQuartz: displayFrame,
                     shieldProvider: { [weak self] in
@@ -435,7 +511,9 @@ public final class LiveScreenStreamEngine: NSObject, ObservableObject {
                 await MainActor.run {
                     self.streamOutput = handler
                     self.stream = scStream
+                    self.activeDisplayID = display.displayID
                     self.isStreaming = true
+                    self.installOverlayRegistryListener()
                 }
             } catch {
                 await MainActor.run {
@@ -445,12 +523,47 @@ public final class LiveScreenStreamEngine: NSObject, ObservableObject {
         }
     }
 
+    private func installOverlayRegistryListener() {
+        if let existing = overlayRegistryListenerToken {
+            WingmanOverlayWindowRegistry.shared.removeChangeListener(existing)
+        }
+        overlayRegistryListenerToken = WingmanOverlayWindowRegistry.shared.addChangeListener { [weak self] in
+            Task { @MainActor [weak self] in
+                self?.refreshContentFilterForOverlayChanges()
+            }
+        }
+    }
+
+    private func refreshContentFilterForOverlayChanges() {
+        guard isStreaming, let scStream = stream, let targetDisplayID = activeDisplayID else { return }
+        let excludedIDs = WingmanOverlayWindowRegistry.shared.excludedWindowIDs()
+        Task {
+            guard let content = try? await SCShareableContent.excludingDesktopWindows(
+                false,
+                onScreenWindowsOnly: true
+            ),
+            let display = content.displays.first(where: { $0.displayID == targetDisplayID }) ?? content.displays.first else {
+                return
+            }
+            let excludedWindows = content.windows.filter {
+                Self.shouldExcludeWindow(windowID: $0.windowID, excludedOverlayWindowIDs: excludedIDs)
+            }
+            let filter = SCContentFilter(display: display, excludingWindows: excludedWindows)
+            try? await scStream.updateContentFilter(filter)
+        }
+    }
+
     public func stopStreaming() {
+        if let token = overlayRegistryListenerToken {
+            WingmanOverlayWindowRegistry.shared.removeChangeListener(token)
+            overlayRegistryListenerToken = nil
+        }
         metadataTimer?.invalidate()
         metadataTimer = nil
         let existing = stream
         stream = nil
         streamOutput = nil
+        activeDisplayID = nil
         isStreaming = false
         latestFrameJPEGBase64 = nil
         latestCapturedAt = nil
@@ -464,9 +577,21 @@ public final class LiveScreenStreamEngine: NSObject, ObservableObject {
         }
     }
 
-    /// Returns a fresh Turn-0 JPEG snapshot + pre-extracted frontmost AX controls for instant 1-step execution.
-    public func currentTurnContext(maxAgeSeconds: TimeInterval = 15.0) -> (jpegBase64: String?, summary: String) {
-        refreshDesktopMetadataNow(includeAXControls: true)
+    private func appendCursorFeedbackHeader(to baseSummary: String) -> String {
+        let cur = currentCursorNormalized()
+        var header = "coords: normalized 0..1000 | current_cursor: (\(cur.nx), \(cur.ny))"
+        if let last = lastClickNormalized {
+            header += " | last_click: (\(last.nx), \(last.ny))"
+        }
+        if baseSummary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return header
+        }
+        return "\(header)\n\(baseSummary)"
+    }
+
+    /// Instant, zero-blocking grab of the latest already-captured frame from the live stream
+    /// plus compact cursor/last-click feedback in canonical `0..1000` coordinates.
+    public func instantCachedTurnContext(maxAgeSeconds: TimeInterval = 5.0) -> (jpegBase64: String?, summary: String) {
         let freshFrame: String? = {
             guard let b64 = latestFrameJPEGBase64,
                   let ts = latestCapturedAt,
@@ -475,7 +600,21 @@ public final class LiveScreenStreamEngine: NSObject, ObservableObject {
             }
             return b64
         }()
-        return (freshFrame, latestDesktopSummary)
+        return (freshFrame, appendCursorFeedbackHeader(to: latestDesktopSummary))
+    }
+
+    /// Returns a fresh Turn-0 JPEG snapshot + compact cursor feedback for instant 1-step execution.
+    public func currentTurnContext(maxAgeSeconds: TimeInterval = 15.0) -> (jpegBase64: String?, summary: String) {
+        refreshDesktopMetadataNow(includeAXControls: false)
+        let freshFrame: String? = {
+            guard let b64 = latestFrameJPEGBase64,
+                  let ts = latestCapturedAt,
+                  Date().timeIntervalSince(ts) <= maxAgeSeconds else {
+                return nil
+            }
+            return b64
+        }()
+        return (freshFrame, appendCursorFeedbackHeader(to: latestDesktopSummary))
     }
 
     /// Waits briefly for target UI changes to settle, forces at least one fresh `SCStream` frame encode

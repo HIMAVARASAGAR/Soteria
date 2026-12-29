@@ -66,8 +66,9 @@ elif ! grep -Fq "\"$REQUESTED_CODESIGN_ID\"" <<<"$AVAILABLE_IDENTITIES" && ! gre
 fi
 
 echo "==> Signing unified bundle (identity: $RESOLVED_CODESIGN_ID, identifier: $BUNDLE_ID)..."
+ENTITLEMENTS_PLIST="$PWD/macos/Soteria.entitlements"
 HELPER_FLAGS=(--force --options runtime --sign "$RESOLVED_CODESIGN_ID")
-BUNDLE_FLAGS=(--force --deep --options runtime --identifier "$BUNDLE_ID" --sign "$RESOLVED_CODESIGN_ID")
+BUNDLE_FLAGS=(--force --deep --options runtime --entitlements "$ENTITLEMENTS_PLIST" --identifier "$BUNDLE_ID" --sign "$RESOLVED_CODESIGN_ID")
 if [[ "$RESOLVED_CODESIGN_ID" != "-" ]]; then
   if [[ "${CODESIGN_TIMESTAMP:-0}" == "1" ]]; then
     HELPER_FLAGS+=(--timestamp)

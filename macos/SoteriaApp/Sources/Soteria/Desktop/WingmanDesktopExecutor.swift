@@ -23,21 +23,34 @@ public enum WingmanDesktopExecutor {
         presentOverlays: Bool
     ) async -> [String: Any] {
         let action = ((params["action"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let displayBounds = screenStream.activeDisplayBounds
         let scale = screenStream.imageToQuartzScale
+        let isNormalized = (params["normalized"] as? Bool) ?? true
+        let skipCapture = (params["skip_capture"] as? Bool) ?? false
         let rawX = (params["x"] as? NSNumber)?.doubleValue
         let rawY = (params["y"] as? NSNumber)?.doubleValue
-        let qx = rawX.map { $0 * scale }
-        let qy = rawY.map { $0 * scale }
+        let resolvedPoint: CGPoint? = {
+            guard let rx = rawX, let ry = rawY else { return nil }
+            if isNormalized {
+                return LiveScreenStreamEngine.normalizedToDisplayPoint(
+                    nx: rx,
+                    ny: ry,
+                    displayBounds: displayBounds
+                )
+            }
+            return CGPoint(x: rx * scale, y: ry * scale)
+        }()
         let appHint = (params["app"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
 
         switch action {
         case "point_at":
-            let x = qx ?? 320.0
-            let y = qy ?? 240.0
+            let pt = resolvedPoint ?? CGPoint(x: displayBounds.midX, y: displayBounds.midY)
+            let x = Double(pt.x)
+            let y = Double(pt.y)
             let w = max(28.0, ((params["width"] as? NSNumber)?.doubleValue ?? 40.0) * scale)
             let h = max(28.0, ((params["height"] as? NSNumber)?.doubleValue ?? 40.0) * scale)
             if presentOverlays {
-                overlay.moveFloatingCursor(to: CGPoint(x: x, y: y), click: false)
+                overlay.moveFloatingCursor(to: pt, click: false)
             }
             let rect = [x - w * 0.5, y - h * 0.5, w, h]
             return [
@@ -46,64 +59,55 @@ public enum WingmanDesktopExecutor {
                 "anchor_rect": rect,
             ]
 
-        case "open_app":
-            let target = ((params["target"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !target.isEmpty else {
-                return ["ok": false, "summary": "Missing app name or URL"]
+        case "wait":
+            let ms = max(50, min(3000, (params["ms"] as? NSNumber)?.intValue ?? 200))
+            try? await Task.sleep(for: .milliseconds(ms))
+            if skipCapture {
+                return ["ok": true, "summary": "Waited \(ms)ms"]
             }
-            let openResult = await AppTargetResolver.openOrFocus(target)
-            switch openResult {
-            case .opened(let resolvedName):
-                let snap = await screenStream.captureFreshTurnContext(settleMs: 320, requireNewFrame: true, maxWaitMs: 260)
-                return buildResponse(
-                    ok: true,
-                    summary: "Opened \(resolvedName)",
-                    appUsed: resolvedName,
-                    snapshot: snap
-                )
-            case .failed(let message):
-                return [
-                    "ok": false,
-                    "summary": message,
-                ]
-            }
+            let snap = await screenStream.captureFreshTurnContext(settleMs: 0, requireNewFrame: true, maxWaitMs: 220)
+            return buildResponse(ok: true, summary: "Waited \(ms)ms", appUsed: nil, snapshot: snap)
 
-        case "click":
-            guard let x = qx, let y = qy else {
+        case "click", "double_click":
+            guard let pt = resolvedPoint else {
                 return ["ok": false, "summary": "Missing (x, y) coordinates"]
             }
-            let pt = CGPoint(x: x, y: y)
             let resolved = resolveTargetApp(at: pt, appHint: appHint)
             if let resolved, isSecureTextField(pid: resolved.pid, at: pt) {
                 return ["ok": false, "summary": "Skipped password field for safety"]
             }
 
-            if presentOverlays {
-                overlay.moveFloatingCursor(to: pt, click: true)
-                try? await Task.sleep(for: .milliseconds(115))
-            }
-
             let buttonStr = ((params["button"] as? String) ?? "left").lowercased()
-            let clicks = max(1, min(2, (params["clicks"] as? NSNumber)?.intValue ?? 1))
+            let clicks = action == "double_click"
+                ? 2
+                : max(1, min(2, (params["clicks"] as? NSNumber)?.intValue ?? 1))
             let isRight = (buttonStr == "right")
 
-            var didAXPress = false
-            if !isRight && clicks == 1, let resolved {
-                didAXPress = tryDiscreteAXPress(pid: resolved.pid, at: pt)
-            }
-            if !didAXPress {
-                if let resolved {
+            // If the target window under (x, y) belongs to an inactive app (e.g. unfocused Chrome
+            // Profile Picker), activate it first so macOS doesn't swallow the click on focus-activation.
+            if let resolved {
+                let frontPID = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0
+                if frontPID != resolved.pid {
                     activateAppBehindOverlay(pid: resolved.pid)
-                    try? await Task.sleep(for: .milliseconds(24))
+                    try? await Task.sleep(for: .milliseconds(45))
                 }
-                performHIDClick(at: pt, rightButton: isRight, clicks: clicks)
             }
 
+            if presentOverlays {
+                overlay.moveFloatingCursor(to: pt, click: true)
+            }
+            performHIDClick(at: pt, rightButton: isRight, clicks: clicks)
+            screenStream.recordLastClick(at: pt)
+
             let appLabel = resolved?.name ?? appHint ?? "Desktop"
-            let snap = await screenStream.captureFreshTurnContext(settleMs: 55, requireNewFrame: true, maxWaitMs: 260)
+            let label = isRight ? "Right-clicked in \(appLabel)" : (clicks == 2 ? "Double-clicked in \(appLabel)" : "Clicked in \(appLabel)")
+            if skipCapture {
+                return ["ok": true, "summary": label, "app_used": appLabel]
+            }
+            let snap = await screenStream.captureFreshTurnContext(settleMs: 55, requireNewFrame: true, maxWaitMs: 240)
             return buildResponse(
                 ok: true,
-                summary: isRight ? "Right-clicked in \(appLabel)" : (clicks == 2 ? "Double-clicked in \(appLabel)" : "Clicked in \(appLabel)"),
+                summary: label,
                 appUsed: appLabel,
                 snapshot: snap
             )
@@ -115,26 +119,26 @@ public enum WingmanDesktopExecutor {
             }
             let submit = (params["submit"] as? Bool) ?? false
             let clearFirst = (params["clear_first"] as? Bool) ?? false
-            let pt: CGPoint? = (qx != nil && qy != nil) ? CGPoint(x: qx!, y: qy!) : nil
+            let pt = resolvedPoint
             let resolved = resolveTargetApp(at: pt, appHint: appHint)
 
             if let pt {
                 if let resolved, isSecureTextField(pid: resolved.pid, at: pt) {
                     return ["ok": false, "summary": "Skipped password field for safety"]
                 }
+                if let resolved {
+                    let frontPID = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0
+                    if frontPID != resolved.pid {
+                        activateAppBehindOverlay(pid: resolved.pid)
+                        try? await Task.sleep(for: .milliseconds(40))
+                    }
+                }
                 if presentOverlays {
                     overlay.moveFloatingCursor(to: pt, click: true)
-                    try? await Task.sleep(for: .milliseconds(110))
-                }
-                if let resolved {
-                    activateAppBehindOverlay(pid: resolved.pid)
-                    try? await Task.sleep(for: .milliseconds(24))
                 }
                 performHIDClick(at: pt, rightButton: false, clicks: 1)
-                try? await Task.sleep(for: .milliseconds(55))
-            } else if let resolved {
-                activateAppBehindOverlay(pid: resolved.pid)
-                try? await Task.sleep(for: .milliseconds(30))
+                screenStream.recordLastClick(at: pt)
+                try? await Task.sleep(for: .milliseconds(45))
             }
 
             if let resolved, isFocusedElementSecure(pid: resolved.pid) {
@@ -156,75 +160,88 @@ public enum WingmanDesktopExecutor {
             }
 
             let appLabel = resolved?.name ?? appHint ?? "App"
-            let snap = await screenStream.captureFreshTurnContext(settleMs: 65, requireNewFrame: true, maxWaitMs: 260)
+            let label = submit ? "Typed and sent in \(appLabel)" : "Typed in \(appLabel)"
+            if skipCapture {
+                return ["ok": true, "summary": label, "app_used": appLabel]
+            }
+            let snap = await screenStream.captureFreshTurnContext(settleMs: 60, requireNewFrame: true, maxWaitMs: 240)
             return buildResponse(
                 ok: true,
-                summary: submit ? "Typed and sent in \(appLabel)" : "Typed in \(appLabel)",
+                summary: label,
                 appUsed: appLabel,
                 snapshot: snap
             )
 
-        case "press_key":
-            let rawKey = ((params["key"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        case "hotkey", "press_key":
+            let rawKey = ((params["keys"] as? String) ?? (params["key"] as? String) ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
             guard let (keyCode, flags) = parseKeyShortcut(rawKey) else {
                 return ["ok": false, "summary": "Unsupported shortcut \(rawKey)"]
             }
             let resolved = resolveTargetApp(at: nil, appHint: appHint)
-            if let resolved {
-                if isFocusedElementSecure(pid: resolved.pid) {
-                    return ["ok": false, "summary": "Skipped password field for safety"]
-                }
-                activateAppBehindOverlay(pid: resolved.pid)
-                try? await Task.sleep(for: .milliseconds(24))
+            if let resolved, isFocusedElementSecure(pid: resolved.pid) {
+                return ["ok": false, "summary": "Skipped password field for safety"]
             }
             postHIDKey(keyCode: keyCode, flags: flags)
-            let appLabel = resolved?.name ?? appHint ?? "App"
-            let snap = await screenStream.captureFreshTurnContext(settleMs: 55, requireNewFrame: true, maxWaitMs: 260)
+            let appLabel = resolved?.name ?? appHint ?? "Desktop"
+            let label = "Pressed \(rawKey)"
+            if skipCapture {
+                return ["ok": true, "summary": label, "app_used": appLabel]
+            }
+            let snap = await screenStream.captureFreshTurnContext(settleMs: 55, requireNewFrame: true, maxWaitMs: 240)
             return buildResponse(
                 ok: true,
-                summary: "Pressed \(rawKey) in \(appLabel)",
+                summary: label,
                 appUsed: appLabel,
                 snapshot: snap
             )
 
         case "scroll":
-            let dir = ((params["direction"] as? String) ?? "down").lowercased()
-            let amount = max(1, min(15, (params["amount"] as? NSNumber)?.intValue ?? 5))
-            let ptOpt: CGPoint? = (qx != nil && qy != nil) ? CGPoint(x: qx!, y: qy!) : nil
+            let ptOpt = resolvedPoint
             let resolved = resolveTargetApp(at: ptOpt, appHint: appHint)
             let targetPt: CGPoint = ptOpt ?? {
                 if let r = resolved {
                     return CGPoint(x: r.windowBounds.midX, y: r.windowBounds.midY)
                 }
-                let main = CGDisplayBounds(CGMainDisplayID())
-                return CGPoint(x: main.midX, y: main.midY)
+                return CGPoint(x: displayBounds.midX, y: displayBounds.midY)
             }()
 
             if presentOverlays {
                 overlay.moveFloatingCursor(to: targetPt, click: false)
-                try? await Task.sleep(for: .milliseconds(80))
             }
 
-            let (dx, dy): (Int32, Int32) = {
+            let dx: Int32
+            let dy: Int32
+            if let rawDX = (params["dx"] as? NSNumber)?.int32Value,
+               let rawDY = (params["dy"] as? NSNumber)?.int32Value {
+                dx = rawDX
+                dy = rawDY
+            } else {
+                let dir = ((params["direction"] as? String) ?? "down").lowercased()
+                let amount = max(1, min(15, (params["amount"] as? NSNumber)?.intValue ?? 5))
                 switch dir {
-                case "up": return (0, Int32(amount * 3))
-                case "left": return (Int32(amount * 3), 0)
-                case "right": return (Int32(-amount * 3), 0)
-                default: return (0, Int32(-amount * 3))
+                case "up": (dx, dy) = (0, Int32(amount * 3))
+                case "left": (dx, dy) = (Int32(amount * 3), 0)
+                case "right": (dx, dy) = (Int32(-amount * 3), 0)
+                default: (dx, dy) = (0, Int32(-amount * 3))
                 }
-            }()
+            }
             performHIDScroll(at: targetPt, dx: dx, dy: dy)
             let appLabel = resolved?.name ?? appHint ?? "App"
-            let snap = await screenStream.captureFreshTurnContext(settleMs: 50, requireNewFrame: true, maxWaitMs: 260)
+            let label = "Scrolled in \(appLabel)"
+            if skipCapture {
+                return ["ok": true, "summary": label, "app_used": appLabel]
+            }
+            let snap = await screenStream.captureFreshTurnContext(settleMs: 50, requireNewFrame: true, maxWaitMs: 240)
             return buildResponse(
                 ok: true,
-                summary: "Scrolled \(dir) in \(appLabel)",
+                summary: label,
                 appUsed: appLabel,
                 snapshot: snap
             )
 
         default:
-            let snap = await screenStream.captureFreshTurnContext(settleMs: 40, requireNewFrame: true, maxWaitMs: 260)
+            let snap = await screenStream.captureFreshTurnContext(settleMs: 40, requireNewFrame: true, maxWaitMs: 240)
             return buildResponse(
                 ok: true,
                 summary: "Captured live screen",
@@ -238,9 +255,9 @@ public enum WingmanDesktopExecutor {
 
     public nonisolated static func resolveTargetApp(
         at quartzPoint: CGPoint?,
-        appHint: String?
+        appHint: String?,
+        excludedOverlayWindowIDs: Set<CGWindowID> = WingmanOverlayWindowRegistry.shared.excludedWindowIDs()
     ) -> ResolvedTargetApp? {
-        let selfPID = ProcessInfo.processInfo.processIdentifier
         let rawList = (CGWindowListCopyWindowInfo(
             [.optionOnScreenOnly, .excludeDesktopElements],
             kCGNullWindowID
@@ -252,8 +269,16 @@ public enum WingmanDesktopExecutor {
         var candidates: [ResolvedTargetApp] = []
         for entry in rawList {
             guard let layer = entry[kCGWindowLayer as String] as? Int, layer == 0 else { continue }
+            let rawWinNum = (entry[kCGWindowNumber as String] as? NSNumber)?.uint32Value ?? 0
+            let windowID = CGWindowID(rawWinNum)
+            if LiveScreenStreamEngine.shouldExcludeWindow(
+                windowID: windowID,
+                excludedOverlayWindowIDs: excludedOverlayWindowIDs
+            ) {
+                continue
+            }
             let pid = (entry[kCGWindowOwnerPID as String] as? pid_t) ?? 0
-            if pid <= 0 || pid == selfPID { continue }
+            if pid <= 0 { continue }
             let alpha = (entry[kCGWindowAlpha as String] as? Double) ?? 1.0
             if alpha <= 0.05 { continue }
             let owner = ((entry[kCGWindowOwnerName as String] as? String) ?? "")
@@ -291,7 +316,7 @@ public enum WingmanDesktopExecutor {
                 return winMatch
             }
             if let running = NSWorkspace.shared.runningApplications.first(where: { app in
-                app.processIdentifier != selfPID && appMatchesHint(
+                appMatchesHint(
                     pid: app.processIdentifier,
                     ownerName: app.localizedName ?? "",
                     hintLower: hintLower
@@ -420,10 +445,12 @@ public enum WingmanDesktopExecutor {
 
     // MARK: - CoreGraphics WindowServer HID Input (Works on ALL Apps & WebViews)
 
+    /// Reliable macOS / Chromium click physics:
+    /// `CGEvent(mouseMoved)` to `(x, y)` -> sleep 40ms -> `mouseDown` -> sleep 30ms -> `mouseUp`.
+    /// Leaves the real cursor at `(x, y)` so `SCStreamConfiguration.showsCursor = true` gives
+    /// the VLM direct visual feedback on the next frame.
     private nonisolated static func performHIDClick(at pt: CGPoint, rightButton: Bool, clicks: Int) {
         guard let src = CGEventSource(stateID: .hidSystemState) else { return }
-        let savedMouse = CGEvent(source: nil)?.location
-        let userHoldingMouse = CGEventSource.buttonState(.combinedSessionState, button: .left)
 
         let btn: CGMouseButton = rightButton ? .right : .left
         let downType: CGEventType = rightButton ? .rightMouseDown : .leftMouseDown
@@ -432,27 +459,21 @@ public enum WingmanDesktopExecutor {
         if let move = CGEvent(mouseEventSource: src, mouseType: .mouseMoved, mouseCursorPosition: pt, mouseButton: .left) {
             move.post(tap: .cghidEventTap)
         }
-        usleep(4_000)
+        usleep(40_000)
 
         for clickNum in 1...max(1, clicks) {
             if let down = CGEvent(mouseEventSource: src, mouseType: downType, mouseCursorPosition: pt, mouseButton: btn) {
                 down.setIntegerValueField(.mouseEventClickState, value: Int64(clickNum))
                 down.post(tap: .cghidEventTap)
             }
-            usleep(10_000)
+            usleep(30_000)
             if let up = CGEvent(mouseEventSource: src, mouseType: upType, mouseCursorPosition: pt, mouseButton: btn) {
                 up.setIntegerValueField(.mouseEventClickState, value: Int64(clickNum))
                 up.post(tap: .cghidEventTap)
             }
             if clickNum < clicks {
-                usleep(22_000)
+                usleep(25_000)
             }
-        }
-
-        if let savedMouse, !userHoldingMouse {
-            usleep(6_000)
-            CGWarpMouseCursorPosition(savedMouse)
-            CGAssociateMouseAndMouseCursorPosition(1)
         }
     }
 

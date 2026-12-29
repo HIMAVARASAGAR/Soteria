@@ -1,6 +1,16 @@
 import AppKit
+import AVFoundation
 import Foundation
+import Speech
 import SwiftUI
+
+public enum WingmanTaskPhase: String, Equatable {
+    case idle
+    case listening
+    case running
+    case paused
+    case waitingInput = "waiting_input"
+}
 
 public struct SessionItem: Identifiable, Hashable {
     public let id: String
@@ -94,6 +104,7 @@ public struct ModelCatalogItem: Identifiable, Equatable {
     public let id: String
     public let label: String
     public let vision: Bool
+    public let supportsPDF: Bool
     public let reasoning: Bool
     public let tools: Bool
     public let active: Bool
@@ -101,10 +112,13 @@ public struct ModelCatalogItem: Identifiable, Equatable {
     public let retired: Bool
     public let supportedEfforts: [String]
 
+    public var supportsVision: Bool { vision }
+
     public init(
         id: String,
         label: String,
         vision: Bool,
+        supportsPDF: Bool = false,
         reasoning: Bool,
         tools: Bool,
         active: Bool,
@@ -115,6 +129,7 @@ public struct ModelCatalogItem: Identifiable, Equatable {
         self.id = id
         self.label = label
         self.vision = vision
+        self.supportsPDF = supportsPDF
         self.reasoning = reasoning
         self.tools = tools
         self.active = active
@@ -297,6 +312,7 @@ public struct ChatMessage: Identifiable, Equatable {
     public let id: String
     public let role: String
     public let content: String
+    public let attachments: [SentAttachment]
     public let toolSteps: [ToolActivity]
     public let timeline: [TimelineEntry]
     public let statusNotes: [String]
@@ -310,6 +326,7 @@ public struct ChatMessage: Identifiable, Equatable {
         id: String,
         role: String,
         content: String,
+        attachments: [SentAttachment] = [],
         toolSteps: [ToolActivity],
         timeline: [TimelineEntry] = [],
         statusNotes: [String] = [],
@@ -322,6 +339,7 @@ public struct ChatMessage: Identifiable, Equatable {
         self.id = id
         self.role = role
         self.content = content
+        self.attachments = attachments
         self.toolSteps = toolSteps
         self.timeline = timeline.isEmpty ? toolSteps.map { .action($0) } : timeline
         self.statusNotes = statusNotes
@@ -365,6 +383,35 @@ public struct ToolActivity: Identifiable, Equatable {
         self.durationMs = durationMs
         self.detailOutput = detailOutput
     }
+}
+
+public struct UserMemoryEntryItem: Identifiable, Equatable, Sendable {
+    public var id: String { "\(category)|\(date)|\(fact)" }
+    public let category: String
+    public let date: String
+    public let fact: String
+
+    public var categoryHeading: String {
+        switch category {
+        case "environment_tools": return "Environment & Tools"
+        case "active_projects": return "Active Projects"
+        case "working_style": return "Working Style"
+        default: return "Identity & Preferences"
+        }
+    }
+}
+
+public struct UserMemorySnapshot: Equatable, Sendable {
+    public var dir: String = ""
+    public var autoDistill: Bool = true
+    public var memoryMarkdown: String = ""
+    public var summaryMarkdown: String = ""
+    public var rawMemoriesMarkdown: String = ""
+    public var summaryBytes: Int = 0
+    public var maxSummaryBytes: Int = 2048
+    public var entries: [UserMemoryEntryItem] = []
+
+    public init() {}
 }
 
 /// Deletable standalone work record for Wingman tasks (never persisted as chat sessions).
@@ -720,7 +767,11 @@ public final class AppState: ObservableObject {
     @Published public var activeBranch: String?
     @Published public var messages: [ChatMessage] = []
 
+    public let speech = ResponseSpeechManager()
     @Published public var draftPrompt: String = ""
+    @Published public var pendingAttachments: [PendingAttachment] = []
+    @Published public var attachmentNotice: String? = nil
+    private var attachmentNoticeTask: Task<Void, Never>? = nil
     @Published public var isStreaming: Bool = false
     @Published public var streamingAssistantText: String = ""
     @Published public var liveTools: [ToolActivity] = []
@@ -735,7 +786,18 @@ public final class AppState: ObservableObject {
 
     @Published public var pendingApproval: ApprovalPrompt?
     @Published public var showSettings: Bool = false
+    @Published public var showOnboarding: Bool = false
     @Published public var settingsInitialTab: SettingsTab = .general
+    @Published public var hasCompletedOnboarding: Bool {
+        didSet {
+            defaults.set(hasCompletedOnboarding, forKey: "soteria.hasCompletedOnboarding")
+        }
+    }
+    @Published public var preferredUserName: String {
+        didSet {
+            defaults.set(preferredUserName, forKey: "soteria.preferredUserName")
+        }
+    }
     @Published public var showChangesDrawer: Bool = false
     @Published public var showBrowserDrawer: Bool = false
     @Published public var showCommandPalette: Bool = false
@@ -861,6 +923,12 @@ public final class AppState: ObservableObject {
     @Published public var wingmanStatusLine: String = "Ready"
     @Published public var wingmanReplyDismissed: Bool = false
     @Published public var dictationAudioLevel: CGFloat = 0
+    @Published public var wingmanTaskPhase: WingmanTaskPhase = .idle
+    @Published public var wingmanTaskGoal: String = ""
+    @Published public var wingmanCurrentStepLabel: String = ""
+    @Published public var wingmanCompletedSteps: [String] = []
+    @Published public var wingmanTaskStartedAt: Date? = nil
+    @Published public var showWingmanStatusCard: Bool = false
     @Published public var wingmanContinuousVoice: Bool {
         didSet {
             defaults.set(wingmanContinuousVoice, forKey: "soteria.wingmanContinuousVoice")
@@ -895,6 +963,7 @@ public final class AppState: ObservableObject {
     @Published public var providerRoutes: [ProviderRouteOption] = []
     @Published public var mcpServers: [McpServerEntryItem] = []
     @Published public var plugins: [PluginEntryItem] = []
+    @Published public var userMemory: UserMemorySnapshot = UserMemorySnapshot()
     @Published public var usageSummary: UsageSummaryModel?
     @Published public var isLoadingUsage: Bool = false
     @Published public var computerUseSnapshot: ComputerUseSnapshotModel?
@@ -937,6 +1006,8 @@ public final class AppState: ObservableObject {
 
     public init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
+        self.hasCompletedOnboarding = defaults.bool(forKey: "soteria.hasCompletedOnboarding")
+        self.preferredUserName = defaults.string(forKey: "soteria.preferredUserName") ?? ""
         if let rawAppearance = defaults.string(forKey: "soteria.appearance"),
            let savedAppearance = SoteriaAppearance(rawValue: rawAppearance) {
             self.appearance = savedAppearance
@@ -1017,6 +1088,15 @@ public final class AppState: ObservableObject {
                 self?.toggleWingman()
             }
         }
+        overlay.onToggleVoiceOrb = { [weak self] in
+            Task { @MainActor [weak self] in
+                self?.toggleWingmanVoiceOrb()
+            }
+        }
+        overlay.isActiveTaskRunning = { [weak self] in
+            guard let self else { return false }
+            return self.isWingmanStreaming || self.isStreaming
+        }
         overlay.onToggleWorkLog = { [weak self] in
             Task { @MainActor [weak self] in
                 guard let self else { return }
@@ -1031,7 +1111,7 @@ public final class AppState: ObservableObject {
                 if self.isWingmanStreaming {
                     await self.cancelWingmanTurn()
                 }
-                self.exitWingman(expandMainWindow: true)
+                self.exitWingman(expandMainWindow: false)
             }
         }
         overlay.onDismissReply = { [weak self] in
@@ -1092,6 +1172,7 @@ public final class AppState: ObservableObject {
             ])
             await refreshSidebar()
             await refreshSettings()
+            await refreshUserMemory()
             await refreshSlashCommands()
             await refreshModelCatalog(live: false)
             if !activeEffort.isEmpty, activeSupportedEfforts.contains(activeEffort.lowercased()) {
@@ -1102,7 +1183,9 @@ public final class AppState: ObservableObject {
             }
             runningApps = await overlay.fetchControllableApps()
 
-            if activeSession == nil {
+            if CommandLine.arguments.contains("--reset-onboarding") {
+                await resetHistoryAndOnboarding(presentOnboarding: true)
+            } else if activeSession == nil {
                 if CommandLine.arguments.contains("--changes"),
                    let gitProj = projects.first(where: { $0.diffFiles > 0 }),
                    let gitSess = gitProj.sessions.first {
@@ -1117,6 +1200,10 @@ public final class AppState: ObservableObject {
                         expandedProjectRoots.insert(firstRoot)
                     }
                 }
+            }
+            let isRunningTests = ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
+            if !hasCompletedOnboarding && !isRunningTests && !CommandLine.arguments.contains("--wingman") {
+                showOnboarding = true
             }
             if CommandLine.arguments.contains("--inspect-runtime") {
                 showRuntimeStatusSheet = true
@@ -1441,6 +1528,157 @@ public final class AppState: ObservableObject {
         NSWorkspace.shared.open(URL(fileURLWithPath: dir))
     }
 
+    // MARK: - Persistent User Memory (~/.soteria/memories/)
+
+    public func revealMemoriesDir() {
+        let dir = userMemory.dir.isEmpty ? (NSHomeDirectory() + "/.soteria/memories") : userMemory.dir
+        try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+        NSWorkspace.shared.open(URL(fileURLWithPath: dir))
+    }
+
+    private func applyUserMemoryResponse(_ raw: Any?) {
+        guard let dict = raw as? [String: Any] else { return }
+        var snap = UserMemorySnapshot()
+        snap.dir = (dict["dir"] as? String) ?? ""
+        snap.autoDistill = (dict["auto_distill"] as? Bool) ?? true
+        snap.memoryMarkdown = (dict["memory_md"] as? String) ?? ""
+        snap.summaryMarkdown = (dict["memory_summary_md"] as? String) ?? ""
+        snap.rawMemoriesMarkdown = (dict["raw_memories_md"] as? String) ?? ""
+        snap.summaryBytes = (dict["summary_bytes"] as? NSNumber)?.intValue ?? snap.summaryMarkdown.utf8.count
+        snap.maxSummaryBytes = (dict["max_summary_bytes"] as? NSNumber)?.intValue ?? 2048
+        if let rawEntries = dict["entries"] as? [[String: Any]] {
+            snap.entries = rawEntries.compactMap { item in
+                guard let fact = item["fact"] as? String, !fact.isEmpty else { return nil }
+                return UserMemoryEntryItem(
+                    category: (item["category"] as? String) ?? "identity_preferences",
+                    date: (item["date"] as? String) ?? "",
+                    fact: fact
+                )
+            }
+        }
+        userMemory = snap
+    }
+
+    public func refreshUserMemory() async {
+        guard let res = try? await client.call("memory.get") else { return }
+        applyUserMemoryResponse(res)
+    }
+
+    @discardableResult
+    public func addUserMemory(fact: String, category: String) async -> Bool {
+        do {
+            let res = try await client.call("memory.add_entry", params: [
+                "fact": fact,
+                "category": category,
+            ])
+            applyUserMemoryResponse(res)
+            return true
+        } catch {
+            showToast(error.localizedDescription)
+            return false
+        }
+    }
+
+    public func deleteUserMemory(query: String) async {
+        guard let res = try? await client.call("memory.delete_entry", params: [
+            "query": query,
+        ]) else { return }
+        applyUserMemoryResponse(res)
+    }
+
+    public func saveUserMemoryMarkdown(_ markdown: String) async {
+        guard let res = try? await client.call("memory.save_markdown", params: [
+            "markdown": markdown,
+        ]) else { return }
+        applyUserMemoryResponse(res)
+        showToast("Updated memory")
+    }
+
+    public func setMemoryAutoDistill(_ enabled: Bool) async {
+        guard let res = try? await client.call("memory.set_auto_distill", params: [
+            "enabled": enabled,
+        ]) else { return }
+        applyUserMemoryResponse(res)
+    }
+
+    public func clearUserMemory() async {
+        guard let res = try? await client.call("memory.clear") else { return }
+        applyUserMemoryResponse(res)
+    }
+
+    // MARK: - Native First-Run Onboarding & Fresh-Start Reset (Preserves API Keys)
+
+    /// Preferred display name for the calm empty-canvas greeting.
+    public var effectiveUserFirstName: String {
+        let preferred = preferredUserName.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !preferred.isEmpty {
+            return preferred
+        }
+        return NSFullUserName()
+    }
+
+    /// Completes onboarding and seeds `~/.soteria/memories/MEMORY.md` + `memory_summary.md`
+    /// with the user's profile choices so Coding Chat and Wingman know the user from Turn 1.
+    public func completeOnboarding(profile: OnboardingProfileInput?) async {
+        if let profile {
+            let trimmedName = profile.preferredName.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmedName.isEmpty {
+                preferredUserName = trimmedName
+            }
+            for item in profile.memorySeedEntries() {
+                _ = await addUserMemory(fact: item.fact, category: item.category)
+            }
+        }
+        hasCompletedOnboarding = true
+        showOnboarding = false
+    }
+
+    /// Safely clears old chat history, cached sessions, Wingman work records, and resets onboarding
+    /// while strictly preserving all connected AI providers and API keys in macOS Keychain.
+    public func resetHistoryAndOnboarding(presentOnboarding: Bool = true) async {
+        if isWingmanActive {
+            exitWingman(expandMainWindow: false)
+        }
+        let allSessionIDs: [String] = {
+            var ids = Set<String>()
+            for proj in projects {
+                for sess in proj.sessions {
+                    ids.insert(sess.id)
+                }
+            }
+            for sess in standaloneChats {
+                ids.insert(sess.id)
+            }
+            if let cur = activeSession?.id {
+                ids.insert(cur)
+            }
+            return Array(ids)
+        }()
+
+        for sid in allSessionIDs {
+            _ = try? await client.call("session.delete", params: ["session_id": sid])
+        }
+
+        clearAllWingmanWorkRecords()
+        sessionStreams.removeAll()
+        messages.removeAll()
+        activeSession = nil
+        projects.removeAll()
+        standaloneChats.removeAll()
+        expandedProjectRoots.removeAll()
+        draftPrompt = ""
+        lastErrorMessage = nil
+        hasCompletedOnboarding = false
+
+        await refreshSidebar()
+        await createStandaloneChat()
+
+        if presentOnboarding {
+            showSettings = false
+            showOnboarding = true
+        }
+    }
+
     public func refreshUsage(days: Int? = nil) async {
         isLoadingUsage = true
         defer { isLoadingUsage = false }
@@ -1662,32 +1900,133 @@ public final class AppState: ObservableObject {
         }
     }
 
+    public var activeModelSupportsVision: Bool {
+        if let activeGroup = modelGroups.first(where: { $0.isActiveProfile }) {
+            if let activeItem = activeGroup.models.first(where: { $0.active || $0.id == activeGroup.activeModel }) {
+                return activeItem.supportsVision
+            }
+        }
+        for group in modelGroups {
+            if let activeItem = group.models.first(where: { $0.active }) {
+                return activeItem.supportsVision
+            }
+        }
+        // Fallback when catalog is not yet populated: infer conservatively from activeModelLabel.
+        let lower = activeModelLabel.lowercased()
+        if lower == "no model" || lower.isEmpty {
+            return true
+        }
+        return lower.contains("gpt-4o")
+            || lower.contains("gpt-4.1")
+            || lower.contains("gpt-5")
+            || lower.contains("gemini")
+            || lower.contains("claude")
+            || lower.contains("vision")
+            || lower.contains("-vl")
+            || lower.contains("llava")
+            || lower.contains("pixtral")
+            || lower.contains("gemma3")
+            || lower.contains("gemma-3")
+    }
+
+    public var composerSendGuard: ComposerSendGuardResult {
+        AttachmentPipeline.composerSendGuard(
+            draftText: draftPrompt,
+            attachments: pendingAttachments,
+            activeModelSupportsVision: activeModelSupportsVision,
+            activeModelName: activeModelLabel
+        )
+    }
+
+    public func showAttachmentNotice(_ message: String) {
+        attachmentNoticeTask?.cancel()
+        attachmentNotice = message
+        attachmentNoticeTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 4_000_000_000)
+            guard !Task.isCancelled else { return }
+            self?.attachmentNotice = nil
+        }
+    }
+
+    public func removePendingAttachment(id: String) {
+        pendingAttachments.removeAll { $0.id == id }
+    }
+
+    public func removeAllImageAttachments() {
+        pendingAttachments.removeAll { $0.kind == .image }
+    }
+
+    public func ingestAttachmentOutcomes(_ outcomes: [AttachmentIngestionOutcome]) {
+        var notice: String? = nil
+        for outcome in outcomes {
+            switch outcome {
+            case .attached(let item):
+                pendingAttachments.append(item)
+            case .unsupported(let msg), .failed(let msg):
+                notice = msg
+            }
+        }
+        if let notice {
+            showAttachmentNotice(notice)
+        }
+    }
+
+    public func ingestAttachmentURLs(_ urls: [URL]) {
+        var fileURLs: [URL] = []
+        var dirURLs: [URL] = []
+        for url in urls {
+            var isDir: ObjCBool = false
+            if FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir),
+               isDir.boolValue,
+               url.pathExtension.lowercased() != "app"
+            {
+                dirURLs.append(url)
+            } else {
+                fileURLs.append(url)
+            }
+        }
+        if !fileURLs.isEmpty {
+            let outcomes = fileURLs.map { AttachmentPipeline.ingestFile(url: $0) }
+            ingestAttachmentOutcomes(outcomes)
+        }
+        if !dirURLs.isEmpty {
+            let wsRoot = activeSession?.workspaceRoot
+            let tokens: [String] = dirURLs.map { url in
+                var display = url.path
+                if let ws = wsRoot, !ws.isEmpty {
+                    let prefix = ws.hasSuffix("/") ? ws : (ws + "/")
+                    if display.hasPrefix(prefix) {
+                        display = String(display.dropFirst(prefix.count))
+                    }
+                }
+                return display.contains(" ") ? "@\"\(display)\"" : "@\(display)"
+            }
+            let joined = tokens.joined(separator: " ")
+            if draftPrompt.isEmpty || draftPrompt.hasSuffix(" ") || draftPrompt.hasSuffix("\n") {
+                draftPrompt += joined + " "
+            } else {
+                draftPrompt += " " + joined + " "
+            }
+        }
+    }
+
+    public func ingestClipboardPaste(_ pasteboard: NSPasteboard = .general) -> Bool {
+        let result = AttachmentPipeline.ingestPasteboard(pasteboard)
+        if result.handled {
+            ingestAttachmentOutcomes(result.outcomes)
+        }
+        return result.handled
+    }
+
     public func attachFilesOrFoldersToDraft() {
         let panel = NSOpenPanel()
         panel.canChooseFiles = true
         panel.canChooseDirectories = true
         panel.allowsMultipleSelection = true
         panel.prompt = "Attach"
-        panel.message = "Select files or folders to reference in your prompt"
+        panel.message = "Select images, code, PDFs, or folders to attach"
         guard panel.runModal() == .OK, !panel.urls.isEmpty else { return }
-
-        let wsRoot = activeSession?.workspaceRoot
-        let tokens: [String] = panel.urls.map { url in
-            var display = url.path
-            if let ws = wsRoot, !ws.isEmpty {
-                let prefix = ws.hasSuffix("/") ? ws : (ws + "/")
-                if display.hasPrefix(prefix) {
-                    display = String(display.dropFirst(prefix.count))
-                }
-            }
-            return display.contains(" ") ? "@\"\(display)\"" : "@\(display)"
-        }
-        let joined = tokens.joined(separator: " ")
-        if draftPrompt.isEmpty || draftPrompt.hasSuffix(" ") || draftPrompt.hasSuffix("\n") {
-            draftPrompt += joined + " "
-        } else {
-            draftPrompt += " " + joined + " "
-        }
+        ingestAttachmentURLs(panel.urls)
     }
 
     public func selectProjectForCurrentContext(_ root: String?) async {
@@ -1946,7 +2285,8 @@ public final class AppState: ObservableObject {
                 return ModelCatalogItem(
                     id: id,
                     label: (m["label"] as? String) ?? id,
-                    vision: (m["vision"] as? Bool) ?? false,
+                    vision: (m["supports_vision"] as? Bool) ?? (m["vision"] as? Bool) ?? false,
+                    supportsPDF: (m["supports_pdf"] as? Bool) ?? false,
                     reasoning: (m["reasoning"] as? Bool) ?? false,
                     tools: (m["tools"] as? Bool) ?? true,
                     active: (m["active"] as? Bool) ?? (id == activeModel),
@@ -2011,6 +2351,7 @@ public final class AppState: ObservableObject {
                     id: item.id,
                     label: item.label,
                     vision: item.vision,
+                    supportsPDF: item.supportsPDF,
                     reasoning: item.reasoning,
                     tools: item.tools,
                     active: isTargetGroup && item.id == model.id,
@@ -2131,6 +2472,36 @@ public final class AppState: ObservableObject {
             }
         case "/plugins":
             openSettings(tab: .plugins)
+            return
+        case "/memory":
+            let trimmedArgs = args.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmedArgs.isEmpty {
+                openSettings(tab: .memory)
+                return
+            }
+            let lowerArgs = trimmedArgs.lowercased()
+            if lowerArgs == "clear" {
+                await clearUserMemory()
+                showToast("Cleared memory")
+                return
+            }
+            if lowerArgs.hasPrefix("add ") {
+                let fact = String(trimmedArgs.dropFirst(4)).trimmingCharacters(in: .whitespacesAndNewlines)
+                if !fact.isEmpty {
+                    let ok = await addUserMemory(fact: fact, category: "identity_preferences")
+                    if ok { showToast("Updated memory") }
+                }
+                return
+            }
+            if lowerArgs.hasPrefix("forget ") {
+                let q = String(trimmedArgs.dropFirst(7)).trimmingCharacters(in: .whitespacesAndNewlines)
+                if !q.isEmpty {
+                    await deleteUserMemory(query: q)
+                    showToast("Updated memory")
+                }
+                return
+            }
+            openSettings(tab: .memory)
             return
         case "/new":
             await createStandaloneChat()
@@ -2380,23 +2751,133 @@ public final class AppState: ObservableObject {
             && win.level == .normal
     }
 
-    public func toggleWingman() {
-        if isWingmanActive {
-            exitWingman(expandMainWindow: true)
-        } else {
-            enterWingman()
+    /// Brings the main Soteria coding window to the front explicitly (e.g. from MenuBarExtra)
+    /// without affecting Wingman's active overlay state.
+    public func showMainWindow() {
+        NSApp.activate(ignoringOtherApps: true)
+        let targets = NSApp.windows.filter { isPrimaryAppWindow($0) }
+        for win in targets {
+            win.makeKeyAndOrderFront(nil)
         }
     }
 
-    public func enterWingman(hideMainWindow: Bool = true, presentPanel: Bool = true) {
+    public func toggleWingman() {
+        if isWingmanActive {
+            exitWingman(expandMainWindow: false)
+        } else {
+            enterWingman(hideMainWindow: false)
+        }
+    }
+
+    /// Returns `true` when both Microphone and Speech Recognition permissions are already granted,
+    /// so summoning Wingman (`^Space`) immediately enters the listening-first frosted-glass orb
+    /// without prompting or nagging.
+    public nonisolated static func shouldOpenWingmanInListeningOrb(
+        micStatus: AVAuthorizationStatus,
+        speechStatus: SFSpeechRecognizerAuthorizationStatus
+    ) -> Bool {
+        micStatus == .authorized && speechStatus == .authorized
+    }
+
+    /// Toggles between the compact round audio-reactive voice orb and the horizontal typing pill (`⌘D`).
+    /// Keeps the exact same live Wingman session, active background task, and continuous VAD/STT
+    /// listener intact without activating `NSApp` or raising the main Soteria coding window.
+    public func toggleWingmanVoiceOrb(startVoiceCapture: Bool = true) {
+        guard isWingmanActive else { return }
+        if wingmanCompactOrbMode {
+            wingmanCompactOrbMode = false
+            refreshWingmanPanelLayout(focusInput: true)
+        } else {
+            wingmanCompactOrbMode = true
+            refreshWingmanPanelLayout(focusInput: false)
+            if startVoiceCapture && !isDictating && presentWingmanOverlaysOnScreen {
+                startWingmanVoice(collapseToCompactOrb: true, continuous: true)
+            }
+        }
+    }
+
+    /// Single continuous live Wingman session ID reused across summons (`^Space`), spoken
+    /// utterances, `⌘D` typed messages, mid-task steers, and follow-up questions until the user
+    /// explicitly resets or starts a new session.
+    public var wingmanSessionId: String { activeWingmanFlowID }
+
+    /// Returns `true` for pure conversational greetings or follow-up questions about what just
+    /// happened, allowing Wingman to skip screen capture/encoding and reply from warm history.
+    public nonisolated static func isConversationalWingmanPrompt(_ prompt: String) -> Bool {
+        let lower = prompt
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+            .trimmingCharacters(in: CharacterSet(charactersIn: ".!?,"))
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if lower.isEmpty { return true }
+        let visualOrActionTokens = [
+            "click", "tap", "press", "type", "write", "open", "launch", "close",
+            "switch", "scroll", "drag", "move", "search", "go to", "navigate",
+            "tab", "window", "screen", "button", "menu", "icon", "dock", "cursor",
+            "where", "show me", "point", "look", "see", "read", "chrome", "safari",
+            "brave", "finder", "terminal", "notes", "slack", "code", "app", "page",
+            "site", "url", "http", ".com", ".in", ".org", "error", "this", "that button",
+        ]
+        for token in visualOrActionTokens where lower.contains(token) {
+            return false
+        }
+        let exactMatches: Set<String> = [
+            "hi", "hello", "hey", "hey wingman", "hi wingman", "thanks", "thank you",
+            "good morning", "good afternoon", "good evening", "how are you", "who are you",
+            "what can you do", "what did you just do", "what did you do",
+            "why did you do that", "did that work", "are you done", "tell me what you did",
+        ]
+        if exactMatches.contains(lower) { return true }
+        return lower.hasPrefix("what did you ")
+            || lower.hasPrefix("why did you ")
+            || lower.hasPrefix("can you explain what you ")
+            || lower.hasPrefix("thanks ")
+            || lower.hasPrefix("thank you ")
+    }
+
+    /// Explicitly starts a fresh Wingman live session, rotating `wingmanSessionId` and clearing
+    /// prior in-memory exchanges.
+    public func resetWingmanSession() {
+        let freshID = UUID().uuidString
+        activeWingmanFlowID = freshID
+        Task {
+            _ = try? await client.call("wingman.start", params: [
+                "flow_id": freshID,
+                "wingman_session_id": freshID,
+                "reset": true,
+            ])
+        }
+    }
+
+    public func enterWingman(
+        hideMainWindow: Bool = false,
+        presentPanel: Bool = true,
+        micStatusOverride: AVAuthorizationStatus? = nil,
+        speechStatusOverride: SFSpeechRecognizerAuthorizationStatus? = nil,
+        forceNewSession: Bool = false
+    ) {
         showSettings = false
         showCommandPalette = false
         showRuntimeStatusSheet = false
         dismissComposerPopovers()
 
-        let freshFlowID = UUID().uuidString
-        activeWingmanFlowID = freshFlowID
+        // Reuse ONE continuous wingmanSessionId across summons, voice turns, and ⌘D text turns
+        // unless the user explicitly requested a fresh session.
+        let sessionFlowID: String
+        if forceNewSession || activeWingmanFlowID.isEmpty {
+            sessionFlowID = UUID().uuidString
+            activeWingmanFlowID = sessionFlowID
+        } else {
+            sessionFlowID = activeWingmanFlowID
+        }
         sessionStreams.removeValue(forKey: Self.wingmanSessionID)
+
+        let micStatus = micStatusOverride ?? AVCaptureDevice.authorizationStatus(for: .audio)
+        let speechStatus = speechStatusOverride ?? SFSpeechRecognizer.authorizationStatus()
+        let openHotInOrb = Self.shouldOpenWingmanInListeningOrb(
+            micStatus: micStatus,
+            speechStatus: speechStatus
+        )
 
         isWingmanActive = true
         isWingmanStreaming = false
@@ -2410,11 +2891,19 @@ public final class AppState: ObservableObject {
         activeWingmanActions = []
         activeWingmanAppsUsed = []
         activeWingmanTargetRect = nil
-        wingmanCompactOrbMode = wingmanContinuousVoice
+        // Listening-first: open directly in the frosted-glass orb when mic+speech are authorized;
+        // otherwise fall back silently to the `Control computer` typing pill without nagging.
+        wingmanCompactOrbMode = openHotInOrb
+        wingmanTaskPhase = openHotInOrb ? .listening : .idle
+        wingmanTaskGoal = ""
+        wingmanCurrentStepLabel = ""
+        wingmanCompletedSteps = []
+        wingmanTaskStartedAt = nil
+        showWingmanStatusCard = false
         presentWingmanOverlaysOnScreen = presentPanel
         isOverlayPaused = false
         wingmanReplyDismissed = true
-        wingmanStatusLine = "Ready"
+        wingmanStatusLine = openHotInOrb ? "Listening" : "Ready"
         preferBackgroundControl = true
         privacy.refresh()
         if !privacy.screenRecordingGranted || !privacy.accessibilityGranted {
@@ -2427,13 +2916,18 @@ public final class AppState: ObservableObject {
             Task { await setPermissionMode(.allowBasic) }
         }
 
-        // Reset backend ephemeral flow context immediately so prior sessions never bleed into a new Wingman session.
+        // Resume or initialize the single continuous Wingman session in the daemon
+        // (keeps system prompt + <user_memory> byte-stable for prompt/KV caching).
         Task {
-            _ = try? await client.call("wingman.start", params: ["flow_id": freshFlowID])
+            _ = try? await client.call("wingman.start", params: [
+                "flow_id": sessionFlowID,
+                "wingman_session_id": sessionFlowID,
+                "reset": forceNewSession,
+            ])
         }
 
         // Zero screen perimeter border glow and zero parked idle cursor on entry.
-        overlay.beginWingmanSession(flowID: freshFlowID)
+        overlay.beginWingmanSession(flowID: sessionFlowID)
         overlay.isScreenAuraPaused = false
         overlay.isScreenAuraWorking = false
         overlay.showActiveScreenAura = false
@@ -2450,10 +2944,10 @@ public final class AppState: ObservableObject {
             )
             .environmentObject(self)
             .preferredColorScheme(appearance.colorScheme)
-            overlay.showWingmanPanel(rootView: hud, focusInput: !wingmanCompactOrbMode)
+            overlay.showWingmanPanel(rootView: hud, focusInput: !openHotInOrb)
             syncWingmanCornerControls()
-            if wingmanContinuousVoice && !isDictating {
-                startWingmanVoice(collapseToCompactOrb: true)
+            if openHotInOrb {
+                startWingmanVoice(collapseToCompactOrb: true, continuous: true)
             }
         }
 
@@ -2465,9 +2959,11 @@ public final class AppState: ObservableObject {
         }
     }
 
-    public func exitWingman(expandMainWindow: Bool = true) {
+    public func exitWingman(expandMainWindow: Bool = false, resetSession: Bool = false) {
         let closingFlowID = activeWingmanFlowID
-        activeWingmanFlowID = ""
+        if resetSession {
+            activeWingmanFlowID = ""
+        }
         sessionStreams.removeValue(forKey: Self.wingmanSessionID)
         isWingmanActive = false
         isWingmanStreaming = false
@@ -2481,14 +2977,27 @@ public final class AppState: ObservableObject {
         activeWingmanActions = []
         activeWingmanAppsUsed = []
         wingmanCompactOrbMode = false
+        wingmanTaskPhase = .idle
+        wingmanTaskGoal = ""
+        wingmanCurrentStepLabel = ""
+        wingmanCompletedSteps = []
+        wingmanTaskStartedAt = nil
+        showWingmanStatusCard = false
         activeWingmanTargetRect = nil
         isOverlayPaused = false
         showWingmanWorkLog = false
-        if isDictating {
-            voice.stop { [weak self] listening in self?.isDictating = listening }
+        if isDictating || voice.isListening {
+            voice.stop { [weak self] listening in
+                self?.isDictating = listening
+                self?.dictationAudioLevel = 0
+            }
         }
         Task {
-            _ = try? await client.call("wingman.stop", params: ["flow_id": closingFlowID])
+            if resetSession {
+                _ = try? await client.call("wingman.stop", params: ["flow_id": closingFlowID])
+            } else {
+                _ = try? await client.call("wingman.cancel", params: ["flow_id": closingFlowID])
+            }
         }
         screenStream.stopStreaming()
         overlay.teardownAllWingmanPanels()
@@ -2496,13 +3005,12 @@ public final class AppState: ObservableObject {
             privacy.stopPolling()
         }
         if expandMainWindow {
-            NSApp.activate(ignoringOtherApps: true)
             let targets = hiddenMainWindowsForWingman.isEmpty
                 ? NSApp.windows.filter { isPrimaryAppWindow($0) }
                 : hiddenMainWindowsForWingman
             hiddenMainWindowsForWingman.removeAll()
             for win in targets {
-                win.makeKeyAndOrderFront(nil)
+                win.orderFrontRegardless()
             }
         } else {
             hiddenMainWindowsForWingman.removeAll()
@@ -2582,7 +3090,7 @@ public final class AppState: ObservableObject {
         startWingmanVoice(collapseToCompactOrb: wingmanDraftPrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
     }
 
-    public func startWingmanVoice(collapseToCompactOrb: Bool = false) {
+    public func startWingmanVoice(collapseToCompactOrb: Bool = false, continuous: Bool = true) {
         if isOverlayPaused {
             isOverlayPaused = false
             overlay.isScreenAuraPaused = false
@@ -2592,19 +3100,24 @@ public final class AppState: ObservableObject {
             wingmanCompactOrbMode = true
         }
         let sessionFlowID = activeWingmanFlowID
+        voice.setLocalTTSSpeaking(speech.speakingMessageID != nil)
         voice.start(
             currentDraft: wingmanDraftPrompt,
-            silenceAutoSubmitSeconds: 1.05,
+            silenceAutoSubmitSeconds: continuous ? 0.42 : 0.90,
+            continuous: continuous,
             onUpdate: { [weak self] updated in
                 guard let self, self.isWingmanActive, self.activeWingmanFlowID == sessionFlowID else { return }
+                self.voice.setLocalTTSSpeaking(self.speech.speakingMessageID != nil)
                 self.wingmanDraftPrompt = updated
                 self.dictationAudioLevel = self.voice.audioLevel
             },
             onAutoSubmit: { [weak self] spoken in
                 Task { @MainActor [weak self] in
                     guard let self, self.isWingmanActive, self.activeWingmanFlowID == sessionFlowID else { return }
-                    self.wingmanDraftPrompt = spoken
-                    await self.sendWingmanPrompt()
+                    let cleaned = spoken.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !cleaned.isEmpty else { return }
+                    self.wingmanDraftPrompt = ""
+                    await self.sendWingmanPrompt(cleaned)
                 }
             },
             onStateChange: { [weak self] listening in
@@ -2612,6 +3125,8 @@ public final class AppState: ObservableObject {
                 self.isDictating = listening
                 if !listening {
                     self.dictationAudioLevel = 0
+                } else if self.wingmanTaskPhase == .idle {
+                    self.wingmanTaskPhase = .listening
                 }
                 guard self.isWingmanActive, self.activeWingmanFlowID == sessionFlowID else {
                     return
@@ -2636,11 +3151,39 @@ public final class AppState: ObservableObject {
         )
     }
 
-    /// Submits an isolated standalone Wingman flow turn (`wingman.submit` -> `WingmanFlowEngine`).
-    /// Completely independent of chat sessions: never touches `RuntimeSession` or `messages`,
-    /// never shows thinking/status popups, and posts final/streaming human replies directly on screen.
+    public func toggleWingmanStatusCard() {
+        showWingmanStatusCard.toggle()
+        refreshWingmanPanelLayout(focusInput: false)
+    }
+
+    public func pauseWingmanTask() async {
+        let flowID = activeWingmanFlowID
+        guard !flowID.isEmpty else { return }
+        _ = try? await client.call("wingman.pause", params: ["flow_id": flowID])
+        wingmanTaskPhase = .paused
+        isOverlayPaused = true
+        wingmanStatusLine = "Paused"
+        refreshWingmanPanelLayout(focusInput: false)
+    }
+
+    public func resumeWingmanTask() async {
+        let flowID = activeWingmanFlowID
+        guard !flowID.isEmpty else { return }
+        _ = try? await client.call("wingman.resume", params: ["flow_id": flowID])
+        wingmanTaskPhase = .running
+        isOverlayPaused = false
+        wingmanStatusLine = "Resuming…"
+        refreshWingmanPanelLayout(focusInput: false)
+    }
+
+    /// Submits a Wingman utterance or typed instruction.
+    /// - When a Wingman task is already running or paused, routes non-blockingly through
+    ///   `wingman.live_input` (fast-path interrupts, live status queries, mid-flight steering, or
+    ///   concurrent side questions) while keeping the continuous VAD/STT listener hot.
+    /// - When idle/listening, starts a new Wingman turn via `wingman.submit` without tearing down
+    ///   continuous voice capture.
     public func sendWingmanPrompt(_ overrideText: String? = nil) async {
-        if isDictating {
+        if isDictating && !voice.isContinuousSession {
             voice.stop { [weak self] listening in
                 self?.isDictating = listening
                 self?.dictationAudioLevel = 0
@@ -2650,8 +3193,33 @@ public final class AppState: ObservableObject {
         let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return }
 
-        if isWingmanStreaming {
-            await cancelWingmanTurn()
+        if activeWingmanFlowID.isEmpty {
+            activeWingmanFlowID = UUID().uuidString
+        }
+        let flowID = activeWingmanFlowID
+
+        // Full-duplex live side-channel while a task is already running or paused:
+        // NEVER cancel the worker upfront or tear down continuous listening.
+        if isWingmanStreaming || wingmanTaskPhase == .paused {
+            wingmanDraftPrompt = ""
+            var params: [String: Any] = [
+                "flow_id": flowID,
+                "text": text,
+                "active_session_id": activeSession?.id ?? "",
+            ]
+            // Fast-path interrupts/status queries skip screen capture so they execute in <50ms.
+            if !VoiceDictationManager.isShortInterruptPhrase(text) && !Self.isConversationalWingmanPrompt(text) {
+                let liveCtx = screenStream.instantCachedTurnContext()
+                if let b64 = liveCtx.jpegBase64, !b64.isEmpty {
+                    params["live_screen_jpeg_base64"] = b64
+                    params["live_screen_media_type"] = "image/jpeg"
+                }
+                if !liveCtx.summary.isEmpty {
+                    params["live_screen_summary"] = liveCtx.summary
+                }
+            }
+            _ = try? await client.call("wingman.live_input", params: params)
+            return
         }
 
         if isOverlayPaused {
@@ -2659,11 +3227,6 @@ public final class AppState: ObservableObject {
             overlay.isScreenAuraPaused = false
             syncWingmanCornerControls()
         }
-
-        if activeWingmanFlowID.isEmpty {
-            activeWingmanFlowID = UUID().uuidString
-        }
-        let flowID = activeWingmanFlowID
 
         wingmanDraftPrompt = ""
         wingmanStreamingReply = ""
@@ -2674,6 +3237,11 @@ public final class AppState: ObservableObject {
         activeWingmanActions = []
         activeWingmanAppsUsed = []
         activeWingmanTargetRect = nil
+        wingmanTaskGoal = text
+        wingmanTaskPhase = .running
+        wingmanCurrentStepLabel = "Thinking…"
+        wingmanCompletedSteps = []
+        wingmanTaskStartedAt = Date()
         wingmanStatusLine = "Working"
         isWingmanStreaming = true
 
@@ -2686,22 +3254,28 @@ public final class AppState: ObservableObject {
         do {
             var params: [String: Any] = [
                 "flow_id": flowID,
+                "wingman_session_id": flowID,
                 "prompt": text,
                 "active_session_id": activeSession?.id ?? "",
             ]
-            let liveCtx = await screenStream.captureFreshTurnContext(settleMs: 0, requireNewFrame: false)
-            guard isWingmanActive, activeWingmanFlowID == flowID else { return }
-            if let b64 = liveCtx.jpegBase64, !b64.isEmpty {
-                params["live_screen_jpeg_base64"] = b64
-                params["live_screen_media_type"] = "image/jpeg"
-            }
-            if !liveCtx.summary.isEmpty {
-                params["live_screen_summary"] = liveCtx.summary
+            // Conversational/follow-up turns bypass screen capture completely for sub-second reply.
+            // Visual/motor turns grab the instant cached frame from LiveScreenStreamEngine.
+            if !Self.isConversationalWingmanPrompt(text) {
+                let liveCtx = screenStream.instantCachedTurnContext()
+                guard isWingmanActive, activeWingmanFlowID == flowID else { return }
+                if let b64 = liveCtx.jpegBase64, !b64.isEmpty {
+                    params["live_screen_jpeg_base64"] = b64
+                    params["live_screen_media_type"] = "image/jpeg"
+                }
+                if !liveCtx.summary.isEmpty {
+                    params["live_screen_summary"] = liveCtx.summary
+                }
             }
             _ = try await client.call("wingman.submit", params: params)
         } catch {
             guard isWingmanActive, activeWingmanFlowID == flowID else { return }
             isWingmanStreaming = false
+            wingmanTaskPhase = isDictating ? .listening : .idle
             wingmanStatusLine = "Ready"
             wingmanErrorMessage = error.localizedDescription
             refreshWingmanPanelLayout(focusInput: false)
@@ -2789,7 +3363,10 @@ public final class AppState: ObservableObject {
             }
         }
         let text = draftPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty else { return }
+        let stagedAttachments = pendingAttachments
+        let guardResult = composerSendGuard
+        guard guardResult.canSend else { return }
+        guard !text.isEmpty || !stagedAttachments.isEmpty else { return }
 
         let activeStreaming = activeSession.flatMap { sessionStreams[$0.id]?.isStreaming } ?? false
         if activeStreaming {
@@ -2797,21 +3374,22 @@ public final class AppState: ObservableObject {
         }
 
         // NEVER send slash commands to the LLM — execute them locally or via daemon RPC.
-        if text.hasPrefix("/") {
+        if text.hasPrefix("/") && stagedAttachments.isEmpty {
             await executeSlashCommand(text)
             return
         }
 
+        let titleSeed = !text.isEmpty ? text : (stagedAttachments.first?.name ?? "Attachment")
         if activeSession == nil {
             guard let createdID = await persistStandaloneSessionForSend() else { return }
-            let initialTitle = Self.provisionalTitle(for: text)
+            let initialTitle = Self.provisionalTitle(for: titleSeed)
             if !initialTitle.isEmpty {
                 applyTitleLocally(sessionID: createdID, title: initialTitle)
             }
         } else if let cur = activeSession,
                   cur.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                     || cur.title.trimmingCharacters(in: .whitespacesAndNewlines).caseInsensitiveCompare("New chat") == .orderedSame {
-            let initialTitle = Self.provisionalTitle(for: text)
+            let initialTitle = Self.provisionalTitle(for: titleSeed)
             if !initialTitle.isEmpty {
                 applyTitleLocally(sessionID: cur.id, title: initialTitle)
             }
@@ -2819,12 +3397,16 @@ public final class AppState: ObservableObject {
         guard let sid = activeSession?.id else { return }
 
         draftPrompt = ""
+        pendingAttachments = []
+        speech.stop()
         lastErrorMessage = nil
         isOverlayPaused = false
+        let sentAttachments = stagedAttachments.map { $0.toSentAttachment() }
         messages.append(ChatMessage(
             id: UUID().uuidString,
             role: "user",
             content: text,
+            attachments: sentAttachments,
             toolSteps: [],
             errorBanner: nil
         ))
@@ -2847,6 +3429,66 @@ public final class AppState: ObservableObject {
             var params: [String: Any] = [
                 "session_id": sid,
                 "prompt": text,
+                "prefer_background": preferBackgroundControl,
+                "permission_mode": permissionMode.rawValue,
+                "wingman_mode": false,
+            ]
+            if !stagedAttachments.isEmpty {
+                params["attachments"] = stagedAttachments.map { $0.toRPCParam() }
+            }
+            if !activeSupportedEfforts.isEmpty {
+                params["reasoning_effort"] = activeEffort
+            }
+            if let app = selectedTargetApp {
+                params["control_apps"] = [app.bundleID]
+            } else if permissionMode != .readOnly {
+                params["control_apps"] = ["*"]
+            }
+            _ = try await client.call("run.submit_turn", params: params)
+            await refreshSidebar()
+        } catch {
+            sessionStreams.removeValue(forKey: sid)
+            syncActiveSessionLiveState()
+            lastErrorMessage = error.localizedDescription
+            overlay.hideTransientOverlays(clearScreenAnnotations: false)
+        }
+    }
+
+    public func regenerateResponse(forMessageID messageID: String) async {
+        let activeStreaming = activeSession.flatMap { sessionStreams[$0.id]?.isStreaming } ?? false
+        guard !activeStreaming, let sid = activeSession?.id else { return }
+        guard let msgIdx = messages.firstIndex(where: { $0.id == messageID }) else { return }
+
+        // Find the preceding user message for this assistant reply.
+        var userIdx: Int? = nil
+        var cursor = msgIdx - 1
+        while cursor >= 0 {
+            if messages[cursor].role == "user" {
+                userIdx = cursor
+                break
+            }
+            cursor -= 1
+        }
+        guard let targetUserIdx = userIdx else { return }
+        let userPrompt = messages[targetUserIdx].content.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !userPrompt.isEmpty else { return }
+
+        speech.stop()
+        lastErrorMessage = nil
+        isOverlayPaused = false
+        messages = Array(messages.prefix(targetUserIdx + 1))
+
+        let live = SessionLiveTurnState()
+        live.isStreaming = true
+        live.snapshotMessages = messages
+        live.uiLifecycle.beginTurn()
+        sessionStreams[sid] = live
+        syncActiveSessionLiveState()
+
+        do {
+            var params: [String: Any] = [
+                "session_id": sid,
+                "prompt": userPrompt,
                 "prefer_background": preferBackgroundControl,
                 "permission_mode": permissionMode.rawValue,
                 "wingman_mode": false,
@@ -2968,8 +3610,16 @@ public final class AppState: ObservableObject {
     public func processNotification(_ params: [String: Any]) {
         let type = (params["type"] as? String) ?? (params["kind"] as? String) ?? ""
 
-        // Standalone WingmanFlowEngine streaming events (completely separate from chat RuntimeSession)
-        if type == "wingman_delta" || type == "wingman_action" || type == "wingman_done" || type == "wingman_error" {
+        // Standalone WingmanFlowEngine streaming & full-duplex live status events
+        if type == "wingman_delta"
+            || type == "wingman.reply_delta"
+            || type == "wingman_action"
+            || type == "wingman_done"
+            || type == "wingman_error"
+            || type == "wingman_status_tick"
+            || type == "wingman_status_report"
+            || type == "wingman_steer_ack"
+        {
             let flowID = (params["flow_id"] as? String) ?? ""
             guard isWingmanActive,
                   !activeWingmanFlowID.isEmpty,
@@ -2978,12 +3628,71 @@ public final class AppState: ObservableObject {
                 return
             }
 
+            func applyWingmanTaskStateDict(_ st: [String: Any]) {
+                if let phaseRaw = st["phase"] as? String,
+                   let parsedPhase = WingmanTaskPhase(rawValue: phaseRaw) {
+                    wingmanTaskPhase = parsedPhase
+                    isWingmanStreaming = (parsedPhase == .running)
+                    isOverlayPaused = (parsedPhase == .paused)
+                }
+                if let goal = st["goal"] as? String, !goal.isEmpty {
+                    wingmanTaskGoal = goal
+                }
+                if let label = st["current_step_label"] as? String {
+                    wingmanCurrentStepLabel = label
+                    if !label.isEmpty {
+                        wingmanStatusLine = label
+                    }
+                }
+                if let completed = st["completed_steps"] as? [String] {
+                    wingmanCompletedSteps = completed
+                }
+                if let startedMs = st["started_at_ms"] as? NSNumber, startedMs.doubleValue > 0 {
+                    wingmanTaskStartedAt = Date(timeIntervalSince1970: startedMs.doubleValue / 1000.0)
+                }
+            }
+
             switch type {
-            case "wingman_delta":
+            case "wingman_status_tick":
+                if let st = params["state"] as? [String: Any] {
+                    applyWingmanTaskStateDict(st)
+                }
+                refreshWingmanPanelLayout(focusInput: false)
+
+            case "wingman_status_report":
+                if let st = params["state"] as? [String: Any] {
+                    applyWingmanTaskStateDict(st)
+                }
+                let isSideQuestion = (params["is_side_question"] as? Bool) ?? false
+                let summary = ((params["summary"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                if !isSideQuestion {
+                    showWingmanStatusCard = true
+                }
+                if isSideQuestion && !summary.isEmpty {
+                    wingmanReplyDismissed = false
+                    overlay.presentOnScreenReply(
+                        text: WingmanOnScreenReplyCard.cleanDisplayMarkdown(summary),
+                        activeAction: nil,
+                        isStreaming: false,
+                        isError: false,
+                        anchorTargetQuartzRect: activeWingmanTargetRect,
+                        colorScheme: appearance.colorScheme,
+                        presentWindow: presentWingmanOverlaysOnScreen,
+                        flowID: activeWingmanFlowID
+                    )
+                }
+                refreshWingmanPanelLayout(focusInput: false)
+
+            case "wingman_steer_ack":
+                // Steering is applied silently without floating toast pills under the orb.
+                break
+
+            case "wingman_delta", "wingman.reply_delta":
                 if let delta = params["delta"] as? String, !delta.isEmpty {
+                    wingmanReplyDismissed = false
                     wingmanStreamingReply.append(delta)
                     let cleaned = WingmanOnScreenReplyCard.cleanDisplayMarkdown(wingmanStreamingReply)
-                    if !cleaned.isEmpty && !wingmanReplyDismissed {
+                    if !cleaned.isEmpty {
                         overlay.presentOnScreenReply(
                             text: cleaned,
                             activeAction: nil,
@@ -3001,6 +3710,10 @@ public final class AppState: ObservableObject {
                 if let summary = params["summary"] as? String, !summary.isEmpty {
                     activeWingmanActions.append(summary)
                     wingmanStatusLine = summary
+                    if summary.hasPrefix("Updated memory") {
+                        showToast("Updated memory")
+                        Task { await refreshUserMemory() }
+                    }
                 }
                 if let appUsed = params["app_used"] as? String,
                    !appUsed.isEmpty,
@@ -3039,7 +3752,11 @@ public final class AppState: ObservableObject {
             case "wingman_done":
                 let wasCancelled = (params["cancelled"] as? Bool) ?? false
                 isWingmanStreaming = false
-                wingmanStatusLine = "Ready"
+                wingmanTaskPhase = (isDictating || voice.isContinuousSession) ? .listening : .idle
+                wingmanStatusLine = (isDictating || voice.isContinuousSession) ? "Listening" : "Ready"
+                if !wasCancelled {
+                    wingmanCurrentStepLabel = ""
+                }
                 overlay.showActiveScreenAura = false
                 overlay.isScreenAuraWorking = false
 
@@ -3436,6 +4153,10 @@ public final class AppState: ObservableObject {
                     live.liveTimeline[tIdx] = .action(updated)
                 } else {
                     live.liveTimeline.append(.action(updated))
+                }
+                if !err && (sum == "Updated memory" || prev.name == "memory_save" || prev.name == "memory_forget") {
+                    showToast("Updated memory")
+                    Task { await refreshUserMemory() }
                 }
             }
             if isWingmanSession {
@@ -4018,7 +4739,26 @@ public final class AppState: ObservableObject {
             switch role {
             case "user":
                 flushPending(asID: "\(mid)-tools")
-                result.append(ChatMessage(id: mid, role: "user", content: content, toolSteps: [], errorBanner: nil))
+                var displayText = content
+                var decodedAttachments: [SentAttachment] = []
+                if content.hasPrefix("{"),
+                   let data = content.data(using: .utf8),
+                   let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                   (obj["__soteria_user_message_v1__"] as? Bool) == true
+                {
+                    displayText = (obj["text"] as? String) ?? ""
+                    if let rawAtts = obj["attachments"] as? [[String: Any]] {
+                        decodedAttachments = rawAtts.compactMap { SentAttachment.decode(from: $0) }
+                    }
+                }
+                result.append(ChatMessage(
+                    id: mid,
+                    role: "user",
+                    content: displayText,
+                    attachments: decodedAttachments,
+                    toolSteps: [],
+                    errorBanner: nil
+                ))
             case "thinking":
                 if let thought = thoughtBlock(fromStoredContent: content, id: mid) {
                     pendingTimeline.append(.thought(thought))
