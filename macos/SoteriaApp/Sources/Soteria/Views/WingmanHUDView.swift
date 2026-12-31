@@ -112,9 +112,9 @@ public struct WingmanScallopedCloudShape: Shape {
 /// (used in the bottom-left sidebar launcher and navigation items).
 public struct WingmanCloudGlyph: View {
     public var size: CGFloat = 20
-    public var color: Color = Color(hex: 0x7E8189)
+    public var color: Color = SoteriaTheme.textTertiary
 
-    public init(size: CGFloat = 20, color: Color = Color(hex: 0x7E8189)) {
+    public init(size: CGFloat = 20, color: Color = SoteriaTheme.textTertiary) {
         self.size = size
         self.color = color
     }
@@ -135,6 +135,7 @@ public struct WingmanBadgeIcon: View {
     var isWorking: Bool = false
     var audioLevel: CGFloat = 0
 
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var breathe: Bool = false
 
     public init(
@@ -234,8 +235,21 @@ public struct WingmanBadgeIcon: View {
         }
         .frame(width: size, height: size)
         .onAppear {
-            withAnimation(.easeInOut(duration: 1.65).repeatForever(autoreverses: true)) {
+            guard !reduceMotion else {
+                breathe = false
+                return
+            }
+            withAnimation(SoteriaMotion.gentle.speed(0.38).repeatForever(autoreverses: true)) {
                 breathe = true
+            }
+        }
+        .onChange(of: reduceMotion) { _, reduced in
+            if reduced {
+                breathe = false
+            } else {
+                withAnimation(SoteriaMotion.gentle.speed(0.38).repeatForever(autoreverses: true)) {
+                    breathe = true
+                }
             }
         }
     }
@@ -262,7 +276,6 @@ public final class MaskedLiquidGlassEffectView: NSVisualEffectView {
         material = .hudWindow
         state = .active
         isEmphasized = false
-        appearance = NSAppearance(named: .aqua)
         wantsLayer = true
         layer?.backgroundColor = CGColor.clear
     }
@@ -300,14 +313,22 @@ public final class MaskedLiquidGlassEffectView: NSVisualEffectView {
 
 /// SwiftUI wrapper around `MaskedLiquidGlassEffectView` producing true soft translucent Liquid Frosted Glass.
 public struct LiquidFrostedGlassSurface: NSViewRepresentable {
+    @Environment(\.colorScheme) private var colorScheme
+
     public init() {}
 
     public func makeNSView(context: Context) -> MaskedLiquidGlassEffectView {
-        MaskedLiquidGlassEffectView(frame: .zero)
+        let view = MaskedLiquidGlassEffectView(frame: .zero)
+        view.appearance = NSAppearance(named: colorScheme == .dark ? .darkAqua : .aqua)
+        return view
     }
 
     public func updateNSView(_ nsView: MaskedLiquidGlassEffectView, context: Context) {
         nsView.state = .active
+        let desired = NSAppearance(named: colorScheme == .dark ? .darkAqua : .aqua)
+        if nsView.appearance?.name != desired?.name {
+            nsView.appearance = desired
+        }
     }
 }
 
@@ -316,6 +337,10 @@ public struct LiquidFrostedGlassSurface: NSViewRepresentable {
 /// - **Compact Floating 3D Cloud Orb + Dark `Listening ⦿` Pill**: unobtrusive hands-free voice/working mode below the menu bar.
 /// - Standalone non-chat system: never creates chat sessions; records deletable work history items only.
 public struct WingmanHUDView: View {
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.colorSchemeContrast) private var contrast
     @EnvironmentObject var state: AppState
     @ObservedObject var privacy: PrivacyPermissionChecker
     @ObservedObject var overlay: DesktopOverlayEngine
@@ -333,9 +358,9 @@ public struct WingmanHUDView: View {
         self.screenStream = screenStream
     }
 
-    private static let skyBorderBlue = Color(hex: 0x1A73FF)
-    private static let capsuleInk = Color(hex: 0x10141C)
-    private static let capsulePlaceholderInk = Color(hex: 0x1C2331).opacity(0.60)
+    private var wingmanAccent: Color { SoteriaTheme.wingmanAccent }
+    private var capsuleInk: Color { SoteriaTheme.textPrimary }
+    private var capsulePlaceholderInk: Color { SoteriaTheme.textTertiary }
 
     private var permissionsReady: Bool {
         privacy.screenRecordingGranted && privacy.accessibilityGranted
@@ -380,6 +405,27 @@ public struct WingmanHUDView: View {
                     .transition(.opacity.combined(with: .move(edge: .top)))
             }
 
+            if let err = state.wingmanErrorMessage, !err.isEmpty {
+                HStack(spacing: 6) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(SoteriaTheme.warning)
+                    Text(err)
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(SoteriaTheme.textPrimary)
+                        .lineLimit(2)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+                .soteriaMaterialSurface(role: .popover, in: RoundedRectangle(cornerRadius: 10, style: .continuous), showBorder: false)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .strokeBorder(SoteriaTheme.warning.opacity(contrast == .increased ? 0.65 : 0.40), lineWidth: contrast == .increased ? 1.0 : 0.8)
+                )
+                .frame(maxWidth: 424)
+                .transition(.opacity.combined(with: .move(edge: .top)))
+            }
+
             if hasAttachedDrawer {
                 attachedCardsStack
                     .frame(width: 424)
@@ -389,6 +435,7 @@ public struct WingmanHUDView: View {
         .padding(.horizontal, 18)
         .padding(.vertical, 16)
         .onChange(of: state.wingmanDraftPrompt) { _, _ in
+            state.notifyUserEditedWingmanDraft()
             DispatchQueue.main.async {
                 state.refreshWingmanPanelLayout(focusInput: false)
             }
@@ -424,6 +471,9 @@ public struct WingmanHUDView: View {
         let orbSize = Self.voiceOrbDiameter
         let targetW: CGFloat = collapsed ? orbSize : capsuleWidth
         let targetH: CGFloat = collapsed ? orbSize : 48
+        let isDark = colorScheme == .dark
+        let cornerRadius: CGFloat = collapsed ? (orbSize * 0.5) : 24
+        let shellShape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
         let amp = (collapsed && state.isDictating)
             ? min(1.0, max(0.0, state.dictationAudioLevel))
             : 0.0
@@ -431,15 +481,15 @@ public struct WingmanHUDView: View {
         return ZStack {
             if collapsed {
                 ZStack {
-                    // Subtle live mic-amplitude pulse ring around the frosted glass orb
-                    if state.isDictating {
+                    // Calm concentric voice-amplitude ring strictly while actively listening
+                    if state.isDictating && !reduceMotion {
                         Circle()
                             .stroke(
-                                Color(hex: 0x1A73FF).opacity(0.22 + 0.34 * amp),
-                                lineWidth: 1.5 + 1.5 * amp
+                                wingmanAccent.opacity(0.18 + 0.36 * amp),
+                                lineWidth: 1.2 + 1.4 * amp
                             )
-                            .frame(width: orbSize + 4 + 8 * amp, height: orbSize + 4 + 8 * amp)
-                            .animation(.easeOut(duration: 0.09), value: amp)
+                            .frame(width: orbSize + 4 + 10 * amp, height: orbSize + 4 + 10 * amp)
+                            .animation(SoteriaMotion.resolve(SoteriaMotion.smooth, reduceMotion: reduceMotion), value: amp)
                     }
 
                     Button {
@@ -450,10 +500,10 @@ public struct WingmanHUDView: View {
                                 VStack(spacing: 1) {
                                     Image(systemName: "keyboard")
                                         .font(.system(size: 13.5, weight: .semibold))
-                                        .foregroundStyle(Self.capsuleInk.opacity(0.88))
+                                        .foregroundStyle(capsuleInk.opacity(0.88))
                                     Text("Type")
                                         .font(.system(size: 8.5, weight: .semibold))
-                                        .foregroundStyle(Self.capsuleInk.opacity(0.68))
+                                        .foregroundStyle(capsuleInk.opacity(0.68))
                                 }
                                 .transition(.opacity.combined(with: .scale(scale: 0.88)))
                             } else if state.isWingmanStreaming && !state.isDictating {
@@ -473,7 +523,7 @@ public struct WingmanHUDView: View {
                     .buttonStyle(.plain)
                     .help("Click or press ⌘D to switch to typing (keeps live session active)")
                     .onHover { inside in
-                        withAnimation(.easeOut(duration: 0.14)) {
+                        withAnimation(SoteriaMotion.resolve(SoteriaMotion.snappy, reduceMotion: reduceMotion)) {
                             hoveringOrb = inside
                         }
                     }
@@ -485,10 +535,10 @@ public struct WingmanHUDView: View {
                         } label: {
                             Image(systemName: "stop.fill")
                                 .font(.system(size: 7.5, weight: .bold))
-                                .foregroundStyle(Color.white)
+                                .foregroundStyle(SoteriaTheme.invertedInk)
                                 .frame(width: 18, height: 18)
-                                .background(Color(hex: 0x0E1014), in: Circle())
-                                .overlay(Circle().stroke(Color.white.opacity(0.9), lineWidth: 1.0))
+                                .background(SoteriaTheme.textPrimary, in: Circle())
+                                .overlay(Circle().stroke(SoteriaTheme.elevated, lineWidth: 1.0))
                         }
                         .buttonStyle(.plain)
                         .offset(x: orbSize * 0.34, y: -orbSize * 0.34)
@@ -496,28 +546,41 @@ public struct WingmanHUDView: View {
                         .transition(.scale(scale: 0.75).combined(with: .opacity))
                     }
                 }
-                .scaleEffect(state.isDictating ? (1.0 + 0.045 * amp) : 1.0)
-                .animation(.easeOut(duration: 0.09), value: amp)
-                .transition(.opacity.combined(with: .scale(scale: 0.86)))
+                .scaleEffect((state.isDictating && !reduceMotion) ? (1.0 + 0.04 * amp) : 1.0)
+                .animation(SoteriaMotion.resolve(SoteriaMotion.smooth, reduceMotion: reduceMotion), value: amp)
+                .transition(.opacity.combined(with: .scale(scale: 0.88)))
             } else {
                 HStack(spacing: 10) {
                     ZStack(alignment: .leading) {
                         if state.wingmanDraftPrompt.isEmpty {
-                            Text(capsulePlaceholder)
-                                .font(.system(size: 15.5, weight: .regular))
-                                .foregroundStyle(Self.capsulePlaceholderInk)
-                                .lineLimit(1)
-                                .allowsHitTesting(false)
+                            HStack(spacing: 7) {
+                                if state.isWingmanStreaming || state.wingmanTaskPhase == .running {
+                                    ProgressView()
+                                        .controlSize(.mini)
+                                        .scaleEffect(0.75)
+                                    Text(state.wingmanTaskGoal.isEmpty ? "Thinking…" : state.wingmanTaskGoal)
+                                        .font(.system(size: 14.5, weight: .medium))
+                                        .foregroundStyle(capsuleInk.opacity(0.78))
+                                        .lineLimit(1)
+                                        .truncationMode(.tail)
+                                } else {
+                                    Text(capsulePlaceholder)
+                                        .font(.system(size: 15.5, weight: .regular))
+                                        .foregroundStyle(capsulePlaceholderInk)
+                                        .lineLimit(1)
+                                }
+                            }
+                            .allowsHitTesting(false)
                         }
 
                         TextField("", text: $state.wingmanDraftPrompt)
                             .textFieldStyle(.plain)
                             .font(.system(size: 15.5, weight: .regular))
-                            .foregroundStyle(Self.capsuleInk)
-                            .tint(Color(hex: 0x0A62FF))
+                            .foregroundStyle(capsuleInk)
+                            .tint(wingmanAccent)
                             .focused($promptFocused)
                             .onSubmit {
-                                Task { await state.sendWingmanPrompt() }
+                                state.submitWingmanDraftFromUI()
                             }
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -525,7 +588,7 @@ public struct WingmanHUDView: View {
                     if screenStream.redactedWindowCount > 0 {
                         Image(systemName: "lock.shield.fill")
                             .font(.system(size: 12, weight: .semibold))
-                            .foregroundStyle(Self.capsuleInk.opacity(0.62))
+                            .foregroundStyle(SoteriaTheme.textSecondary)
                             .help("\(screenStream.redactedWindowCount) sensitive window(s) masked from live screen feed")
                     }
 
@@ -535,14 +598,14 @@ public struct WingmanHUDView: View {
                     } label: {
                         Image(systemName: state.isDictating ? "waveform" : "mic")
                             .font(.system(size: 16.5, weight: .medium))
-                            .foregroundStyle(Self.capsuleInk.opacity(0.84))
+                            .foregroundStyle(state.isDictating ? wingmanAccent : capsuleInk.opacity(0.84))
                             .frame(width: 28, height: 32)
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                     .help("Speak to Wingman (⌘D)")
 
-                    // Solid black circular stop / close button (`[■]`)
+                    // High-contrast circular stop / close button (`[■]`)
                     if showStopCircleInCapsule {
                         Button {
                             if state.isWingmanStreaming {
@@ -555,10 +618,10 @@ public struct WingmanHUDView: View {
                         } label: {
                             ZStack {
                                 Circle()
-                                    .fill(Color(hex: 0x0E1014))
+                                    .fill(SoteriaTheme.textPrimary)
                                     .frame(width: 33, height: 33)
                                 RoundedRectangle(cornerRadius: 2.3, style: .continuous)
-                                    .fill(Color.white)
+                                    .fill(SoteriaTheme.invertedInk)
                                     .frame(width: 10.5, height: 10.5)
                             }
                         }
@@ -574,48 +637,61 @@ public struct WingmanHUDView: View {
         }
         .frame(width: targetW, height: targetH)
         .background {
-            ZStack {
-                LiquidFrostedGlassSurface()
-                Capsule()
-                    .fill(
-                        LinearGradient(
-                            colors: [
-                                Color.white.opacity(0.48),
-                                Color.white.opacity(0.24),
-                                Color.white.opacity(0.36),
-                            ],
-                            startPoint: .top,
-                            endPoint: .bottom
-                        )
-                    )
+            Group {
+                if reduceTransparency {
+                    shellShape.fill(SoteriaTheme.elevated)
+                } else {
+                    ZStack {
+                        LiquidFrostedGlassSurface()
+                        shellShape
+                            .fill(
+                                LinearGradient(
+                                    colors: [
+                                        SoteriaTheme.elevated.opacity(isDark ? 0.56 : 0.64),
+                                        SoteriaTheme.elevated.opacity(isDark ? 0.34 : 0.38),
+                                        SoteriaTheme.elevated.opacity(isDark ? 0.46 : 0.52),
+                                    ],
+                                    startPoint: .top,
+                                    endPoint: .bottom
+                                )
+                            )
+                        // Subtle hypnotic inner sky breath only while live-listening in orb mode
+                        if collapsed && state.isDictating && !reduceMotion {
+                            RadialGradient(
+                                colors: [
+                                    wingmanAccent.opacity(0.08 + 0.22 * amp),
+                                    Color.clear,
+                                ],
+                                center: .center,
+                                startRadius: 2,
+                                endRadius: orbSize * 0.56
+                            )
+                            .animation(SoteriaMotion.resolve(SoteriaMotion.smooth, reduceMotion: reduceMotion), value: amp)
+                        }
+                    }
+                }
             }
-            .clipShape(Capsule())
+            .clipShape(shellShape)
         }
         .overlay(
-            Capsule()
+            shellShape
                 .inset(by: 0.9)
-                .strokeBorder(Color.white.opacity(0.34), lineWidth: 0.8)
+                .strokeBorder(SoteriaTheme.innerHighlight.opacity(isDark ? 0.45 : 0.55), lineWidth: 0.8)
         )
         .overlay(
-            Capsule()
+            shellShape
                 .strokeBorder(
-                    LinearGradient(
-                        colors: [
-                            Color.white.opacity(0.84),
-                            Color.white.opacity(0.42),
-                            Color.white.opacity(0.60),
-                        ],
-                        startPoint: .topLeading,
-                        endPoint: .bottomTrailing
-                    ),
-                    lineWidth: 1.05
+                    reduceTransparency || contrast == .increased
+                        ? SoteriaTheme.borderStrong
+                        : SoteriaTheme.borderStrong.opacity(0.82),
+                    lineWidth: contrast == .increased ? 1.15 : 1.0
                 )
         )
-        .shadow(color: Color.black.opacity(0.18), radius: 13, x: 0, y: 5)
-        .animation(.spring(response: 0.30, dampingFraction: 0.80), value: collapsed)
-        .animation(.spring(response: 0.24, dampingFraction: 0.86), value: capsuleWidth)
-        .animation(.easeOut(duration: 0.16), value: showStopCircleInCapsule)
-        .animation(.easeInOut(duration: 0.20), value: state.isWingmanStreaming)
+        .shadow(color: SoteriaTheme.ambientShadowColor(isDark: isDark), radius: collapsed ? 16 : 13, x: 0, y: 5)
+        .animation(SoteriaMotion.resolve(SoteriaMotion.smooth, reduceMotion: reduceMotion), value: collapsed)
+        .animation(SoteriaMotion.resolve(SoteriaMotion.snappy, reduceMotion: reduceMotion), value: capsuleWidth)
+        .animation(SoteriaMotion.resolve(SoteriaMotion.snappy, reduceMotion: reduceMotion), value: showStopCircleInCapsule)
+        .animation(SoteriaMotion.resolve(SoteriaMotion.snappy, reduceMotion: reduceMotion), value: state.isWingmanStreaming)
     }
 
     // MARK: - Expandable Live Status Card (shown only when user explicitly asks for an update)
@@ -725,12 +801,8 @@ public struct WingmanHUDView: View {
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 12)
-        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .strokeBorder(Color.primary.opacity(0.10), lineWidth: 0.8)
-        )
-        .shadow(color: Color.black.opacity(0.14), radius: 12, x: 0, y: 4)
+        .soteriaMaterialSurface(role: .popover, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .shadow(color: SoteriaTheme.ambientShadowColor(isDark: colorScheme == .dark), radius: 12, x: 0, y: 4)
     }
 
     private static func formatElapsed(from start: Date, to now: Date) -> String {
@@ -779,12 +851,8 @@ public struct WingmanHUDView: View {
                     )
                 }
                 .padding(12)
-                .background(Color.white.opacity(0.96), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 16, style: .continuous)
-                        .strokeBorder(Color.black.opacity(0.08), lineWidth: 1)
-                )
-                .shadow(color: Color.black.opacity(0.18), radius: 16, x: 0, y: 6)
+                .soteriaMaterialSurface(role: .popover, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                .shadow(color: SoteriaTheme.ambientShadowColor(isDark: colorScheme == .dark), radius: 16, x: 0, y: 6)
             }
 
             if let approval = state.wingmanPendingApproval {
@@ -795,13 +863,13 @@ public struct WingmanHUDView: View {
                             .foregroundStyle(SoteriaTheme.amber)
                         Text(approval.headline)
                             .font(.system(size: 12.5, weight: .semibold))
-                            .foregroundStyle(Color(hex: 0x111318))
+                            .foregroundStyle(SoteriaTheme.textPrimary)
                             .lineLimit(1)
                     }
                     if !approval.targetPreview.isEmpty {
                         Text(approval.targetPreview)
                             .font(.system(size: 11, design: .monospaced))
-                            .foregroundStyle(Color(hex: 0x454B57))
+                            .foregroundStyle(SoteriaTheme.textSecondary)
                             .lineLimit(2)
                     }
                     HStack(spacing: 7) {
@@ -825,12 +893,12 @@ public struct WingmanHUDView: View {
                     }
                 }
                 .padding(12)
-                .background(Color.white.opacity(0.97), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                .soteriaMaterialSurface(role: .popover, in: RoundedRectangle(cornerRadius: 16, style: .continuous), showBorder: false)
                 .overlay(
                     RoundedRectangle(cornerRadius: 16, style: .continuous)
-                        .strokeBorder(SoteriaTheme.amber.opacity(0.45), lineWidth: 1.2)
+                        .strokeBorder(SoteriaTheme.amber.opacity(contrast == .increased ? 0.72 : 0.45), lineWidth: contrast == .increased ? 1.4 : 1.2)
                 )
-                .shadow(color: Color.black.opacity(0.18), radius: 16, x: 0, y: 6)
+                .shadow(color: SoteriaTheme.ambientShadowColor(isDark: colorScheme == .dark), radius: 16, x: 0, y: 6)
             }
 
             if state.showWingmanWorkLog {
@@ -838,11 +906,11 @@ public struct WingmanHUDView: View {
                     HStack(spacing: 6) {
                         Text("Recorded Work")
                             .font(.system(size: 12, weight: .semibold))
-                            .foregroundStyle(Color(hex: 0x111318))
+                            .foregroundStyle(SoteriaTheme.textPrimary)
 
                         Text("Standalone · Not saved in chats")
                             .font(.system(size: 10.5))
-                            .foregroundStyle(Color(hex: 0x6A707C))
+                            .foregroundStyle(SoteriaTheme.textSecondary)
 
                         Spacer()
 
@@ -859,10 +927,10 @@ public struct WingmanHUDView: View {
                                     Text("Clear All")
                                         .font(.system(size: 10.5, weight: .semibold))
                                 }
-                                .foregroundStyle(Color(hex: 0xC93329))
+                                .foregroundStyle(SoteriaTheme.danger)
                                 .padding(.horizontal, 8)
                                 .padding(.vertical, 3.5)
-                                .background(Color(hex: 0xC93329).opacity(0.11), in: Capsule())
+                                .background(SoteriaTheme.dangerSoft, in: Capsule())
                             }
                             .buttonStyle(.plain)
                         }
@@ -875,9 +943,9 @@ public struct WingmanHUDView: View {
                         } label: {
                             Image(systemName: "xmark")
                                 .font(.system(size: 10, weight: .bold))
-                                .foregroundStyle(Color(hex: 0x6A707C))
+                                .foregroundStyle(SoteriaTheme.textSecondary)
                                 .frame(width: 20, height: 20)
-                                .background(Color(hex: 0xEEF1F5), in: Circle())
+                                .background(SoteriaTheme.surfaceHover, in: Circle())
                         }
                         .buttonStyle(.plain)
                     }
@@ -885,7 +953,7 @@ public struct WingmanHUDView: View {
                     if state.wingmanWorkRecords.isEmpty {
                         Text("No recorded work yet. Tasks Wingman performs for you are listed here and can be deleted anytime.")
                             .font(.system(size: 11.5))
-                            .foregroundStyle(Color(hex: 0x6A707C))
+                            .foregroundStyle(SoteriaTheme.textSecondary)
                             .padding(.vertical, 6)
                     } else {
                         ScrollView(.vertical, showsIndicators: true) {
@@ -899,12 +967,8 @@ public struct WingmanHUDView: View {
                     }
                 }
                 .padding(12)
-                .background(Color.white.opacity(0.97), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 16, style: .continuous)
-                        .strokeBorder(Color.black.opacity(0.08), lineWidth: 1)
-                )
-                .shadow(color: Color.black.opacity(0.20), radius: 18, x: 0, y: 7)
+                .soteriaMaterialSurface(role: .popover, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                .shadow(color: SoteriaTheme.ambientShadowColor(isDark: colorScheme == .dark), radius: 18, x: 0, y: 7)
             }
         }
     }
@@ -915,14 +979,14 @@ public struct WingmanHUDView: View {
                 HStack(spacing: 6) {
                     Text(item.instruction)
                         .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(Color(hex: 0x111318))
+                        .foregroundStyle(SoteriaTheme.textPrimary)
                         .lineLimit(1)
 
                     Spacer(minLength: 4)
 
                     Text(AppState.relativeTimestamp(for: item.createdAtISO))
                         .font(.system(size: 10, design: .monospaced))
-                        .foregroundStyle(Color(hex: 0x767C89))
+                        .foregroundStyle(SoteriaTheme.textTertiary)
                 }
 
                 if !item.actions.isEmpty || !item.appsUsed.isEmpty {
@@ -939,14 +1003,14 @@ public struct WingmanHUDView: View {
                     }()
                     Text(badgeText)
                         .font(.system(size: 10.5, weight: .medium))
-                        .foregroundStyle(Self.skyBorderBlue)
+                        .foregroundStyle(wingmanAccent)
                         .lineLimit(1)
                 }
 
                 if !item.reply.isEmpty {
                     Text(item.reply)
                         .font(.system(size: 11))
-                        .foregroundStyle(Color(hex: 0x454B57))
+                        .foregroundStyle(SoteriaTheme.textSecondary)
                         .lineLimit(2)
                 }
             }
@@ -959,16 +1023,17 @@ public struct WingmanHUDView: View {
             } label: {
                 Image(systemName: "trash")
                     .font(.system(size: 10.5, weight: .medium))
-                    .foregroundStyle(Color(hex: 0x6A707C))
+                    .foregroundStyle(SoteriaTheme.textSecondary)
                     .frame(width: 22, height: 22)
-                    .background(Color.white, in: Circle())
+                    .background(SoteriaTheme.elevated, in: Circle())
+                    .overlay(Circle().strokeBorder(SoteriaTheme.hairline, lineWidth: 0.7))
             }
             .buttonStyle(.plain)
             .help("Delete this work record")
         }
         .padding(.horizontal, 9)
         .padding(.vertical, 7)
-        .background(Color(hex: 0xF4F6F9), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .background(SoteriaTheme.surfaceHover, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
     }
 
     private func wingmanPermissionRow(
@@ -990,10 +1055,10 @@ public struct WingmanHUDView: View {
             VStack(alignment: .leading, spacing: 1) {
                 Text(title)
                     .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(Color(hex: 0x111318))
+                    .foregroundStyle(SoteriaTheme.textPrimary)
                 Text(subtitle)
                     .font(.system(size: 10.5))
-                    .foregroundStyle(Color(hex: 0x6A707C))
+                    .foregroundStyle(SoteriaTheme.textSecondary)
                     .lineLimit(1)
             }
 
@@ -1021,28 +1086,32 @@ public struct WingmanHUDView: View {
 /// 4 clean monochrome rounded vertical waveform bars driven live by `audioLevel`
 /// with gentle idle breathing when quiet and reactive bounce when speaking.
 private struct WingmanCircularWaveformGlyph: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let audioLevel: CGFloat
     let isListening: Bool
 
-    private static let weights: [CGFloat] = [0.62, 1.0, 0.86, 0.58]
+    private static let weights: [CGFloat] = [0.60, 1.0, 0.86, 0.56]
     private static let phaseOffsets: [Double] = [0.0, 1.15, 2.35, 3.55]
 
     var body: some View {
-        TimelineView(.animation(minimumInterval: 1.0 / 30.0)) { context in
-            let t = context.date.timeIntervalSinceReferenceDate
+        TimelineView(.animation(minimumInterval: 1.0 / 60.0, paused: reduceMotion)) { context in
+            let t = reduceMotion ? 0.0 : context.date.timeIntervalSinceReferenceDate
             let level = isListening ? min(1.0, max(0.0, audioLevel)) : 0.0
+            let barTint = isListening ? SoteriaTheme.wingmanAccent : SoteriaTheme.textPrimary.opacity(0.84)
             HStack(spacing: 3.0) {
                 ForEach(0..<4, id: \.self) { idx in
-                    let breath = 0.5 + 0.5 * sin(t * 3.1 + Self.phaseOffsets[idx])
-                    let reactive = level * (0.65 + 0.35 * sin(t * 9.5 + Self.phaseOffsets[idx] * 1.4))
-                    let normalized = min(1.0, 0.16 + 0.18 * breath + 0.78 * reactive) * Self.weights[idx]
-                    let height = max(5.0, min(19.0, 4.5 + normalized * 15.5))
+                    let breath = reduceMotion ? 0.42 : (0.5 + 0.5 * sin(t * 2.6 + Self.phaseOffsets[idx]))
+                    let harmonic = 0.72 + 0.28 * sin(t * 6.4 + Self.phaseOffsets[idx] * 1.25)
+                    let reactive = level * (reduceMotion ? 0.75 : harmonic)
+                    let normalized = min(1.0, 0.16 + 0.14 * breath + 0.80 * reactive) * Self.weights[idx]
+                    let height = max(5.0, min(20.0, 4.5 + normalized * 15.5))
                     Capsule(style: .continuous)
-                        .fill(Color(hex: 0x10141C).opacity(0.84))
+                        .fill(barTint)
                         .frame(width: 2.7, height: height)
                 }
             }
-            .animation(.easeOut(duration: 0.08), value: audioLevel)
+            .animation(SoteriaMotion.resolve(SoteriaMotion.smooth, reduceMotion: reduceMotion), value: audioLevel)
+            .animation(SoteriaMotion.resolve(SoteriaMotion.snappy, reduceMotion: reduceMotion), value: isListening)
         }
     }
 }
@@ -1050,18 +1119,20 @@ private struct WingmanCircularWaveformGlyph: View {
 /// Subtle monochrome frosted-glass activity indicator for the circular HUD while Wingman is executing:
 /// rotating translucent monochrome arc + 3 minimal rhythmic dots (zero blue/neon accents, zero status text).
 private struct WingmanCircularWorkingGlyph: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
     var body: some View {
-        TimelineView(.animation(minimumInterval: 1.0 / 30.0)) { context in
-            let t = context.date.timeIntervalSinceReferenceDate
-            let angle = (t * 210.0).truncatingRemainder(dividingBy: 360.0)
+        TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: reduceMotion)) { context in
+            let t = reduceMotion ? 0.0 : context.date.timeIntervalSinceReferenceDate
+            let angle = reduceMotion ? 45.0 : (t * 210.0).truncatingRemainder(dividingBy: 360.0)
             ZStack {
                 Circle()
                     .trim(from: 0.08, to: 0.62)
                     .stroke(
                         AngularGradient(
                             colors: [
-                                Color(hex: 0x10141C).opacity(0.04),
-                                Color(hex: 0x10141C).opacity(0.55),
+                                SoteriaTheme.textPrimary.opacity(0.04),
+                                SoteriaTheme.textPrimary.opacity(0.55),
                             ],
                             center: .center
                         ),
@@ -1072,9 +1143,9 @@ private struct WingmanCircularWorkingGlyph: View {
 
                 HStack(spacing: 3.0) {
                     ForEach(0..<3, id: \.self) { idx in
-                        let wave = 0.5 + 0.5 * sin(t * 5.4 - Double(idx) * 0.85)
+                        let wave = reduceMotion ? 0.5 : (0.5 + 0.5 * sin(t * 5.4 - Double(idx) * 0.85))
                         Circle()
-                            .fill(Color(hex: 0x10141C).opacity(0.32 + 0.52 * wave))
+                            .fill(SoteriaTheme.textPrimary.opacity(0.32 + 0.52 * wave))
                             .frame(width: 3.6, height: 3.6)
                             .scaleEffect(0.82 + 0.28 * wave)
                     }

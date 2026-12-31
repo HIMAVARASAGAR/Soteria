@@ -7,6 +7,7 @@ pub mod computer_use;
 pub mod connectors;
 pub mod export;
 pub mod hooks;
+pub mod image_gen;
 pub mod loop_guard;
 pub mod mcp;
 pub mod memory;
@@ -26,6 +27,21 @@ pub use compact::{CompactionOutcome, compact_conversation_history};
 pub use computer::WingmanOperatingMode;
 pub use connectors::{ConnectorAuthState, ConnectorDescriptor, ConnectorRegistry, ConnectorStatus};
 pub use hooks::{HookEvent, HookExecutionOutcome, HookRegistry, HookRule, HookSourceKind};
+pub use image_gen::{
+    DEFAULT_LOCAL_MLX_QUANTIZE, GenerateImageTool, IMAGE_GEN_TIMEOUT, ImageBackendConfig,
+    ImageBackendKind, ImageBackendSummary, ImageGenConfigFile, ImageGenSnapshot,
+    ImageGenerationStore, LOCAL_MLX_GEN_TIMEOUT, LocalMlxRuntimeStatus, MFLUX_INSTALL_COMMAND,
+    build_image_generation_payload, build_image_generation_payload_with_steps,
+    build_local_mlx_generate_args, build_local_mlx_save_args, cancel_local_model_pull,
+    check_local_runtime, check_local_runtime_in, default_hf_hub_dir, default_steps_for_model,
+    delete_local_model, detect_device_capability_summary, drain_delimited_segments,
+    format_image_gen_prompt_hint, format_image_gen_prompt_hint_from_snapshot,
+    format_image_gen_prompt_hint_with_device, format_local_pull_error, generate_image_local_mlx,
+    generate_image_local_mlx_in, generate_image_with_backend, generate_image_with_backend_steps,
+    local_model_slug, managed_models_dir, normalize_quantize, parse_pull_progress_segment,
+    resolve_effective_steps, resolve_image_endpoint_url, resolve_local_dimensions,
+    scan_local_models, start_local_model_pull, validate_local_model_id,
+};
 pub use loop_guard::{LoopGuardDecision, LoopGuardKind, ToolFailureLoopGuard};
 pub use mcp::{
     McpClient, McpConnectionStatus, McpError, McpErrorKind, McpManager, McpPromptInfo,

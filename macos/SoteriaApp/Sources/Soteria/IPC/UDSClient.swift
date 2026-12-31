@@ -80,6 +80,8 @@ public actor UDSClient {
     private var readContinuation: AsyncStream<Data>.Continuation?
     private var readBuffer = Data()
     private var daemonProcess: Process?
+    private var connectTask: Task<Void, Error>?
+    private var handshakeReady = false
     private var onNotification: (@Sendable ([String: Any]) -> Void)?
     private var onHostRequest: (@Sendable (String, [String: Any]) async throws -> [String: Any])?
 
@@ -109,21 +111,41 @@ public actor UDSClient {
     }
 
     public func ensureConnected() async throws {
-        if fd >= 0 {
+        if fd >= 0 && handshakeReady {
             return
         }
-        if !tryConnectExisting() {
-            try startDaemon()
-            var connected = false
-            for _ in 0..<40 {
-                try await Task.sleep(nanoseconds: 50_000_000)
-                if tryConnectExisting() {
-                    connected = true
-                    break
+        if let existing = connectTask {
+            try await existing.value
+            return
+        }
+        let task = Task<Void, Error> { [weak self] in
+            guard let self else { throw UDSFramingError.eof }
+            try await self.performConnectAndHandshake()
+        }
+        connectTask = task
+        defer { connectTask = nil }
+        try await task.value
+    }
+
+    private func performConnectAndHandshake() async throws {
+        if fd >= 0 && handshakeReady {
+            return
+        }
+        handshakeReady = false
+        if fd < 0 {
+            if !tryConnectExisting() {
+                try startDaemon()
+                var connected = false
+                for _ in 0..<40 {
+                    try await Task.sleep(nanoseconds: 50_000_000)
+                    if tryConnectExisting() {
+                        connected = true
+                        break
+                    }
                 }
-            }
-            guard connected else {
-                throw UDSFramingError.socketConnectFailed(errno)
+                guard connected else {
+                    throw UDSFramingError.socketConnectFailed(errno)
+                }
             }
         }
         let helloParams: [String: Any] = [
@@ -132,7 +154,7 @@ public actor UDSClient {
             "protocol_minor": 0,
             "capabilities": ["browser.search", "browser.fetch", "wingman.execute"],
         ]
-        let hello = try await call("handshake.hello", params: helloParams)
+        let hello = try await call("handshake.hello", params: helloParams, skipEnsureConnected: true)
 
         // Automatically replace any stale running background daemon when Soteria.app was rebuilt
         // with a newer bundled `soteria` engine binary (or an older daemon lacks `wingman_flow_engine`).
@@ -151,7 +173,7 @@ public actor UDSClient {
            (!hasWingmanEngine || (bundledMtime > 0 && runningMtime > 0 && bundledMtime > runningMtime + 1)),
            Self.locateDaemonBinary() != nil {
             let oldPID = (hello["pid"] as? NSNumber)?.int32Value ?? 0
-            _ = try? await call("daemon.prepare_shutdown", params: [:])
+            _ = try? await call("daemon.prepare_shutdown", params: [:], skipEnsureConnected: true)
             disconnect(error: nil)
             if oldPID > 1 {
                 Darwin.kill(oldPID, SIGTERM)
@@ -170,8 +192,9 @@ public actor UDSClient {
             guard reconnected else {
                 throw UDSFramingError.socketConnectFailed(errno)
             }
-            _ = try await call("handshake.hello", params: helloParams)
+            _ = try await call("handshake.hello", params: helloParams, skipEnsureConnected: true)
         }
+        handshakeReady = true
     }
 
     public func shutdown() async {
@@ -190,8 +213,19 @@ public actor UDSClient {
     }
 
     public func call(_ method: String, params: [String: Any] = [:]) async throws -> [String: Any] {
-        if fd < 0 {
+        try await call(method, params: params, skipEnsureConnected: false)
+    }
+
+    private func call(
+        _ method: String,
+        params: [String: Any],
+        skipEnsureConnected: Bool
+    ) async throws -> [String: Any] {
+        if !skipEnsureConnected && (fd < 0 || !handshakeReady) {
             try await ensureConnected()
+        }
+        guard fd >= 0 else {
+            throw UDSFramingError.eof
         }
         let reqID = nextID
         nextID += 1
@@ -439,6 +473,7 @@ public actor UDSClient {
         readSource?.cancel()
         readSource = nil
         fd = -1
+        handshakeReady = false
         readBuffer.removeAll()
         let err = error ?? UDSFramingError.eof
         let waiting = pending

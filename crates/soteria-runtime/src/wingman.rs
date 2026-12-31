@@ -30,6 +30,9 @@ fn now_unix_ms() -> u64 {
 
 const MAX_WINGMAN_STEPS: usize = 10;
 const MAX_ROLLING_EXCHANGES: usize = 16;
+const MAX_BATCH_ACTIONS: usize = 10;
+const MAX_IDENTICAL_FAILURES: usize = 3;
+const MAX_IDENTICAL_UNCHANGED_REPEATS: usize = 4;
 
 const WINGMAN_SYSTEM_PROMPT: &str = "\
 You are Wingman, a fast visual-motor desktop assistant on macOS. You see the live screen (including the live mouse cursor) and control the mouse and keyboard directly like a human.
@@ -112,6 +115,18 @@ pub struct WingmanActionResponse {
     pub screen_summary: Option<String>,
     #[serde(default)]
     pub anchor_rect: Option<[f64; 4]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capture_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exec_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settle_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frame_reused: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub batched_count: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_kind: Option<String>,
 }
 
 /// Host-side Wingman desktop executor implemented by `Soteria.app` over UDS reverse-RPC.
@@ -170,6 +185,275 @@ pub struct WingmanTaskState {
     pub last_action_at_ms: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capture_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exec_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settle_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frame_reused: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub batched_count: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stuck_loop: Option<bool>,
+}
+
+/// Deterministic error categorization for Wingman tool & provider failures.
+pub fn classify_wingman_error_message(msg: &str) -> &'static str {
+    let lower = msg.to_ascii_lowercase();
+    if lower.contains("cancelled") || lower.contains("canceled") || lower.contains("stopped") {
+        "cancelled"
+    } else if lower.contains("permission")
+        || lower.contains("accessibility")
+        || lower.contains("screen recording")
+        || lower.contains("not permitted")
+        || lower.contains("access denied")
+        || lower.contains("tcc")
+    {
+        "permission_denied"
+    } else if lower.contains("timed out") || lower.contains("timeout") {
+        "timeout"
+    } else if lower.contains("target changed")
+        || lower.contains("stale view")
+        || lower.contains("minimized")
+        || lower.contains("hidden")
+        || lower.contains("not running")
+        || lower.contains("no open window")
+    {
+        "target_drift"
+    } else if lower.contains("stuck") || lower.contains("retry loop") {
+        "stuck_loop"
+    } else if lower.contains("rate limit") {
+        "rate_limit"
+    } else if lower.contains("authentication") || lower.contains("api key") {
+        "auth"
+    } else if lower.contains("unconfigured") || lower.contains("no model provider") {
+        "unconfigured"
+    } else if lower.contains("missing ")
+        || lower.contains("invalid ")
+        || lower.contains("unsupported")
+    {
+        "invalid_input"
+    } else if lower.contains("network")
+        || lower.contains("transport")
+        || lower.contains("connection")
+        || lower.contains("dns")
+    {
+        "transport"
+    } else {
+        "unknown"
+    }
+}
+
+fn classify_provider_error(err: &ProviderError) -> &'static str {
+    match err {
+        ProviderError::Cancelled => "cancelled",
+        ProviderError::Unconfigured => "unconfigured",
+        ProviderError::Authentication { .. } => "auth",
+        ProviderError::RateLimit { .. } => "rate_limit",
+        ProviderError::Transport(msg) => {
+            if msg.to_ascii_lowercase().contains("timed out")
+                || msg.to_ascii_lowercase().contains("timeout")
+            {
+                "timeout"
+            } else {
+                "transport"
+            }
+        }
+        other => classify_wingman_error_message(&other.to_string()),
+    }
+}
+
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    hash
+}
+
+fn screen_fingerprint(summary: Option<&str>, frame_b64: Option<&str>) -> Option<u64> {
+    let sum = summary.map(str::trim).filter(|s| !s.is_empty());
+    let frame = frame_b64.map(str::trim).filter(|s| !s.is_empty());
+    if sum.is_none() && frame.is_none() {
+        return None;
+    }
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    if let Some(s) = sum {
+        for &b in s.as_bytes() {
+            hash ^= u64::from(b);
+            hash = hash.wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+    if let Some(f) = frame {
+        hash ^= fnv1a_64(f.as_bytes());
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    Some(hash)
+}
+
+fn is_valid_batch_sub_action(name: &str) -> bool {
+    matches!(
+        name,
+        "click" | "double_click" | "type_text" | "hotkey" | "press_key" | "scroll" | "wait"
+    )
+}
+
+fn is_mutating_loop_action(name: &str) -> bool {
+    matches!(
+        name,
+        "click"
+            | "double_click"
+            | "type_text"
+            | "hotkey"
+            | "press_key"
+            | "scroll"
+            | "batch_actions"
+    )
+}
+
+fn canonical_action_sig(name: &str, args: &Value) -> String {
+    let bucket = |k: &str| -> String {
+        args.get(k)
+            .and_then(Value::as_f64)
+            .map(|v| (((v / 5.0).round() * 5.0) as i64).to_string())
+            .unwrap_or_default()
+    };
+    match name {
+        "click" | "double_click" => format!(
+            "{name}({},{},{})",
+            bucket("x"),
+            bucket("y"),
+            args.get("button").and_then(Value::as_str).unwrap_or("left")
+        ),
+        "type_text" => format!(
+            "type_text({},{},{:?},{})",
+            bucket("x"),
+            bucket("y"),
+            args.get("text").and_then(Value::as_str).unwrap_or(""),
+            args.get("submit").and_then(Value::as_bool).unwrap_or(false)
+        ),
+        "hotkey" | "press_key" => {
+            let k = args
+                .get("keys")
+                .or_else(|| args.get("key"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            format!("hotkey({k})")
+        }
+        "scroll" => format!(
+            "scroll({},{},{},{})",
+            bucket("x"),
+            bucket("y"),
+            args.get("dx").and_then(Value::as_i64).unwrap_or(0),
+            args.get("dy").and_then(Value::as_i64).unwrap_or(0)
+        ),
+        "batch_actions" => {
+            let parts: Vec<String> = args
+                .get("actions")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .take(MAX_BATCH_ACTIONS)
+                        .map(|item| {
+                            let act = item.get("action").and_then(Value::as_str).unwrap_or("");
+                            canonical_action_sig(act, item)
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            format!("batch[{}]", parts.join("|"))
+        }
+        _ => format!("{name}:{args}"),
+    }
+}
+
+/// Circuit breaker preventing Wingman from burning all step retries on identical
+/// failing actions or identical actions that leave the screen unchanged.
+#[derive(Debug, Default)]
+struct LoopGuard {
+    last_sig: String,
+    consecutive_failures: usize,
+    consecutive_unchanged: usize,
+    last_screen_hash: Option<u64>,
+}
+
+impl LoopGuard {
+    fn seed_screen(&mut self, hash: Option<u64>) {
+        if hash.is_some() {
+            self.last_screen_hash = hash;
+        }
+    }
+
+    fn record(
+        &mut self,
+        action_name: &str,
+        sig: String,
+        ok: bool,
+        screen_hash: Option<u64>,
+        frame_reused: bool,
+    ) -> Option<String> {
+        let same_sig = !sig.is_empty() && sig == self.last_sig;
+        if !ok {
+            self.consecutive_failures = if same_sig {
+                self.consecutive_failures + 1
+            } else {
+                1
+            };
+            self.consecutive_unchanged = 0;
+            self.last_sig = sig;
+            if let Some(h) = screen_hash {
+                self.last_screen_hash = Some(h);
+            }
+            if self.consecutive_failures >= MAX_IDENTICAL_FAILURES {
+                return Some(format!(
+                    "Paused — {action_name} failed {MAX_IDENTICAL_FAILURES} times in a row. Check permissions or tell me another way."
+                ));
+            }
+            return None;
+        }
+
+        self.consecutive_failures = 0;
+        let unchanged = if is_mutating_loop_action(action_name) {
+            match (screen_hash, self.last_screen_hash) {
+                (Some(cur), Some(prev)) => frame_reused || cur == prev,
+                _ => frame_reused,
+            }
+        } else {
+            false
+        };
+        if let Some(h) = screen_hash {
+            self.last_screen_hash = Some(h);
+        }
+        if !is_mutating_loop_action(action_name) {
+            self.consecutive_unchanged = 0;
+            self.last_sig = sig;
+            return None;
+        }
+        if unchanged {
+            self.consecutive_unchanged = if same_sig {
+                self.consecutive_unchanged + 1
+            } else {
+                1
+            };
+        } else {
+            self.consecutive_unchanged = 0;
+        }
+        self.last_sig = sig;
+        if self.consecutive_unchanged >= MAX_IDENTICAL_UNCHANGED_REPEATS {
+            return Some(format!(
+                "Paused — screen didn't change after repeating {action_name} {MAX_IDENTICAL_UNCHANGED_REPEATS} times. Tell me how you'd like to proceed."
+            ));
+        }
+        None
+    }
 }
 
 impl WingmanTaskState {
@@ -924,7 +1208,7 @@ Reply in 1-2 short natural sentences. If the user asks where something is on scr
                     Value::String(ref raw) => normalize_tool_arguments(&tc.name, raw),
                     other => other,
                 };
-                let _ = execute_wingman_tool(&tc.name, &args).await;
+                let _ = execute_wingman_tool(&tc.name, &args, &cancel).await;
             }
         }
         Ok(sanitize_reply_text(&step_text))
@@ -1024,6 +1308,14 @@ Reply in 1-2 short natural sentences. If the user asks where something is on scr
             s.started_at_ms = started_ms;
             s.last_action_at_ms = started_ms;
             s.last_error = None;
+            s.capture_ms = None;
+            s.model_ms = None;
+            s.exec_ms = None;
+            s.settle_ms = None;
+            s.frame_reused = None;
+            s.batched_count = None;
+            s.error_kind = None;
+            s.stuck_loop = None;
         });
         on_event(WingmanStreamEvent::StatusTick {
             flow_id: flow_id.clone(),
@@ -1075,13 +1367,20 @@ Reply in 1-2 short natural sentences. If the user asks where something is on scr
         };
 
         let mut allow_vision = !conversational_fast_path;
-        if allow_vision
-            && let Some(b64) = input
-                .screen_jpeg_base64
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty() && s.len() <= 10 * 1024 * 1024)
-        {
+        let mut has_image_in_context = false;
+        let initial_frame_b64 = input
+            .screen_jpeg_base64
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && s.len() <= 10 * 1024 * 1024);
+        let mut loop_guard = LoopGuard::default();
+        if !conversational_fast_path {
+            loop_guard.seed_screen(screen_fingerprint(
+                input.screen_summary.as_deref(),
+                initial_frame_b64,
+            ));
+        }
+        if allow_vision && let Some(b64) = initial_frame_b64 {
             let mime = input
                 .screen_media_type
                 .as_deref()
@@ -1097,6 +1396,7 @@ Reply in 1-2 short natural sentences. If the user asks where something is on scr
                 }],
                 put_text_last: false,
             });
+            has_image_in_context = true;
         } else {
             messages.push(ProviderMessage::User {
                 content: initial_user_text.clone(),
@@ -1106,6 +1406,7 @@ Reply in 1-2 short natural sentences. If the user asks where something is on scr
         let mut actions_recorded: Vec<String> = Vec::new();
         let mut apps_used: Vec<String> = Vec::new();
         let mut final_reply = String::new();
+        let mut stuck_loop_tripped = false;
 
         for step in 0..MAX_WINGMAN_STEPS {
             if cancel.is_cancelled() {
@@ -1125,6 +1426,7 @@ Reply in 1-2 short natural sentences. If the user asks where something is on scr
                 });
             }
 
+            let model_started = std::time::Instant::now();
             let step_result = stream_single_step(
                 adapter.as_ref(),
                 &model,
@@ -1136,6 +1438,14 @@ Reply in 1-2 short natural sentences. If the user asks where something is on scr
                 &on_event,
             )
             .await;
+            let model_ms = model_started.elapsed().as_millis() as u64;
+            let model_tick = self.update_task_state(|s| {
+                s.model_ms = Some(model_ms);
+            });
+            on_event(WingmanStreamEvent::StatusTick {
+                flow_id: flow_id.clone(),
+                state: model_tick,
+            });
 
             let (step_text, tool_calls) = match step_result {
                 Ok(out) => out,
@@ -1143,8 +1453,10 @@ Reply in 1-2 short natural sentences. If the user asks where something is on scr
                 Err(err) if step == 0 && allow_vision && is_vision_unsupported_error(&err) => {
                     // Automatic graceful fallback for text-only models: strip image and retry once using window/AX coordinates.
                     allow_vision = false;
+                    has_image_in_context = false;
                     strip_all_images(&mut messages);
-                    match stream_single_step(
+                    let retry_started = std::time::Instant::now();
+                    let retry_res = stream_single_step(
                         adapter.as_ref(),
                         &model,
                         &messages,
@@ -1154,20 +1466,36 @@ Reply in 1-2 short natural sentences. If the user asks where something is on scr
                         &flow_id,
                         &on_event,
                     )
-                    .await
-                    {
+                    .await;
+                    let retry_ms = retry_started.elapsed().as_millis() as u64;
+                    let _ = self.update_task_state(|s| {
+                        s.model_ms = Some(retry_ms);
+                    });
+                    match retry_res {
                         Ok(out) => out,
                         Err(ProviderError::Cancelled) => break,
                         Err(e) => {
+                            let err_kind = classify_provider_error(&e);
                             let err_msg = clean_user_facing_provider_error(&e);
-                            self.finish_turn_cleanup(&flow_id, &cancel, Some(err_msg.clone()));
+                            self.finish_turn_cleanup(
+                                &flow_id,
+                                turn_seq,
+                                Some(err_msg.clone()),
+                                Some(err_kind.to_string()),
+                            );
                             return Err(err_msg);
                         }
                     }
                 }
                 Err(err) => {
+                    let err_kind = classify_provider_error(&err);
                     let err_msg = clean_user_facing_provider_error(&err);
-                    self.finish_turn_cleanup(&flow_id, &cancel, Some(err_msg.clone()));
+                    self.finish_turn_cleanup(
+                        &flow_id,
+                        turn_seq,
+                        Some(err_msg.clone()),
+                        Some(err_kind.to_string()),
+                    );
                     return Err(err_msg);
                 }
             };
@@ -1191,6 +1519,7 @@ Reply in 1-2 short natural sentences. If the user asks where something is on scr
 
             let mut latest_post_frame: Option<String> = None;
             let mut latest_post_summary: Option<String> = None;
+            let mut latest_frame_reused = false;
             let mut steered_mid_batch = false;
 
             for tc in tool_calls {
@@ -1245,17 +1574,35 @@ Reply in 1-2 short natural sentences. If the user asks where something is on scr
                         .and_then(Value::as_array)
                         .cloned()
                         .unwrap_or_default();
+                    let batch_sig = canonical_action_sig(&tc.name, &args);
+                    let capped_len = batch.len().min(MAX_BATCH_ACTIONS);
                     let mut batch_summaries: Vec<String> = Vec::new();
                     let mut batch_ok = true;
                     let mut batch_aborted_reason: Option<&str> = None;
+                    let mut batch_error_kind: Option<&'static str> = None;
+                    let mut batch_exec_ms: u64 = 0;
+                    let mut batch_capture_ms: Option<u64> = None;
+                    let mut batch_settle_ms: Option<u64> = None;
+                    let mut batch_frame_reused = false;
+                    let mut batch_executed: usize = 0;
 
-                    for (idx, item) in batch.iter().enumerate() {
+                    if batch.len() > MAX_BATCH_ACTIONS {
+                        batch_ok = false;
+                        batch_error_kind = Some("invalid_input");
+                        batch_summaries.push(format!(
+                            "Batch truncated to max {MAX_BATCH_ACTIONS} actions"
+                        ));
+                    }
+
+                    for (idx, item) in batch.iter().take(capped_len).enumerate() {
                         if cancel.is_cancelled() {
                             batch_aborted_reason = Some("cancelled");
+                            batch_error_kind = Some("cancelled");
                             break;
                         }
                         if !wait_if_paused(&pause_flag, &pause_notify, &cancel).await {
                             batch_aborted_reason = Some("cancelled");
+                            batch_error_kind = Some("cancelled");
                             break;
                         }
                         if drain_steer_messages(&mut steer_rx, &mut messages) > 0 {
@@ -1272,11 +1619,18 @@ Reply in 1-2 short natural sentences. If the user asks where something is on scr
                         if sub_action.is_empty() {
                             continue;
                         }
+                        if !is_valid_batch_sub_action(sub_action) {
+                            batch_ok = false;
+                            batch_error_kind = Some("invalid_input");
+                            batch_aborted_reason = Some("invalid_action");
+                            batch_summaries.push(format!("Unsupported batch action: {sub_action}"));
+                            break;
+                        }
                         let mut sub_args = item.clone();
                         if let Some(obj) = sub_args.as_object_mut() {
                             obj.insert(
                                 "skip_capture".to_string(),
-                                Value::Bool(idx + 1 < batch.len()),
+                                Value::Bool(idx + 1 < capped_len),
                             );
                         }
                         let pre_label = step_label_for_tool(sub_action, &sub_args);
@@ -1289,10 +1643,32 @@ Reply in 1-2 short natural sentences. If the user asks where something is on scr
                             state: pre_tick,
                         });
 
-                        match execute_wingman_tool(sub_action, &sub_args).await {
+                        let sub_started = std::time::Instant::now();
+                        match execute_wingman_tool(sub_action, &sub_args, &cancel).await {
                             Ok(resp) => {
+                                let sub_elapsed = sub_started.elapsed().as_millis() as u64;
+                                batch_exec_ms = batch_exec_ms
+                                    .saturating_add(resp.exec_ms.unwrap_or(sub_elapsed));
+                                if resp.capture_ms.is_some() {
+                                    batch_capture_ms = resp.capture_ms;
+                                }
+                                if resp.settle_ms.is_some() {
+                                    batch_settle_ms = resp.settle_ms;
+                                }
+                                if let Some(reused) = resp.frame_reused {
+                                    batch_frame_reused = reused;
+                                }
+                                batch_executed = batch_executed.saturating_add(1);
                                 if !resp.ok {
                                     batch_ok = false;
+                                    let kind = resp
+                                        .error_kind
+                                        .as_deref()
+                                        .map(classify_wingman_error_message)
+                                        .unwrap_or_else(|| {
+                                            classify_wingman_error_message(&resp.summary)
+                                        });
+                                    batch_error_kind = Some(kind);
                                 }
                                 if let Some(ref app) = resp.app_used {
                                     let clean_app = app.trim();
@@ -1321,6 +1697,12 @@ Reply in 1-2 short natural sentences. If the user asks where something is on scr
                                         }
                                         s.step_index = s.step_index.saturating_add(1);
                                         s.last_action_at_ms = now_unix_ms();
+                                        s.exec_ms = Some(batch_exec_ms);
+                                        s.capture_ms = batch_capture_ms;
+                                        s.settle_ms = batch_settle_ms;
+                                        s.frame_reused = Some(batch_frame_reused);
+                                        s.batched_count = Some(batch_executed);
+                                        s.error_kind = batch_error_kind.map(str::to_string);
                                     });
                                     on_event(WingmanStreamEvent::StatusTick {
                                         flow_id: flow_id.clone(),
@@ -1337,19 +1719,77 @@ Reply in 1-2 short natural sentences. If the user asks where something is on scr
                                     resp.screen_jpeg_base64.filter(|s| !s.trim().is_empty())
                                 {
                                     latest_post_frame = Some(frame);
+                                    latest_frame_reused = batch_frame_reused;
                                 }
                                 if let Some(sum) =
                                     resp.screen_summary.filter(|s| !s.trim().is_empty())
                                 {
                                     latest_post_summary = Some(sum);
                                 }
+                                if !resp.ok
+                                    && matches!(
+                                        batch_error_kind,
+                                        Some("permission_denied" | "cancelled")
+                                    )
+                                {
+                                    batch_aborted_reason = batch_error_kind;
+                                    break;
+                                }
                             }
                             Err(err_msg) => {
+                                let kind = classify_wingman_error_message(&err_msg);
                                 batch_ok = false;
-                                batch_summaries.push(format!("{sub_action} failed: {err_msg}"));
+                                batch_error_kind = Some(kind);
+                                batch_summaries
+                                    .push(format!("{sub_action} failed ({kind}): {err_msg}"));
+                                if kind == "cancelled" || cancel.is_cancelled() {
+                                    batch_aborted_reason = Some("cancelled");
+                                }
+                                let err_tick = self.update_task_state(|s| {
+                                    s.exec_ms = Some(batch_exec_ms);
+                                    s.batched_count = Some(batch_executed);
+                                    s.error_kind = Some(kind.to_string());
+                                    s.last_error = Some(err_msg.clone());
+                                });
+                                on_event(WingmanStreamEvent::StatusTick {
+                                    flow_id: flow_id.clone(),
+                                    state: err_tick,
+                                });
                                 break;
                             }
                         }
+                    }
+
+                    if batch_aborted_reason != Some("cancelled")
+                        && batch_aborted_reason != Some("steered")
+                        && let Some(stuck_msg) = loop_guard.record(
+                            &tc.name,
+                            batch_sig,
+                            batch_ok,
+                            screen_fingerprint(
+                                latest_post_summary.as_deref(),
+                                latest_post_frame.as_deref(),
+                            ),
+                            latest_frame_reused,
+                        )
+                    {
+                        stuck_loop_tripped = true;
+                        if !final_reply.is_empty() && !final_reply.ends_with(' ') {
+                            final_reply.push(' ');
+                        }
+                        final_reply.push_str(&stuck_msg);
+                        let stuck_tick = self.update_task_state(|s| {
+                            s.phase = WingmanTaskPhase::Paused;
+                            s.current_step_label = stuck_msg.clone();
+                            s.last_error = Some(stuck_msg.clone());
+                            s.error_kind = Some("stuck_loop".into());
+                            s.stuck_loop = Some(true);
+                        });
+                        on_event(WingmanStreamEvent::StatusTick {
+                            flow_id: flow_id.clone(),
+                            state: stuck_tick,
+                        });
+                        break;
                     }
 
                     messages.push(ProviderMessage::Tool {
@@ -1357,8 +1797,13 @@ Reply in 1-2 short natural sentences. If the user asks where something is on scr
                         name: tc.name,
                         content: json!({
                             "ok": batch_ok,
-                            "executed": batch_summaries.len(),
+                            "executed": batch_executed,
+                            "batched_count": batch_executed,
+                            "exec_ms": batch_exec_ms,
+                            "capture_ms": batch_capture_ms,
+                            "settle_ms": batch_settle_ms,
                             "aborted": batch_aborted_reason,
+                            "error_kind": batch_error_kind,
                             "summary": batch_summaries.join("; "),
                         })
                         .to_string(),
@@ -1367,6 +1812,7 @@ Reply in 1-2 short natural sentences. If the user asks where something is on scr
                     continue;
                 }
 
+                let action_sig = canonical_action_sig(&tc.name, &args);
                 let pre_label = step_label_for_tool(&tc.name, &args);
                 let pre_tick = self.update_task_state(|s| {
                     s.phase = WingmanTaskPhase::Running;
@@ -1377,9 +1823,19 @@ Reply in 1-2 short natural sentences. If the user asks where something is on scr
                     state: pre_tick,
                 });
 
-                let exec_res = execute_wingman_tool(&tc.name, &args).await;
+                let exec_started = std::time::Instant::now();
+                let exec_res = execute_wingman_tool(&tc.name, &args, &cancel).await;
+                let exec_elapsed = exec_started.elapsed().as_millis() as u64;
                 match exec_res {
                     Ok(resp) => {
+                        let resp_exec_ms = resp.exec_ms.unwrap_or(exec_elapsed);
+                        let resp_reused = resp.frame_reused.unwrap_or(false);
+                        let resp_error_kind = (!resp.ok).then(|| {
+                            resp.error_kind
+                                .as_deref()
+                                .map(classify_wingman_error_message)
+                                .unwrap_or_else(|| classify_wingman_error_message(&resp.summary))
+                        });
                         if let Some(ref app) = resp.app_used {
                             let clean_app = app.trim();
                             if !clean_app.is_empty()
@@ -1404,6 +1860,16 @@ Reply in 1-2 short natural sentences. If the user asks where something is on scr
                                 }
                                 s.step_index = s.step_index.saturating_add(1);
                                 s.last_action_at_ms = now_unix_ms();
+                                s.exec_ms = Some(resp_exec_ms);
+                                if resp.capture_ms.is_some() {
+                                    s.capture_ms = resp.capture_ms;
+                                }
+                                if resp.settle_ms.is_some() {
+                                    s.settle_ms = resp.settle_ms;
+                                }
+                                s.frame_reused = Some(resp_reused);
+                                s.batched_count = resp.batched_count.or(Some(1));
+                                s.error_kind = resp_error_kind.map(str::to_string);
                                 s.current_step_label = "Next step…".into();
                             });
                             on_event(WingmanStreamEvent::StatusTick {
@@ -1421,15 +1887,49 @@ Reply in 1-2 short natural sentences. If the user asks where something is on scr
                             resp.screen_jpeg_base64.filter(|s| !s.trim().is_empty())
                         {
                             latest_post_frame = Some(frame);
+                            latest_frame_reused = resp_reused;
                         }
                         if let Some(sum) = resp.screen_summary.filter(|s| !s.trim().is_empty()) {
                             latest_post_summary = Some(sum);
+                        }
+                        if let Some(stuck_msg) = loop_guard.record(
+                            &tc.name,
+                            action_sig,
+                            resp.ok,
+                            screen_fingerprint(
+                                latest_post_summary.as_deref(),
+                                latest_post_frame.as_deref(),
+                            ),
+                            resp_reused,
+                        ) {
+                            stuck_loop_tripped = true;
+                            if !final_reply.is_empty() && !final_reply.ends_with(' ') {
+                                final_reply.push(' ');
+                            }
+                            final_reply.push_str(&stuck_msg);
+                            let stuck_tick = self.update_task_state(|s| {
+                                s.phase = WingmanTaskPhase::Paused;
+                                s.current_step_label = stuck_msg.clone();
+                                s.last_error = Some(stuck_msg.clone());
+                                s.error_kind = Some("stuck_loop".into());
+                                s.stuck_loop = Some(true);
+                            });
+                            on_event(WingmanStreamEvent::StatusTick {
+                                flow_id: flow_id.clone(),
+                                state: stuck_tick,
+                            });
+                            break;
                         }
                         messages.push(ProviderMessage::Tool {
                             tool_call_id: tc.id,
                             name: tc.name,
                             content: json!({
                                 "ok": resp.ok,
+                                "exec_ms": resp_exec_ms,
+                                "capture_ms": resp.capture_ms,
+                                "settle_ms": resp.settle_ms,
+                                "frame_reused": resp_reused,
+                                "error_kind": resp_error_kind,
                                 "summary": resp.summary,
                             })
                             .to_string(),
@@ -1437,11 +1937,47 @@ Reply in 1-2 short natural sentences. If the user asks where something is on scr
                         });
                     }
                     Err(err_msg) => {
+                        let kind = classify_wingman_error_message(&err_msg);
+                        if kind == "cancelled" || cancel.is_cancelled() {
+                            break;
+                        }
+                        let err_tick = self.update_task_state(|s| {
+                            s.exec_ms = Some(exec_elapsed);
+                            s.error_kind = Some(kind.to_string());
+                            s.last_error = Some(err_msg.clone());
+                        });
+                        on_event(WingmanStreamEvent::StatusTick {
+                            flow_id: flow_id.clone(),
+                            state: err_tick,
+                        });
+                        if let Some(stuck_msg) =
+                            loop_guard.record(&tc.name, action_sig, false, None, false)
+                        {
+                            stuck_loop_tripped = true;
+                            if !final_reply.is_empty() && !final_reply.ends_with(' ') {
+                                final_reply.push(' ');
+                            }
+                            final_reply.push_str(&stuck_msg);
+                            let stuck_tick = self.update_task_state(|s| {
+                                s.phase = WingmanTaskPhase::Paused;
+                                s.current_step_label = stuck_msg.clone();
+                                s.last_error = Some(stuck_msg.clone());
+                                s.error_kind = Some("stuck_loop".into());
+                                s.stuck_loop = Some(true);
+                            });
+                            on_event(WingmanStreamEvent::StatusTick {
+                                flow_id: flow_id.clone(),
+                                state: stuck_tick,
+                            });
+                            break;
+                        }
                         messages.push(ProviderMessage::Tool {
                             tool_call_id: tc.id,
                             name: tc.name,
                             content: json!({
                                 "ok": false,
+                                "error_kind": kind,
+                                "exec_ms": exec_elapsed,
                                 "note": err_msg,
                             })
                             .to_string(),
@@ -1451,7 +1987,7 @@ Reply in 1-2 short natural sentences. If the user asks where something is on scr
                 }
             }
 
-            if cancel.is_cancelled() {
+            if cancel.is_cancelled() || stuck_loop_tripped {
                 break;
             }
             if steered_mid_batch {
@@ -1466,21 +2002,31 @@ Reply in 1-2 short natural sentences. If the user asks where something is on scr
             }
 
             if allow_vision && let Some(fresh_b64) = latest_post_frame {
-                // Keep only the newest post-action frame in context so multi-step loops stay tiny & fast.
-                strip_all_images(&mut messages);
-                let note = match latest_post_summary {
-                    Some(sum) => format!("[Updated Mac Screen After Action]\n{sum}"),
-                    None => "[Updated Mac Screen After Action]".to_string(),
-                };
-                messages.push(ProviderMessage::UserMultimodal {
-                    content: note,
-                    images: vec![ProviderImageInput {
-                        media_type: "image/jpeg".into(),
-                        base64_data: fresh_b64,
-                        detail: Some("auto".into()),
-                    }],
-                    put_text_last: false,
-                });
+                if latest_frame_reused && has_image_in_context {
+                    // Frame unchanged — keep the existing image in context without duplicating payloads.
+                    if let Some(sum) = latest_post_summary {
+                        messages.push(ProviderMessage::User {
+                            content: format!("[Screen Unchanged After Action]\n{sum}"),
+                        });
+                    }
+                } else {
+                    // Keep only the newest post-action frame in context so multi-step loops stay tiny & fast.
+                    strip_all_images(&mut messages);
+                    let note = match latest_post_summary {
+                        Some(sum) => format!("[Updated Mac Screen After Action]\n{sum}"),
+                        None => "[Updated Mac Screen After Action]".to_string(),
+                    };
+                    messages.push(ProviderMessage::UserMultimodal {
+                        content: note,
+                        images: vec![ProviderImageInput {
+                            media_type: "image/jpeg".into(),
+                            base64_data: fresh_b64,
+                            detail: Some("auto".into()),
+                        }],
+                        put_text_last: false,
+                    });
+                    has_image_in_context = true;
+                }
             } else if let Some(sum) = latest_post_summary {
                 messages.push(ProviderMessage::User {
                     content: format!("[Updated Mac Screen After Action]\n{sum}"),
@@ -1532,23 +2078,25 @@ Reply in 1-2 short natural sentences. If the user asks where something is on scr
         }
 
         let final_tick = self.update_task_state(|s| {
-            s.phase = if was_cancelled {
-                WingmanTaskPhase::Idle
+            if stuck_loop_tripped {
+                s.phase = WingmanTaskPhase::Paused;
+                s.stuck_loop = Some(true);
+                s.error_kind = Some("stuck_loop".into());
+            } else if was_cancelled {
+                s.phase = WingmanTaskPhase::Idle;
+                s.current_step_label = "Stopped".into();
+                s.error_kind = Some("cancelled".into());
             } else {
-                WingmanTaskPhase::Listening
-            };
-            s.current_step_label = if was_cancelled {
-                "Stopped".into()
-            } else {
-                "Done".into()
-            };
+                s.phase = WingmanTaskPhase::Listening;
+                s.current_step_label = "Done".into();
+            }
         });
         on_event(WingmanStreamEvent::StatusTick {
             flow_id: flow_id.clone(),
             state: final_tick,
         });
 
-        if !was_cancelled {
+        if !was_cancelled && !stuck_loop_tripped {
             crate::memory::spawn_background_distill(
                 crate::memory::UserMemoryStore::open_default(),
                 prompt,
@@ -1568,28 +2116,34 @@ Reply in 1-2 short natural sentences. If the user asks where something is on scr
     fn finish_turn_cleanup(
         &self,
         flow_id: &str,
-        token: &CancellationToken,
+        turn_seq: u64,
         error_msg: Option<String>,
+        error_kind: Option<String>,
     ) {
-        let mut guard = self.inner.lock().expect("wingman flow mutex");
-        if guard.flow_id == flow_id
-            && guard
-                .active_cancel
-                .as_ref()
-                .is_some_and(|c| c.is_cancelled() == token.is_cancelled())
-        {
-            guard.active_cancel = None;
-            guard.in_flight = None;
-            guard.steer_tx = None;
-            guard.pause_flag.store(false, Ordering::SeqCst);
-            guard.pause_notify.notify_waiters();
+        let owns_turn = {
+            let mut guard = self.inner.lock().expect("wingman flow mutex");
+            let owns = guard.flow_id == flow_id
+                && guard
+                    .in_flight
+                    .as_ref()
+                    .is_some_and(|f| f.turn_seq == turn_seq);
+            if owns {
+                guard.active_cancel = None;
+                guard.in_flight = None;
+                guard.steer_tx = None;
+                guard.pause_flag.store(false, Ordering::SeqCst);
+                guard.pause_notify.notify_waiters();
+            }
+            owns
+        };
+        if owns_turn {
+            self.update_task_state(|s| {
+                s.phase = WingmanTaskPhase::Idle;
+                s.last_error = error_msg;
+                s.error_kind = error_kind;
+                s.current_step_label = "Idle".into();
+            });
         }
-        drop(guard);
-        self.update_task_state(|s| {
-            s.phase = WingmanTaskPhase::Idle;
-            s.last_error = error_msg;
-            s.current_step_label = "Idle".into();
-        });
     }
 }
 
@@ -1976,7 +2530,14 @@ pub fn wingman_tool_specs() -> Vec<ProviderToolSpec> {
     .collect()
 }
 
-async fn execute_wingman_tool(name: &str, args: &Value) -> Result<WingmanActionResponse, String> {
+async fn execute_wingman_tool(
+    name: &str,
+    args: &Value,
+    cancel: &CancellationToken,
+) -> Result<WingmanActionResponse, String> {
+    if cancel.is_cancelled() {
+        return Err("Cancelled".into());
+    }
     if crate::memory::is_memory_tool(name) {
         let store = crate::memory::UserMemoryStore::open_default();
         let outcome = crate::memory::execute_memory_tool(&store, name, args)?;
@@ -1992,11 +2553,17 @@ async fn execute_wingman_tool(name: &str, args: &Value) -> Result<WingmanActionR
     }
     if name == "wait" {
         let ms = args["ms"].as_u64().unwrap_or(200).clamp(50, 3000);
-        tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+        let wait_started = std::time::Instant::now();
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err("Cancelled".into()),
+            _ = tokio::time::sleep(std::time::Duration::from_millis(ms)) => {}
+        }
         if args["skip_capture"].as_bool() == Some(true) {
             return Ok(WingmanActionResponse {
                 ok: true,
                 summary: format!("Waited {ms}ms"),
+                exec_ms: Some(wait_started.elapsed().as_millis() as u64),
                 ..Default::default()
             });
         }
@@ -2085,7 +2652,7 @@ fn execute_headless_fallback(req: WingmanActionRequest) -> Result<WingmanActionR
                 ..Default::default()
             })
         }
-        "click" => {
+        "click" | "double_click" => {
             let (x, y) = (
                 req.x.ok_or("Missing x coordinate")?,
                 req.y.ok_or("Missing y coordinate")?,
@@ -2095,14 +2662,22 @@ fn execute_headless_fallback(req: WingmanActionRequest) -> Result<WingmanActionR
                 .clone()
                 .or_else(|| macos_native::frontmost_app().map(|f| f.name))
                 .unwrap_or_else(|| "Finder".into());
+            let clicks = if req.action == "double_click" {
+                2
+            } else {
+                req.clicks.unwrap_or(1).clamp(1, 2) as i32
+            };
             if let Some(win) = macos_native::find_window(&app_query, false, None) {
                 let btn = i32::from(req.button.as_deref() == Some("right"));
-                let clicks = req.clicks.unwrap_or(1).clamp(1, 2) as i32;
                 let _ = macos_native::click(win.pid, win.window_id, x, y, clicks, btn, 0, true);
             }
             Ok(WingmanActionResponse {
                 ok: true,
-                summary: format!("Clicked in {app_query}"),
+                summary: if clicks == 2 {
+                    format!("Double-clicked in {app_query}")
+                } else {
+                    format!("Clicked in {app_query}")
+                },
                 app_used: Some(app_query),
                 ..Default::default()
             })
@@ -2132,8 +2707,12 @@ fn execute_headless_fallback(req: WingmanActionRequest) -> Result<WingmanActionR
                 ..Default::default()
             })
         }
-        "press_key" => {
-            let key = req.key.as_deref().ok_or("Missing key")?;
+        "hotkey" | "press_key" => {
+            let key = req
+                .keys
+                .as_deref()
+                .or(req.key.as_deref())
+                .ok_or("Missing key")?;
             let app_query = req
                 .app
                 .clone()
@@ -2165,6 +2744,19 @@ fn execute_headless_fallback(req: WingmanActionRequest) -> Result<WingmanActionR
                 ..Default::default()
             })
         }
+        "wait" => {
+            let ms = req.ms.unwrap_or(200).clamp(50, 3000);
+            Ok(WingmanActionResponse {
+                ok: true,
+                summary: format!("Waited {ms}ms"),
+                ..Default::default()
+            })
+        }
+        "zoom_inspect" => Ok(WingmanActionResponse {
+            ok: true,
+            summary: "Zoom inspect unavailable in headless mode".into(),
+            ..Default::default()
+        }),
         "scroll" => {
             let dir = req.direction.as_deref().unwrap_or("down");
             let app_query = req
@@ -2263,6 +2855,22 @@ mod tests {
         calls: Mutex<Vec<WingmanActionRequest>>,
     }
 
+    static TEST_HOST_BRIDGE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    struct TestHostBridgeGuard(#[allow(dead_code)] tokio::sync::MutexGuard<'static, ()>);
+
+    impl Drop for TestHostBridgeGuard {
+        fn drop(&mut self) {
+            register_host_wingman_bridge(None);
+        }
+    }
+
+    async fn install_test_host_bridge(bridge: Arc<dyn HostWingmanBridge>) -> TestHostBridgeGuard {
+        let guard = TEST_HOST_BRIDGE_LOCK.lock().await;
+        register_host_wingman_bridge(Some(bridge));
+        TestHostBridgeGuard(guard)
+    }
+
     impl HostWingmanBridge for MockHostBridge {
         fn execute<'a>(
             &'a self,
@@ -2280,6 +2888,7 @@ mod tests {
                         "Display logical size: 1710x1112\n- Gemini @(500, 800)".into(),
                     ),
                     anchor_rect: None,
+                    ..Default::default()
                 })
             })
         }
@@ -2360,7 +2969,7 @@ mod tests {
         let bridge = Arc::new(MockHostBridge {
             calls: Mutex::new(Vec::new()),
         });
-        register_host_wingman_bridge(Some(bridge.clone()));
+        let _bridge_guard = install_test_host_bridge(bridge.clone()).await;
 
         let engine = WingmanFlowEngine::new();
         let flow = engine.start_new_flow(Some("flow-action"));
@@ -2411,7 +3020,7 @@ mod tests {
             .await
             .unwrap();
 
-        register_host_wingman_bridge(None);
+        drop(_bridge_guard);
 
         let recorded_calls = bridge.calls.lock().unwrap();
         assert_eq!(recorded_calls.len(), 1);
@@ -2478,7 +3087,7 @@ mod tests {
         let bridge = Arc::new(MockHostBridge {
             calls: Mutex::new(Vec::new()),
         });
-        register_host_wingman_bridge(Some(bridge));
+        let _bridge_guard = install_test_host_bridge(bridge).await;
 
         let flow = engine.start_new_flow(Some("flow-redirect"));
         let provider_1 = Arc::new(CancellingAfterFirstStepProvider {
@@ -2502,7 +3111,7 @@ mod tests {
             .await
             .unwrap();
 
-        register_host_wingman_bridge(None);
+        drop(_bridge_guard);
 
         // Interrupted turn must still be recorded in the same flow's exchanges.
         assert_eq!(engine.exchange_count(), 1);
@@ -2696,7 +3305,7 @@ mod tests {
         let bridge = Arc::new(MockHostBridge {
             calls: Mutex::new(Vec::new()),
         });
-        register_host_wingman_bridge(Some(bridge));
+        let _bridge_guard = install_test_host_bridge(bridge).await;
 
         let flow = engine.start_new_flow(Some("flow-steer-and-status"));
         let step1_entered = Arc::new(Notify::new());
@@ -2767,7 +3376,7 @@ mod tests {
         // Release step 1 so the worker drains UserSteer before committing step 2.
         allow_step2.notify_waiters();
         worker.await.unwrap().unwrap();
-        register_host_wingman_bridge(None);
+        drop(_bridge_guard);
 
         let reqs = provider.seen_requests.lock().unwrap();
         assert_eq!(
@@ -2898,7 +3507,7 @@ mod tests {
             flow_id: flow.clone(),
             calls: Mutex::new(Vec::new()),
         });
-        register_host_wingman_bridge(Some(bridge.clone()));
+        let _bridge_guard = install_test_host_bridge(bridge.clone()).await;
 
         let provider = Arc::new(ScriptedWingmanProvider::new(vec![
             (
@@ -2935,7 +3544,7 @@ mod tests {
             .await
             .unwrap();
 
-        register_host_wingman_bridge(None);
+        drop(_bridge_guard);
 
         let executed = bridge.calls.lock().unwrap();
         assert_eq!(executed.len(), 1);
@@ -2974,5 +3583,250 @@ mod tests {
         );
         assert!((cx - (-1920.0)).abs() < 0.01);
         assert!((cy - 960.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn error_classification_categorizes_permission_timeout_drift_cancel_and_transport() {
+        assert_eq!(
+            classify_wingman_error_message("Screen Recording permission denied"),
+            "permission_denied"
+        );
+        assert_eq!(
+            classify_wingman_error_message("Accessibility TCC check failed"),
+            "permission_denied"
+        );
+        assert_eq!(
+            classify_wingman_error_message("Request timed out after 5s"),
+            "timeout"
+        );
+        assert_eq!(
+            classify_wingman_error_message("Target changed. No action sent."),
+            "target_drift"
+        );
+        assert_eq!(
+            classify_wingman_error_message("ComputerUse stopped"),
+            "cancelled"
+        );
+        assert_eq!(
+            classify_wingman_error_message("Missing x coordinate"),
+            "invalid_input"
+        );
+        assert_eq!(
+            classify_wingman_error_message("Network connection reset"),
+            "transport"
+        );
+        assert_eq!(
+            classify_wingman_error_message("Paused — retry loop detected"),
+            "stuck_loop"
+        );
+        assert_eq!(
+            classify_provider_error(&ProviderError::Transport("connection timed out".into())),
+            "timeout"
+        );
+        assert_eq!(
+            classify_provider_error(&ProviderError::Transport("broken pipe".into())),
+            "transport"
+        );
+        assert_eq!(
+            classify_provider_error(&ProviderError::Cancelled),
+            "cancelled"
+        );
+        assert_eq!(
+            classify_provider_error(&ProviderError::Unconfigured),
+            "unconfigured"
+        );
+    }
+
+    #[test]
+    fn stuck_loop_breaker_pauses_on_identical_failures_and_unchanged_screen() {
+        let mut guard = LoopGuard::default();
+        let sig = canonical_action_sig("click", &json!({"x": 100.0, "y": 200.0}));
+        // Slight 2px jitter lands in the same 5pt bucket.
+        let jittered = canonical_action_sig("click", &json!({"x": 102.0, "y": 199.0}));
+        assert_eq!(sig, jittered);
+
+        assert!(
+            guard
+                .record("click", sig.clone(), false, None, false)
+                .is_none()
+        );
+        assert!(
+            guard
+                .record("click", sig.clone(), false, None, false)
+                .is_none()
+        );
+        let tripped = guard.record("click", sig.clone(), false, None, false);
+        assert!(
+            tripped
+                .as_deref()
+                .is_some_and(|m| m.contains("failed 3 times")),
+            "expected failure circuit breaker on 3rd identical failure"
+        );
+
+        // Unchanged-screen repeat breaker trips on 4th identical mutating action.
+        let mut screen_guard = LoopGuard::default();
+        let h = screen_fingerprint(Some("same screen"), Some("ZmFrZQ=="));
+        screen_guard.seed_screen(h);
+        for _ in 0..3 {
+            assert!(
+                screen_guard
+                    .record("click", sig.clone(), true, h, false)
+                    .is_none()
+            );
+        }
+        let unchanged_trip = screen_guard.record("click", sig.clone(), true, h, false);
+        assert!(
+            unchanged_trip
+                .as_deref()
+                .is_some_and(|m| m.contains("didn't change")),
+            "expected unchanged-screen circuit breaker on 4th repeat"
+        );
+
+        // Non-mutating wait calls never trip the unchanged-screen breaker.
+        let mut wait_guard = LoopGuard::default();
+        wait_guard.seed_screen(h);
+        for _ in 0..6 {
+            assert!(
+                wait_guard
+                    .record("wait", "wait:200".into(), true, h, true)
+                    .is_none()
+            );
+        }
+
+        // Batch canonicalization captures sub-actions cleanly.
+        let batch_sig = canonical_action_sig(
+            "batch_actions",
+            &json!({"actions":[{"action":"hotkey","keys":"CMD+L"},{"action":"wait","ms":100}]}),
+        );
+        assert!(batch_sig.starts_with("batch[hotkey(cmd+l)|"));
+        assert!(is_valid_batch_sub_action("hotkey"));
+        assert!(is_valid_batch_sub_action("double_click"));
+        assert!(!is_valid_batch_sub_action("shell_exec"));
+    }
+
+    #[test]
+    fn telemetry_fields_round_trip_backwards_compatibly() {
+        // Legacy payload without any new fields must still deserialize cleanly.
+        let legacy: WingmanActionResponse =
+            serde_json::from_value(json!({"ok": true, "summary": "Clicked"})).unwrap();
+        assert!(legacy.ok);
+        assert_eq!(legacy.capture_ms, None);
+        assert_eq!(legacy.exec_ms, None);
+        assert_eq!(legacy.settle_ms, None);
+        assert_eq!(legacy.frame_reused, None);
+        assert_eq!(legacy.batched_count, None);
+        assert_eq!(legacy.error_kind, None);
+
+        // Full payload preserves every additive metric.
+        let rich: WingmanActionResponse = serde_json::from_value(json!({
+            "ok": true,
+            "summary": "Clicked Chrome",
+            "capture_ms": 14,
+            "exec_ms": 38,
+            "settle_ms": 42,
+            "frame_reused": true,
+            "batched_count": 3,
+            "error_kind": null
+        }))
+        .unwrap();
+        assert_eq!(rich.capture_ms, Some(14));
+        assert_eq!(rich.exec_ms, Some(38));
+        assert_eq!(rich.settle_ms, Some(42));
+        assert_eq!(rich.frame_reused, Some(true));
+        assert_eq!(rich.batched_count, Some(3));
+
+        // WingmanTaskState omits unset optional telemetry fields for clean compact events.
+        let st_default = serde_json::to_value(WingmanTaskState::default()).unwrap();
+        assert!(st_default.get("capture_ms").is_none());
+        assert!(st_default.get("model_ms").is_none());
+        assert!(st_default.get("stuck_loop").is_none());
+    }
+
+    #[tokio::test]
+    async fn wait_tool_cancels_immediately_without_sleeping_full_duration() {
+        let cancel = CancellationToken::new();
+        let cancel_bg = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            cancel_bg.cancel();
+        });
+        let started = std::time::Instant::now();
+        let res =
+            execute_wingman_tool("wait", &json!({"ms": 3000, "skip_capture": true}), &cancel).await;
+        assert!(started.elapsed().as_millis() < 400);
+        assert_eq!(res.unwrap_err(), "Cancelled");
+    }
+
+    #[test]
+    fn headless_fallback_handles_hotkey_double_click_wait_and_zoom_inspect() {
+        let wait_resp = execute_headless_fallback(WingmanActionRequest {
+            action: "wait".into(),
+            ms: Some(120),
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(wait_resp.ok);
+        assert_eq!(wait_resp.summary, "Waited 120ms");
+
+        let zoom_resp = execute_headless_fallback(WingmanActionRequest {
+            action: "zoom_inspect".into(),
+            x: Some(100.0),
+            y: Some(200.0),
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(zoom_resp.ok);
+        assert!(zoom_resp.summary.contains("Zoom inspect"));
+
+        let missing_key = execute_headless_fallback(WingmanActionRequest {
+            action: "hotkey".into(),
+            ..Default::default()
+        });
+        assert!(missing_key.is_err(), "hotkey without key must return error");
+    }
+
+    struct TimeoutProvider;
+
+    #[async_trait]
+    impl ProviderAdapter for TimeoutProvider {
+        fn kind(&self) -> ProviderKind {
+            ProviderKind::OpenAiCompatible
+        }
+        fn model(&self) -> &str {
+            "timeout-test"
+        }
+        async fn stream_chat(
+            &self,
+            _req: ProviderChatRequest,
+            _tx: mpsc::Sender<StreamChunk>,
+            _cancel: CancellationToken,
+        ) -> Result<(), ProviderError> {
+            Err(ProviderError::Transport("request timed out".into()))
+        }
+    }
+
+    #[tokio::test]
+    async fn timeout_error_records_error_kind_and_model_ms_without_stale_cleanup_race() {
+        let engine = WingmanFlowEngine::new();
+        let flow = engine.start_new_flow(Some("flow-timeout"));
+        let res = engine
+            .run_turn(
+                Arc::new(TimeoutProvider),
+                None,
+                WingmanTurnInput {
+                    flow_id: flow,
+                    prompt: "click submit".into(),
+                    screen_jpeg_base64: None,
+                    screen_media_type: None,
+                    screen_summary: None,
+                },
+                |_| {},
+            )
+            .await;
+        assert!(res.is_err());
+        let st = engine.task_state_snapshot();
+        assert_eq!(st.phase, WingmanTaskPhase::Idle);
+        assert_eq!(st.error_kind.as_deref(), Some("timeout"));
+        assert!(st.model_ms.is_some());
     }
 }

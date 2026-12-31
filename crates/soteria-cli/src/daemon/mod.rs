@@ -2276,6 +2276,119 @@ async fn handle_request(
                 }),
             )
         }
+        "image_gen.get" => {
+            let store = soteria_runtime::ImageGenerationStore::open_default();
+            let snap = store.snapshot();
+            RpcResponse::ok(id, serde_json::to_value(snap).unwrap_or_else(|_| json!({})))
+        }
+        "image_gen.list_backends" => {
+            let store = soteria_runtime::ImageGenerationStore::open_default();
+            let snap = store.snapshot();
+            let summaries = store.list_backend_summaries();
+            RpcResponse::ok(
+                id,
+                json!({
+                    "active_backend_id": snap.active_backend_id,
+                    "backends": summaries,
+                }),
+            )
+        }
+        "image_gen.upsert" => {
+            let store = soteria_runtime::ImageGenerationStore::open_default();
+            let entry = soteria_runtime::ImageBackendConfig {
+                id: req.params["id"].as_str().unwrap_or("").to_string(),
+                name: req.params["name"].as_str().unwrap_or("").to_string(),
+                kind: soteria_runtime::ImageBackendKind::from_str_loose(
+                    req.params["kind"].as_str().unwrap_or("openai_compatible"),
+                ),
+                base_url: req.params["base_url"].as_str().unwrap_or("").to_string(),
+                model: req.params["model"].as_str().unwrap_or("").to_string(),
+                default_size: req.params["default_size"]
+                    .as_str()
+                    .unwrap_or("1024x1024")
+                    .to_string(),
+                default_ratio: req.params["default_ratio"]
+                    .as_str()
+                    .unwrap_or("1:1")
+                    .to_string(),
+                has_api_key: false,
+                quantize: req.params["quantize"].as_u64().map(|v| v as u8),
+                steps: req.params["steps"].as_u64().map(|v| v as u32),
+                local_status: None,
+                local_path: None,
+                local_progress: None,
+                local_progress_fraction: None,
+                local_error: None,
+            };
+            let api_key = req.params.get("api_key").and_then(Value::as_str);
+            let set_active = req.params["set_active"].as_bool().unwrap_or(false);
+            match store.upsert_backend(entry, api_key, set_active) {
+                Ok(snap) => {
+                    RpcResponse::ok(id, serde_json::to_value(snap).unwrap_or_else(|_| json!({})))
+                }
+                Err(e) => RpcResponse::err(id, ERR_INVALID_PARAMS, e),
+            }
+        }
+        "image_gen.check_local_runtime" => {
+            let status = soteria_runtime::check_local_runtime();
+            RpcResponse::ok(
+                id,
+                serde_json::to_value(status).unwrap_or_else(|_| json!({})),
+            )
+        }
+        "image_gen.pull_local_model" => {
+            let store = soteria_runtime::ImageGenerationStore::open_default();
+            let model = req.params["model"].as_str().unwrap_or("");
+            let quantize = req.params["quantize"].as_u64().map(|v| v as u8);
+            match soteria_runtime::start_local_model_pull(&store, model, quantize) {
+                Ok(snap) => {
+                    RpcResponse::ok(id, serde_json::to_value(snap).unwrap_or_else(|_| json!({})))
+                }
+                Err(e) => RpcResponse::err(id, ERR_INVALID_PARAMS, e),
+            }
+        }
+        "image_gen.cancel_local_model_pull" => {
+            let store = soteria_runtime::ImageGenerationStore::open_default();
+            let model = req.params["model"].as_str().unwrap_or("");
+            let quantize = req.params["quantize"].as_u64().map(|v| v as u8);
+            match soteria_runtime::cancel_local_model_pull(&store, model, quantize) {
+                Ok(snap) => {
+                    RpcResponse::ok(id, serde_json::to_value(snap).unwrap_or_else(|_| json!({})))
+                }
+                Err(e) => RpcResponse::err(id, ERR_INTERNAL, e),
+            }
+        }
+        "image_gen.delete_local_model" => {
+            let store = soteria_runtime::ImageGenerationStore::open_default();
+            let model = req.params["model"].as_str().unwrap_or("");
+            let quantize = req.params["quantize"].as_u64().map(|v| v as u8);
+            match soteria_runtime::delete_local_model(&store, model, quantize) {
+                Ok(snap) => {
+                    RpcResponse::ok(id, serde_json::to_value(snap).unwrap_or_else(|_| json!({})))
+                }
+                Err(e) => RpcResponse::err(id, ERR_INTERNAL, e),
+            }
+        }
+        "image_gen.set_active" => {
+            let store = soteria_runtime::ImageGenerationStore::open_default();
+            let target_id = req.params["id"].as_str().unwrap_or("");
+            match store.set_active(target_id) {
+                Ok(snap) => {
+                    RpcResponse::ok(id, serde_json::to_value(snap).unwrap_or_else(|_| json!({})))
+                }
+                Err(e) => RpcResponse::err(id, ERR_INVALID_PARAMS, e),
+            }
+        }
+        "image_gen.delete" => {
+            let store = soteria_runtime::ImageGenerationStore::open_default();
+            let target_id = req.params["id"].as_str().unwrap_or("");
+            match store.delete_backend(target_id) {
+                Ok(snap) => {
+                    RpcResponse::ok(id, serde_json::to_value(snap).unwrap_or_else(|_| json!({})))
+                }
+                Err(e) => RpcResponse::err(id, ERR_INTERNAL, e),
+            }
+        }
         "memory.get" => {
             let store = soteria_runtime::UserMemoryStore::open_default();
             let snap = store.snapshot();

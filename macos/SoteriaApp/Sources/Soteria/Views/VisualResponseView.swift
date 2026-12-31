@@ -2,86 +2,216 @@ import AppKit
 import Charts
 import SwiftUI
 
-struct MarkdownTranscriptView: View {
-    @EnvironmentObject var state: AppState
-    let markdown: String
-    let visualBlocks: [VisualBlock]
+private enum DisplaySegment: Identifiable {
+    case single(TranscriptSegment)
+    case controlGroup(id: String, controls: [ValidatedVisualBlock])
 
-    var body: some View {
-        let segments = TranscriptParser.parse(markdown: markdown, attachedBlocks: visualBlocks)
-        VStack(alignment: .leading, spacing: 12) {
-            ForEach(segments) { seg in
-                switch seg {
-                case .heading(_, let level, let text):
-                    inlineMarkdownText(text)
-                        .font(.system(size: level == 1 ? 17.5 : (level == 2 ? 15.5 : 14), weight: .semibold))
-                        .foregroundStyle(SoteriaTheme.textPrimary)
-                        .padding(.top, level <= 2 ? 8 : 4)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .textSelection(.enabled)
-
-                case .paragraph(_, let text):
-                    inlineMarkdownText(text)
-                        .font(.system(size: 14))
-                        .lineSpacing(5)
-                        .foregroundStyle(SoteriaTheme.textPrimary)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .textSelection(.enabled)
-
-                case .list(_, let ordered, let items):
-                    NestedMarkdownListView(ordered: ordered, items: items, depth: 0)
-
-                case .blockquote(_, let text):
-                    HStack(alignment: .top, spacing: 10) {
-                        RoundedRectangle(cornerRadius: 1.5, style: .continuous)
-                            .fill(SoteriaTheme.teal.opacity(0.65))
-                            .frame(width: 3)
-                        inlineMarkdownText(text)
-                            .font(.system(size: 13.5))
-                            .lineSpacing(4.5)
-                            .foregroundStyle(SoteriaTheme.textSecondary)
-                            .fixedSize(horizontal: false, vertical: true)
-                            .textSelection(.enabled)
-                    }
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 8)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(
-                        SoteriaTheme.well.opacity(0.7),
-                        in: RoundedRectangle(cornerRadius: SoteriaTheme.radiusRow, style: .continuous)
-                    )
-
-                case .divider:
-                    Rectangle()
-                        .fill(SoteriaTheme.subtleDivider)
-                        .frame(height: 1)
-                        .padding(.vertical, 4)
-
-                case .code(_, let language, let code):
-                    NativeCodeBlockCard(language: language, filename: nil, code: code, highlightLines: [])
-
-                case .table(_, let columns, let rows):
-                    NativeTableCard(title: nil, columns: columns, rows: rows)
-
-                case .visual(_, let valid):
-                    ValidatedVisualBlockView(block: valid)
-                        .environmentObject(state)
-
-                case .fallback(_, let err):
-                    VisualFallbackCard(error: err)
-                }
-            }
+    var id: String {
+        switch self {
+        case .single(let seg): return seg.id
+        case .controlGroup(let id, _): return id
         }
-        .frame(maxWidth: SoteriaTheme.readableProseWidth, alignment: .leading)
     }
 }
 
-// MARK: - Inline Markdown Styling (Tinted Inline Code + Clean Links)
+private func groupDisplaySegments(_ segments: [TranscriptSegment]) -> [DisplaySegment] {
+    var out: [DisplaySegment] = []
+    var pendingControls: [ValidatedVisualBlock] = []
+
+    func flushControls() {
+        guard !pendingControls.isEmpty else { return }
+        if pendingControls.count == 1 {
+            out.append(.single(.visual(id: pendingControls[0].id, block: pendingControls[0])))
+        } else {
+            out.append(.controlGroup(id: "ctrlgrp-\(pendingControls[0].id)", controls: pendingControls))
+        }
+        pendingControls.removeAll(keepingCapacity: true)
+    }
+
+    for seg in segments {
+        if case .visual(_, let blk) = seg, case .control = blk.kind {
+            pendingControls.append(blk)
+        } else {
+            flushControls()
+            out.append(.single(seg))
+        }
+    }
+    flushControls()
+    return out
+}
+
+struct MarkdownTranscriptView: View {
+    let markdown: String
+    let visualBlocks: [VisualBlock]
+    var cacheKey: String? = nil
+    var suppressedLocalImagePaths: Set<String> = []
+    var imageBackends: [ImageBackendItem] = []
+    var activeImageBackendID: String? = nil
+    var onOpenPreview: ((FullscreenImagePreviewItem) -> Void)? = nil
+    var onRegenerateWithBackend: ((ImageBackendItem) -> Void)? = nil
+    var onControlInteraction: ((String, String, Any, Int) -> Void)? = nil
+    var onInsertIntoComposer: ((String) -> Void)? = nil
+
+    var body: some View {
+        let parsed = TranscriptParseCache.shared.segments(
+            cacheKey: cacheKey,
+            markdown: markdown,
+            attachedBlocks: visualBlocks
+        )
+        let grouped = groupDisplaySegments(parsed)
+        VStack(alignment: .leading, spacing: 12) {
+            ForEach(grouped) { entry in
+                switch entry {
+                case .controlGroup(_, let controls):
+                    GroupedControlsCard(
+                        controls: controls,
+                        onControlInteraction: onControlInteraction,
+                        onInsertIntoComposer: onInsertIntoComposer
+                    )
+
+                case .single(let seg):
+                    renderSegment(seg)
+                }
+            }
+        }
+        .frame(maxWidth: SoteriaTheme.wideVisualWidth, alignment: .leading)
+    }
+
+    @ViewBuilder
+    private func renderSegment(_ seg: TranscriptSegment) -> some View {
+        switch seg {
+        case .heading(_, let level, let text):
+            inlineMarkdownText(text)
+                .font(.system(size: level == 1 ? 17.5 : (level == 2 ? 15.5 : 14), weight: .semibold))
+                .foregroundStyle(SoteriaTheme.textPrimary)
+                .padding(.top, level <= 2 ? 8 : 4)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: SoteriaTheme.readableProseWidth, alignment: .leading)
+                .textSelection(.enabled)
+
+        case .paragraph(_, let text):
+            inlineMarkdownText(text)
+                .font(.system(size: 14))
+                .lineSpacing(5)
+                .foregroundStyle(SoteriaTheme.textPrimary)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: SoteriaTheme.readableProseWidth, alignment: .leading)
+                .textSelection(.enabled)
+
+        case .mathBlock(_, let latex):
+            MathBlockCardView(latex: latex)
+                .frame(maxWidth: SoteriaTheme.readableProseWidth, alignment: .leading)
+
+        case .images(_, let items):
+            let visible = items.filter { item in
+                item.isRemoteHTTPS || !suppressedLocalImagePaths.contains(item.url)
+            }
+            if !visible.isEmpty {
+                MarkdownImageGalleryView(
+                    items: visible,
+                    imageBackends: imageBackends,
+                    activeImageBackendID: activeImageBackendID,
+                    onOpenPreview: onOpenPreview,
+                    onRegenerateWithBackend: onRegenerateWithBackend
+                )
+            }
+
+        case .list(_, let ordered, let items):
+            NestedMarkdownListView(ordered: ordered, items: items, depth: 0)
+                .frame(maxWidth: SoteriaTheme.readableProseWidth, alignment: .leading)
+
+        case .blockquote(_, let text):
+            HStack(alignment: .top, spacing: 10) {
+                RoundedRectangle(cornerRadius: 1.5, style: .continuous)
+                    .fill(SoteriaTheme.teal.opacity(0.65))
+                    .frame(width: 3)
+                inlineMarkdownText(text)
+                    .font(.system(size: 13.5))
+                    .lineSpacing(4.5)
+                    .foregroundStyle(SoteriaTheme.textSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .textSelection(.enabled)
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+            .frame(maxWidth: SoteriaTheme.readableProseWidth, alignment: .leading)
+            .background(
+                SoteriaTheme.well.opacity(0.7),
+                in: RoundedRectangle(cornerRadius: SoteriaTheme.radiusRow, style: .continuous)
+            )
+
+        case .divider:
+            Rectangle()
+                .fill(SoteriaTheme.subtleDivider)
+                .frame(height: 1)
+                .padding(.vertical, 4)
+
+        case .code(_, let language, let code):
+            NativeCodeBlockCard(language: language, filename: nil, code: code, highlightLines: [])
+
+        case .table(_, let columns, let rows):
+            NativeTableCard(title: nil, columns: columns, rows: rows)
+
+        case .visual(_, let valid):
+            ValidatedVisualBlockView(
+                block: valid,
+                onControlInteraction: onControlInteraction,
+                onInsertIntoComposer: onInsertIntoComposer
+            )
+
+        case .visualLoading:
+            HStack(spacing: 8) {
+                ProgressView().controlSize(.small)
+                Text("Rendering visual…")
+                    .font(.system(size: 12.5))
+                    .foregroundStyle(SoteriaTheme.textSecondary)
+            }
+            .padding(12)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(
+                SoteriaTheme.well,
+                in: RoundedRectangle(cornerRadius: SoteriaTheme.radiusWell, style: .continuous)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: SoteriaTheme.radiusWell, style: .continuous)
+                    .strokeBorder(SoteriaTheme.hairlineBorder, lineWidth: 1)
+            )
+
+        case .fallback(_, let err):
+            VisualFallbackCard(error: err)
+        }
+    }
+}
+
+private struct MathBlockCardView: View {
+    let latex: String
+
+    var body: some View {
+        let formatted = MathTextFormatter.format(latex)
+        Text(formatted)
+            .font(.system(size: 15.5, design: .serif).italic())
+            .foregroundStyle(SoteriaTheme.textPrimary)
+            .multilineTextAlignment(.center)
+            .fixedSize(horizontal: false, vertical: true)
+            .textSelection(.enabled)
+            .padding(.horizontal, 18)
+            .padding(.vertical, 12)
+            .frame(maxWidth: .infinity, alignment: .center)
+            .background(
+                SoteriaTheme.well,
+                in: RoundedRectangle(cornerRadius: SoteriaTheme.radiusWell, style: .continuous)
+            )
+            .help(latex)
+    }
+}
+
+// MARK: - Inline Markdown Styling (Tinted Inline Code + Clean Links + Inline Math)
 
 func styledInlineMarkdown(_ raw: String) -> AttributedString {
+    let mathNormalized = MathTextFormatter.renderInlineMath(in: raw)
     let options = AttributedString.MarkdownParsingOptions(interpretedSyntax: .inlineOnlyPreservingWhitespace)
-    guard var attr = try? AttributedString(markdown: raw, options: options) else {
-        return AttributedString(raw)
+    guard var attr = try? AttributedString(markdown: mathNormalized, options: options) else {
+        return AttributedString(mathNormalized)
     }
     for run in attr.runs {
         if let intent = run.inlinePresentationIntent, intent.contains(.code) {
@@ -236,8 +366,9 @@ private enum CodeSyntaxHighlighter {
 // MARK: - Native Structured Visual Component Registry
 
 private struct ValidatedVisualBlockView: View {
-    @EnvironmentObject var state: AppState
     let block: ValidatedVisualBlock
+    var onControlInteraction: ((String, String, Any, Int) -> Void)? = nil
+    var onInsertIntoComposer: ((String) -> Void)? = nil
 
     var body: some View {
         switch block.kind {
@@ -265,9 +396,11 @@ private struct ValidatedVisualBlockView: View {
                 maxVal: maxV,
                 stepVal: stepV,
                 revision: rev,
-                accessibilityHintText: block.accessibilitySummary
+                accessibilityHintText: block.accessibilitySummary,
+                showInlineSubmitButton: true,
+                onControlInteraction: onControlInteraction,
+                onInsertIntoComposer: onInsertIntoComposer
             )
-            .environmentObject(state)
         case .diagram(let title, let direction, let nodes, let edges):
             NativeDiagramCard(title: title, direction: direction, nodes: nodes, edges: edges)
         }
@@ -319,7 +452,7 @@ private struct NativeCodeBlockCard: View {
 
             Rectangle().fill(SoteriaTheme.subtleDivider).frame(height: 1)
 
-            ScrollView(.horizontal, showsIndicators: false) {
+            HorizontalPassThroughScrollView(showsIndicators: false) {
                 VStack(alignment: .leading, spacing: 1) {
                     ForEach(Array(lines.enumerated()), id: \.offset) { idx, line in
                         let lineNo = idx + 1
@@ -348,10 +481,6 @@ private struct NativeCodeBlockCard: View {
             SoteriaTheme.well,
             in: RoundedRectangle(cornerRadius: SoteriaTheme.radiusWell, style: .continuous)
         )
-        .overlay(
-            RoundedRectangle(cornerRadius: SoteriaTheme.radiusWell, style: .continuous)
-                .strokeBorder(SoteriaTheme.hairlineBorder, lineWidth: 1)
-        )
     }
 }
 
@@ -372,16 +501,17 @@ private struct NativeTableCard: View {
     private func tableRows(horizontalScroll: Bool) -> some View {
         VStack(alignment: .leading, spacing: 0) {
             // Header row
-            HStack(alignment: .top, spacing: 18) {
+            HStack(alignment: .top, spacing: 14) {
                 ForEach(columns) { col in
                     let compact = isCompactColumn(col)
                     Text(col.label)
                         .font(.system(size: 12, weight: .semibold))
                         .foregroundStyle(SoteriaTheme.textSecondary)
                         .multilineTextAlignment(textAlignment(col.align))
+                        .fixedSize(horizontal: false, vertical: true)
                         .frame(
-                            minWidth: horizontalScroll ? (compact ? 110 : 220) : (compact ? 90 : nil),
-                            maxWidth: horizontalScroll ? (compact ? 160 : 300) : (compact ? 160 : .infinity),
+                            minWidth: horizontalScroll ? (compact ? 96 : 190) : (compact ? 56 : 0),
+                            maxWidth: horizontalScroll ? (compact ? 160 : 280) : .infinity,
                             alignment: swiftAlignment(col.align)
                         )
                 }
@@ -396,7 +526,7 @@ private struct NativeTableCard: View {
 
             // Data rows — HStack(alignment: .top) inside VStack always measures wrapped multi-line height accurately.
             ForEach(Array(rows.enumerated()), id: \.offset) { rIdx, row in
-                HStack(alignment: .top, spacing: 18) {
+                HStack(alignment: .top, spacing: 14) {
                     ForEach(columns) { col in
                         let compact = isCompactColumn(col)
                         let cell = col.index < row.count ? row[col.index] : ""
@@ -405,9 +535,10 @@ private struct NativeTableCard: View {
                             .lineSpacing(2.5)
                             .foregroundStyle(SoteriaTheme.textPrimary)
                             .multilineTextAlignment(textAlignment(col.align))
+                            .fixedSize(horizontal: false, vertical: true)
                             .frame(
-                                minWidth: horizontalScroll ? (compact ? 110 : 220) : (compact ? 90 : nil),
-                                maxWidth: horizontalScroll ? (compact ? 160 : 300) : (compact ? 160 : .infinity),
+                                minWidth: horizontalScroll ? (compact ? 96 : 190) : (compact ? 56 : 0),
+                                maxWidth: horizontalScroll ? (compact ? 160 : 280) : .infinity,
                                 alignment: swiftAlignment(col.align)
                             )
                             .textSelection(.enabled)
@@ -437,7 +568,7 @@ private struct NativeTableCard: View {
 
             Group {
                 if columns.count > 4 {
-                    ScrollView(.horizontal, showsIndicators: true) {
+                    HorizontalPassThroughScrollView(showsIndicators: true) {
                         tableRows(horizontalScroll: true)
                     }
                 } else {
@@ -449,10 +580,6 @@ private struct NativeTableCard: View {
                 in: RoundedRectangle(cornerRadius: SoteriaTheme.radiusWell, style: .continuous)
             )
             .clipShape(RoundedRectangle(cornerRadius: SoteriaTheme.radiusWell, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: SoteriaTheme.radiusWell, style: .continuous)
-                    .strokeBorder(SoteriaTheme.hairlineBorder, lineWidth: 1)
-            )
         }
     }
 
@@ -484,28 +611,28 @@ private struct MetricCardsView: View {
                     .font(.system(size: 13.5, weight: .semibold))
                     .foregroundStyle(SoteriaTheme.textPrimary)
             }
-            LazyVGrid(columns: [GridItem(.adaptive(minimum: 145, maximum: 220), spacing: 10)], spacing: 10) {
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: 185, maximum: 260), spacing: 12)], spacing: 12) {
                 ForEach(items) { item in
-                    VStack(alignment: .leading, spacing: 4) {
+                    VStack(alignment: .leading, spacing: 5) {
                         Text(item.label.uppercased())
                             .font(.system(size: 10.5, weight: .semibold))
                             .tracking(0.3)
                             .foregroundStyle(SoteriaTheme.textTertiary)
                             .lineLimit(1)
-                        HStack(alignment: .firstTextBaseline, spacing: 6) {
-                            Text(item.value)
-                                .font(.system(size: 20, weight: .semibold, design: .rounded))
-                                .monospacedDigit()
-                                .foregroundStyle(SoteriaTheme.textPrimary)
+                        Text(item.value)
+                            .font(.system(size: 21, weight: .semibold, design: .rounded))
+                            .monospacedDigit()
+                            .foregroundStyle(SoteriaTheme.textPrimary)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.75)
+                        if let delta = item.delta, !delta.isEmpty {
+                            Text(delta)
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundStyle(toneInk(item.tone))
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 2)
+                                .background(toneBg(item.tone), in: Capsule())
                                 .lineLimit(1)
-                            if let delta = item.delta, !delta.isEmpty {
-                                Text(delta)
-                                    .font(.system(size: 11, weight: .semibold))
-                                    .foregroundStyle(toneInk(item.tone))
-                                    .padding(.horizontal, 6)
-                                    .padding(.vertical, 2)
-                                    .background(toneBg(item.tone), in: Capsule())
-                            }
                         }
                         if let cap = item.caption, !cap.isEmpty {
                             Text(cap)
@@ -519,10 +646,6 @@ private struct MetricCardsView: View {
                     .background(
                         SoteriaTheme.cardSurface,
                         in: RoundedRectangle(cornerRadius: SoteriaTheme.radiusWell, style: .continuous)
-                    )
-                    .overlay(
-                        RoundedRectangle(cornerRadius: SoteriaTheme.radiusWell, style: .continuous)
-                            .strokeBorder(SoteriaTheme.hairlineBorder, lineWidth: 1)
                     )
                     .accessibilityElement(children: .combine)
                     .accessibilityLabel("\(item.label): \(item.value)")
@@ -558,30 +681,191 @@ private struct NativeChartCard: View {
     let yLabel: String?
     let summary: String
 
-    private let palette: [Color] = [
-        SoteriaTheme.teal,
-        SoteriaTheme.cobalt,
-        SoteriaTheme.amber,
-        SoteriaTheme.vermilion,
-        SoteriaTheme.success,
-    ]
+    @State private var hoveredLabel: String?
 
-    var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                if let title, !title.isEmpty {
-                    Text(title)
-                        .font(.system(size: 13.5, weight: .semibold))
+    private var palette: [Color] {
+        [
+            SoteriaTheme.accent,
+            SoteriaTheme.secondarySeries,
+            SoteriaTheme.warning,
+            SoteriaTheme.danger,
+            SoteriaTheme.success,
+            SoteriaTheme.syntaxType,
+            SoteriaTheme.textTertiary,
+        ]
+    }
+
+    private var hoveredPoints: [ChartPointData] {
+        guard let hoveredLabel else { return [] }
+        return points.filter { $0.xLabel == hoveredLabel }
+    }
+
+    private var isRadial: Bool { chartType == "donut" || chartType == "pie" }
+
+    @ViewBuilder
+    private var chartHeader: some View {
+        HStack(spacing: 8) {
+            if let title, !title.isEmpty {
+                Text(title)
+                    .font(.system(size: 13.5, weight: .semibold))
+                    .foregroundStyle(SoteriaTheme.textPrimary)
+            }
+            Spacer()
+            if !hoveredPoints.isEmpty {
+                HStack(spacing: 6) {
+                    Text(hoveredLabel ?? "")
+                        .font(.system(size: 11, weight: .semibold))
                         .foregroundStyle(SoteriaTheme.textPrimary)
+                    ForEach(hoveredPoints.prefix(3)) { pt in
+                        Text(series.count > 1 ? "\(pt.series): \(formatChartVal(pt.value))" : formatChartVal(pt.value))
+                            .font(.system(size: 11, design: .monospaced))
+                            .foregroundStyle(SoteriaTheme.teal)
+                    }
                 }
-                Spacer()
-                if let yLabel, !yLabel.isEmpty {
-                    Text(yLabel)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 3)
+                .background(SoteriaTheme.floating, in: Capsule())
+                .overlay(Capsule().strokeBorder(SoteriaTheme.hairlineBorder, lineWidth: 0.8))
+                .lineLimit(1)
+            } else if let yLabel, !yLabel.isEmpty {
+                Text(yLabel)
+                    .font(.system(size: 11))
+                    .foregroundStyle(SoteriaTheme.textTertiary)
+            }
+        }
+    }
+
+    private var legendLabels: [String] {
+        isRadial ? Array(Set(points.map(\.xLabel))).sorted() : series.map(\.label)
+    }
+
+    @ViewBuilder
+    private var chartLegendView: some View {
+        let labels = legendLabels
+        HStack(spacing: 12) {
+            ForEach(Array(labels.enumerated()), id: \.offset) { idx, lbl in
+                HStack(spacing: 5) {
+                    Circle()
+                        .fill(palette[idx % palette.count])
+                        .frame(width: 7, height: 7)
+                    Text(lbl)
                         .font(.system(size: 11))
+                        .foregroundStyle(SoteriaTheme.textSecondary)
+                        .lineLimit(1)
+                }
+            }
+        }
+    }
+
+    private var numericData: [NumericChartPoint]? {
+        isRadial ? nil : VisualChartHelpers.numericPoints(from: points)
+    }
+
+    private var isDenseSeries: Bool {
+        if let nd = numericData {
+            return Set(nd.map(\.xValue)).count > 15
+        }
+        return Set(points.map(\.xLabel)).count > 15
+    }
+
+    @ViewBuilder
+    private func chartHoverOverlay(proxy: ChartProxy) -> some View {
+        if !isRadial {
+            GeometryReader { geo in
+                Rectangle()
+                    .fill(Color.clear)
+                    .contentShape(Rectangle())
+                    .onContinuousHover { phase in
+                        switch phase {
+                        case .active(let loc):
+                            if let plotAnchor = proxy.plotFrame {
+                                let origin = geo[plotAnchor].origin
+                                let xPos = loc.x - origin.x
+                                if xPos >= 0 {
+                                    if let nd = numericData, let xVal: Double = proxy.value(atX: xPos) {
+                                        let nearest = nd.min(by: { abs($0.xValue - xVal) < abs($1.xValue - xVal) })
+                                        hoveredLabel = nearest?.xLabel
+                                        return
+                                    } else if let label: String = proxy.value(atX: xPos) {
+                                        hoveredLabel = label
+                                        return
+                                    }
+                                }
+                            }
+                            hoveredLabel = nil
+                        case .ended:
+                            hoveredLabel = nil
+                        }
+                    }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var chartPlotView: some View {
+        if let nd = numericData {
+            Chart(nd) { pt in
+                switch chartType {
+                case "line":
+                    LineMark(
+                        x: .value("X", pt.xValue),
+                        y: .value(pt.series, pt.value)
+                    )
+                    .foregroundStyle(by: .value("Series", pt.series))
+                    .lineStyle(StrokeStyle(lineWidth: 2, lineCap: .round, lineJoin: .round))
+                    .interpolationMethod(.catmullRom)
+                    if !isDenseSeries || hoveredLabel == pt.xLabel {
+                        PointMark(
+                            x: .value("X", pt.xValue),
+                            y: .value(pt.series, pt.value)
+                        )
+                        .foregroundStyle(by: .value("Series", pt.series))
+                        .symbolSize(hoveredLabel == pt.xLabel ? 46 : 26)
+                    }
+                case "area":
+                    AreaMark(
+                        x: .value("X", pt.xValue),
+                        y: .value(pt.series, pt.value)
+                    )
+                    .foregroundStyle(by: .value("Series", pt.series))
+                    .opacity(0.20)
+                    LineMark(
+                        x: .value("X", pt.xValue),
+                        y: .value(pt.series, pt.value)
+                    )
+                    .foregroundStyle(by: .value("Series", pt.series))
+                    .lineStyle(StrokeStyle(lineWidth: 2, lineCap: .round, lineJoin: .round))
+                default:
+                    BarMark(
+                        x: .value("X", pt.xValue),
+                        y: .value(pt.series, pt.value)
+                    )
+                    .cornerRadius(4)
+                    .foregroundStyle(by: .value("Series", pt.series))
+                }
+            }
+            .chartForegroundStyleScale(range: palette)
+            .chartXAxis {
+                AxisMarks(values: .automatic(desiredCount: 6)) { _ in
+                    AxisValueLabel()
+                        .font(.system(size: 10.5, design: .monospaced))
                         .foregroundStyle(SoteriaTheme.textTertiary)
                 }
             }
-
+            .chartYAxis {
+                AxisMarks(values: .automatic(desiredCount: 5)) { _ in
+                    AxisGridLine(stroke: StrokeStyle(lineWidth: 0.5))
+                        .foregroundStyle(SoteriaTheme.subtleDivider)
+                    AxisValueLabel()
+                        .font(.system(size: 10.5, design: .monospaced))
+                        .foregroundStyle(SoteriaTheme.textTertiary)
+                }
+            }
+            .chartLegend(.hidden)
+            .chartOverlay { proxy in
+                chartHoverOverlay(proxy: proxy)
+            }
+        } else {
             Chart(points) { pt in
                 switch chartType {
                 case "line":
@@ -590,19 +874,23 @@ private struct NativeChartCard: View {
                         y: .value(pt.series, pt.value)
                     )
                     .foregroundStyle(by: .value("Series", pt.series))
+                    .lineStyle(StrokeStyle(lineWidth: 2, lineCap: .round, lineJoin: .round))
                     .interpolationMethod(.catmullRom)
-                    PointMark(
-                        x: .value("Category", pt.xLabel),
-                        y: .value(pt.series, pt.value)
-                    )
-                    .foregroundStyle(by: .value("Series", pt.series))
+                    if !isDenseSeries || hoveredLabel == pt.xLabel {
+                        PointMark(
+                            x: .value("Category", pt.xLabel),
+                            y: .value(pt.series, pt.value)
+                        )
+                        .foregroundStyle(by: .value("Series", pt.series))
+                        .symbolSize(hoveredLabel == pt.xLabel ? 46 : 26)
+                    }
                 case "area":
                     AreaMark(
                         x: .value("Category", pt.xLabel),
                         y: .value(pt.series, pt.value)
                     )
                     .foregroundStyle(by: .value("Series", pt.series))
-                    .opacity(0.22)
+                    .opacity(0.20)
                     LineMark(
                         x: .value("Category", pt.xLabel),
                         y: .value(pt.series, pt.value)
@@ -626,19 +914,54 @@ private struct NativeChartCard: View {
                 }
             }
             .chartForegroundStyleScale(range: palette)
-            .chartLegend(series.count > 1 || chartType == "donut" || chartType == "pie" ? .visible : .hidden)
-            .frame(height: 196)
-            .accessibilityLabel(summary)
+            .chartXAxis {
+                AxisMarks(values: .automatic(desiredCount: 6)) { _ in
+                    AxisValueLabel()
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(SoteriaTheme.textTertiary)
+                }
+            }
+            .chartYAxis {
+                AxisMarks(values: .automatic(desiredCount: 5)) { _ in
+                    AxisGridLine(stroke: StrokeStyle(lineWidth: 0.5))
+                        .foregroundStyle(SoteriaTheme.subtleDivider)
+                    AxisValueLabel()
+                        .font(.system(size: 10.5, design: .monospaced))
+                        .foregroundStyle(SoteriaTheme.textTertiary)
+                }
+            }
+            .chartLegend(.hidden)
+            .chartOverlay { proxy in
+                chartHoverOverlay(proxy: proxy)
+            }
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            chartHeader
+
+            chartPlotView
+                .frame(height: 214)
+                .accessibilityLabel(summary)
+
+            if series.count > 1 || isRadial {
+                chartLegendView
+                    .padding(.top, 2)
+            }
         }
         .padding(14)
         .background(
             SoteriaTheme.cardSurface,
             in: RoundedRectangle(cornerRadius: SoteriaTheme.radiusWell, style: .continuous)
         )
-        .overlay(
-            RoundedRectangle(cornerRadius: SoteriaTheme.radiusWell, style: .continuous)
-                .strokeBorder(SoteriaTheme.hairlineBorder, lineWidth: 1)
-        )
+    }
+
+    private func formatChartVal(_ val: Double) -> String {
+        if val.rounded() == val && abs(val) < 1_000_000 {
+            return String(format: "%.0f", val)
+        }
+        return String(format: "%.1f", val)
     }
 }
 
@@ -760,18 +1083,64 @@ private struct ProgressCardView: View {
             SoteriaTheme.cardSurface,
             in: RoundedRectangle(cornerRadius: SoteriaTheme.radiusWell, style: .continuous)
         )
-        .overlay(
-            RoundedRectangle(cornerRadius: SoteriaTheme.radiusWell, style: .continuous)
-                .strokeBorder(SoteriaTheme.hairlineBorder, lineWidth: 1)
-        )
         .accessibilityElement(children: .combine)
         .accessibilityLabel("\(label), \(status)")
         .accessibilityValue(value.map { "\(Int(($0 * 100).rounded())) percent" } ?? "")
     }
 }
 
+private struct GroupedControlsCard: View {
+    let controls: [ValidatedVisualBlock]
+    var onControlInteraction: ((String, String, Any, Int) -> Void)? = nil
+    var onInsertIntoComposer: ((String) -> Void)? = nil
+
+    private var hasButtonSibling: Bool {
+        controls.contains { block in
+            if case .control(let ctrlType, _, _, _, _, _, _, _, _) = block.kind {
+                return ctrlType == "button"
+            }
+            return false
+        }
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            ForEach(Array(controls.enumerated()), id: \.element.id) { idx, block in
+                if idx > 0 {
+                    Rectangle()
+                        .fill(SoteriaTheme.subtleDivider)
+                        .frame(height: 1)
+                        .padding(.horizontal, 12)
+                }
+                if case .control(let ctrlType, let label, let action, let payloadValue, let options, let minV, let maxV, let stepV, let rev) = block.kind {
+                    InteractiveControlCard(
+                        blockID: block.id,
+                        controlType: ctrlType,
+                        label: label,
+                        action: action,
+                        payloadValue: payloadValue,
+                        options: options,
+                        minVal: minV,
+                        maxVal: maxV,
+                        stepVal: stepV,
+                        revision: rev,
+                        accessibilityHintText: block.accessibilitySummary,
+                        embeddedInGroup: true,
+                        showInlineSubmitButton: !hasButtonSibling,
+                        onControlInteraction: onControlInteraction,
+                        onInsertIntoComposer: onInsertIntoComposer
+                    )
+                }
+            }
+        }
+        .background(
+            SoteriaTheme.cardSurface,
+            in: RoundedRectangle(cornerRadius: SoteriaTheme.radiusWell, style: .continuous)
+        )
+    }
+}
+
 private struct InteractiveControlCard: View {
-    @EnvironmentObject var state: AppState
     let blockID: String
     let controlType: String
     let label: String
@@ -783,8 +1152,12 @@ private struct InteractiveControlCard: View {
     let stepVal: Double
     let revision: Int
     let accessibilityHintText: String?
+    var embeddedInGroup: Bool = false
+    var showInlineSubmitButton: Bool = true
+    var onControlInteraction: ((String, String, Any, Int) -> Void)? = nil
+    var onInsertIntoComposer: ((String) -> Void)? = nil
 
-    @State private var selectedOption: String = ""
+    @State private var selectState: SelectControlState? = nil
     @State private var toggleValue: Bool = false
     @State private var sliderValue: Double = 0
     @State private var didTrigger: Bool = false
@@ -792,34 +1165,89 @@ private struct InteractiveControlCard: View {
     var body: some View {
         HStack(spacing: 12) {
             if controlType == "select", !options.isEmpty {
+                let currentSelection = selectState?.selectedOption
+                    ?? VisualBlockValidator.resolveSelectDefault(payloadValue, in: options)
                 Text(label)
                     .font(.system(size: 13, weight: .medium))
                     .foregroundStyle(SoteriaTheme.textPrimary)
                 Spacer()
-                Picker(label, selection: $selectedOption) {
-                    ForEach(options, id: \.self) { opt in
-                        Text(opt).tag(opt)
+                HStack(spacing: 8) {
+                    Menu {
+                        ForEach(options, id: \.self) { opt in
+                            Button {
+                                var current = selectState ?? SelectControlState(options: options, initialValue: payloadValue, action: action)
+                                current.select(opt)
+                                selectState = current
+                                didTrigger = false
+                            } label: {
+                                if opt == currentSelection {
+                                    Label(opt, systemImage: "checkmark")
+                                } else {
+                                    Text(opt)
+                                }
+                            }
+                        }
+                    } label: {
+                        HStack(spacing: 6) {
+                            Text(currentSelection)
+                                .font(.system(size: 12.5))
+                                .foregroundStyle(SoteriaTheme.textPrimary)
+                                .lineLimit(1)
+                            Image(systemName: "chevron.up.chevron.down")
+                                .font(.system(size: 9.5, weight: .semibold))
+                                .foregroundStyle(SoteriaTheme.textSecondary)
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .frame(maxWidth: 210, alignment: .leading)
+                        .background(
+                            SoteriaTheme.well,
+                            in: RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                .strokeBorder(SoteriaTheme.hairlineBorder, lineWidth: 1)
+                        )
                     }
-                }
-                .labelsHidden()
-                .frame(maxWidth: 210)
-                .onAppear {
-                    selectedOption = payloadValue.isEmpty ? (options.first ?? "") : payloadValue
-                }
-                .onChange(of: selectedOption) { _, newVal in
-                    Task {
-                        await state.handleVisualInteraction(blockID: blockID, action: action, value: newVal, blockRevision: revision)
+                    .menuStyle(.borderlessButton)
+                    .accessibilityLabel(label)
+                    .accessibilityValue(currentSelection)
+
+                    if showInlineSubmitButton {
+                        let isAskAction = (action == "ask_followup")
+                        Button {
+                            var current = selectState ?? SelectControlState(options: options, initialValue: payloadValue, action: action)
+                            if NSEvent.modifierFlags.contains(.option), let onInsertIntoComposer {
+                                if !current.selectedOption.isEmpty {
+                                    onInsertIntoComposer(current.selectedOption)
+                                }
+                            } else if let submission = current.submit() {
+                                selectState = current
+                                didTrigger = true
+                                onControlInteraction?(blockID, submission.action, submission.value, revision)
+                            }
+                        } label: {
+                            Text(didTrigger ? "Sent" : (isAskAction ? "Ask" : "Run"))
+                                .font(.system(size: 12, weight: .medium))
+                                .foregroundStyle(SoteriaTheme.invertedInk)
+                                .padding(.horizontal, 11)
+                                .padding(.vertical, 5)
+                                .background(SoteriaTheme.sendButton, in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        .help(isAskAction ? "Ask with selected option (⌥-click to insert into composer)" : "Run with selected option (⌥-click to insert into composer)")
+                        .accessibilityHint(accessibilityHintText ?? "Submits selected option for \(label)")
                     }
                 }
             } else if controlType == "toggle" {
                 Toggle(label, isOn: $toggleValue)
                     .toggleStyle(.switch)
+                    .tint(SoteriaTheme.teal)
+                    .foregroundStyle(SoteriaTheme.textPrimary)
                     .font(.system(size: 13, weight: .medium))
                     .onAppear { toggleValue = (payloadValue == "true") }
                     .onChange(of: toggleValue) { _, newVal in
-                        Task {
-                            await state.handleVisualInteraction(blockID: blockID, action: action, value: newVal, blockRevision: revision)
-                        }
+                        onControlInteraction?(blockID, action, newVal, revision)
                     }
             } else if controlType == "slider" {
                 VStack(alignment: .leading, spacing: 4) {
@@ -830,13 +1258,12 @@ private struct InteractiveControlCard: View {
                         Spacer()
                         Text(String(format: stepVal < 1 ? "%.1f" : "%.0f", sliderValue))
                             .font(.system(size: 12, design: .monospaced))
+                            .monospacedDigit()
                             .foregroundStyle(SoteriaTheme.textSecondary)
                     }
                     Slider(value: $sliderValue, in: minVal...maxVal, step: stepVal) { editing in
                         if !editing {
-                            Task {
-                                await state.handleVisualInteraction(blockID: blockID, action: action, value: sliderValue, blockRevision: revision)
-                            }
+                            onControlInteraction?(blockID, action, sliderValue, revision)
                         }
                     }
                     .tint(SoteriaTheme.teal)
@@ -851,9 +1278,7 @@ private struct InteractiveControlCard: View {
                 Spacer()
                 Button {
                     didTrigger = true
-                    Task {
-                        await state.handleVisualInteraction(blockID: blockID, action: action, value: payloadValue, blockRevision: revision)
-                    }
+                    onControlInteraction?(blockID, action, payloadValue, revision)
                 } label: {
                     HStack(spacing: 5) {
                         Image(systemName: didTrigger ? "checkmark.circle.fill" : "arrow.up.right.circle.fill")
@@ -870,15 +1295,14 @@ private struct InteractiveControlCard: View {
                 .accessibilityHint(accessibilityHintText ?? "Runs \(action)")
             }
         }
-        .padding(12)
-        .background(
-            SoteriaTheme.cardSurface,
-            in: RoundedRectangle(cornerRadius: SoteriaTheme.radiusWell, style: .continuous)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: SoteriaTheme.radiusWell, style: .continuous)
-                .strokeBorder(SoteriaTheme.hairlineBorder, lineWidth: 1)
-        )
+        .padding(.horizontal, 12)
+        .padding(.vertical, embeddedInGroup ? 10 : 12)
+        .background {
+            if !embeddedInGroup {
+                RoundedRectangle(cornerRadius: SoteriaTheme.radiusWell, style: .continuous)
+                    .fill(SoteriaTheme.cardSurface)
+            }
+        }
     }
 }
 
@@ -896,7 +1320,7 @@ private struct NativeDiagramCard: View {
                     .foregroundStyle(SoteriaTheme.textPrimary)
             }
 
-            ScrollView(direction == "vertical" ? .vertical : .horizontal, showsIndicators: false) {
+            Group {
                 if direction == "vertical" {
                     VStack(alignment: .leading, spacing: 8) {
                         ForEach(Array(nodes.enumerated()), id: \.element.id) { idx, node in
@@ -919,34 +1343,32 @@ private struct NativeDiagramCard: View {
                     }
                     .padding(12)
                 } else {
-                    HStack(spacing: 10) {
-                        ForEach(Array(nodes.enumerated()), id: \.element.id) { idx, node in
-                            DiagramNodeTile(node: node)
-                            if idx < nodes.count - 1 {
-                                let edgeLabel = edges.first(where: { $0.from == node.id })?.label
-                                VStack(spacing: 2) {
-                                    if let edgeLabel, !edgeLabel.isEmpty {
-                                        Text(edgeLabel)
-                                            .font(.system(size: 10))
-                                            .foregroundStyle(SoteriaTheme.textTertiary)
+                    HorizontalPassThroughScrollView(showsIndicators: true) {
+                        HStack(spacing: 10) {
+                            ForEach(Array(nodes.enumerated()), id: \.element.id) { idx, node in
+                                DiagramNodeTile(node: node)
+                                if idx < nodes.count - 1 {
+                                    let edgeLabel = edges.first(where: { $0.from == node.id })?.label
+                                    VStack(spacing: 2) {
+                                        if let edgeLabel, !edgeLabel.isEmpty {
+                                            Text(edgeLabel)
+                                                .font(.system(size: 10))
+                                                .foregroundStyle(SoteriaTheme.textTertiary)
+                                        }
+                                        Image(systemName: "arrow.right")
+                                            .font(.system(size: 11, weight: .semibold))
+                                            .foregroundStyle(SoteriaTheme.teal)
                                     }
-                                    Image(systemName: "arrow.right")
-                                        .font(.system(size: 11, weight: .semibold))
-                                        .foregroundStyle(SoteriaTheme.teal)
                                 }
                             }
                         }
+                        .padding(12)
                     }
-                    .padding(12)
                 }
             }
             .background(
                 SoteriaTheme.well,
                 in: RoundedRectangle(cornerRadius: SoteriaTheme.radiusWell, style: .continuous)
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: SoteriaTheme.radiusWell, style: .continuous)
-                    .strokeBorder(SoteriaTheme.hairlineBorder, lineWidth: 1)
             )
         }
     }

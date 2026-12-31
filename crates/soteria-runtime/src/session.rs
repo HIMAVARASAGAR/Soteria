@@ -17,9 +17,7 @@ use soteria_core::events::{
     ExecutionPhase, RuntimeEvent, RuntimeSessionDiagnostics, RuntimeSessionStatus, SemanticEvent,
     StreamDeltaKind, ToolDiffStats, ToolTimelineKind, ToolTimelineStatus, TurnOutcome,
 };
-use soteria_core::ui_protocol::{
-    UI_PROTOCOL_VERSION, UiBlock, UiComponentKind, UiStreamEvent, validate_ui_block,
-};
+use soteria_core::ui_protocol::{UI_PROTOCOL_VERSION, UiBlock, UiComponentKind, validate_ui_block};
 use soteria_core::workbench::{ApprovalChoice, ExecutionTier, FileChangeRecord, WorkbenchState};
 use soteria_providers::{
     ProviderAdapter, ProviderChatRequest, ProviderError, ProviderMessage, ProviderToolSpec,
@@ -94,6 +92,41 @@ struct PendingApprovalEntry {
     tx: oneshot::Sender<ApprovalChoice>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WorkspaceMode {
+    Standalone { scratch_dir: PathBuf },
+    Project { root: PathBuf },
+}
+
+impl WorkspaceMode {
+    pub fn is_standalone(&self) -> bool {
+        matches!(self, Self::Standalone { .. })
+    }
+
+    pub fn project_root(&self) -> Option<&std::path::Path> {
+        match self {
+            Self::Project { root } => Some(root.as_path()),
+            Self::Standalone { .. } => None,
+        }
+    }
+
+    pub fn display_label(&self) -> String {
+        match self {
+            Self::Project { root } => root.display().to_string(),
+            Self::Standalone { scratch_dir } => {
+                format!("None (Standalone chat; scratch: {})", scratch_dir.display())
+            }
+        }
+    }
+}
+
+pub fn is_repo_tool_name(name: &str) -> bool {
+    matches!(
+        name,
+        "Read" | "Edit" | "ApplyPatch" | "Write" | "Glob" | "Grep" | "Bash"
+    )
+}
+
 struct SessionStateInner {
     status: RuntimeSessionStatus,
     phase: ExecutionPhase,
@@ -102,6 +135,7 @@ struct SessionStateInner {
     turn_count: u64,
     active_turn_id: Option<String>,
     active_turn_cancel: Option<CancellationToken>,
+    active_turn_started: Option<std::time::Instant>,
     last_turn_duration_ms: Option<u64>,
     last_error: Option<String>,
     last_usage: Option<TokenUsage>,
@@ -523,7 +557,7 @@ fn check_keys(
     object: &serde_json::Map<String, serde_json::Value>,
     alias: bool,
 ) -> Result<(), String> {
-    const STRICT: [&str; 11] = [
+    const STRICT: [&str; 12] = [
         "ApplyPatch",
         "Bash",
         "ComputerUse",
@@ -535,6 +569,7 @@ fn check_keys(
         "WebFetch",
         "WebSearch",
         "Write",
+        "generate_image",
     ];
     let Some(fields) = spec.parameters["properties"]
         .as_object()
@@ -1030,6 +1065,167 @@ fn build_tool_detail_output(
     sanitized_output
         .filter(|s| !s.trim().is_empty())
         .map(|s| crate::tools::bound_tool_output(s, MAX_DETAIL_BYTES))
+}
+
+fn format_interrupted_duration(duration_ms: u64) -> String {
+    let secs = duration_ms / 1000;
+    if secs >= 60 {
+        format!("{}m {}s", secs / 60, secs % 60)
+    } else if secs > 0 {
+        format!("{secs}s")
+    } else {
+        format!("{duration_ms}ms")
+    }
+}
+
+fn summarize_interrupted_turn_from_tools(
+    tools: &[(String, &'static str)],
+    cancelled: bool,
+    error_reason: Option<&str>,
+    duration_ms: u64,
+) -> String {
+    let dur = format_interrupted_duration(duration_ms);
+    let reason = if cancelled {
+        format!("[Turn interrupted by user cancellation after {dur}.")
+    } else if let Some(err) = error_reason.map(str::trim).filter(|s| !s.is_empty()) {
+        let clipped: String = err.chars().take(240).collect();
+        let lower = clipped.to_ascii_lowercase();
+        if lower.contains("timed out") || lower.contains("timeout") {
+            format!("[Turn timed out after {dur}: {clipped}.")
+        } else {
+            format!("[Turn stopped due to error after {dur}: {clipped}.")
+        }
+    } else {
+        format!("[Turn stopped before completion after {dur}.")
+    };
+
+    if tools.is_empty() {
+        format!("{reason}]")
+    } else {
+        let rendered: Vec<String> = tools
+            .iter()
+            .map(|(name, status)| format!("{name} ({status})"))
+            .collect();
+        format!("{reason} Tools attempted: {}.]", rendered.join(", "))
+    }
+}
+
+fn summarize_interrupted_turn(
+    turn_messages: &[ProviderMessage],
+    cancelled: bool,
+    error_reason: Option<&str>,
+    duration_ms: u64,
+) -> String {
+    use std::collections::HashMap;
+    let mut call_order: Vec<(String, String)> = Vec::new();
+    let mut call_status: HashMap<String, &'static str> = HashMap::new();
+
+    for msg in turn_messages {
+        match msg {
+            ProviderMessage::Assistant { tool_calls, .. } => {
+                for tc in tool_calls {
+                    call_order.push((tc.id.clone(), tc.name.clone()));
+                    call_status.entry(tc.id.clone()).or_insert("in progress");
+                }
+            }
+            ProviderMessage::Tool {
+                tool_call_id,
+                is_error,
+                ..
+            } => {
+                call_status.insert(
+                    tool_call_id.clone(),
+                    if *is_error { "failed" } else { "completed" },
+                );
+            }
+            _ => {}
+        }
+    }
+
+    let mut tools: Vec<(String, &'static str)> = Vec::new();
+    for (id, name) in call_order {
+        let st = call_status.get(&id).copied().unwrap_or("in progress");
+        tools.push((name, st));
+    }
+    summarize_interrupted_turn_from_tools(&tools, cancelled, error_reason, duration_ms)
+}
+
+fn restore_provider_messages(
+    stored_msgs: Vec<soteria_storage::StoredMessage>,
+) -> Vec<ProviderMessage> {
+    let mut restored: Vec<ProviderMessage> = Vec::new();
+    let mut pending_tools: Vec<(String, &'static str)> = Vec::new();
+    let mut turn_has_assistant = false;
+
+    for m in stored_msgs {
+        match m.role.as_str() {
+            "user" => {
+                pending_tools.clear();
+                turn_has_assistant = false;
+                restored.push(ProviderMessage::User {
+                    content: extract_stored_user_text(&m.content),
+                });
+            }
+            "tool" => {
+                if let Ok(obj) = serde_json::from_str::<serde_json::Value>(&m.content)
+                    && let Some(name) = obj.get("name").and_then(|v| v.as_str())
+                {
+                    let is_err = obj
+                        .get("is_error")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    pending_tools.push((
+                        name.to_string(),
+                        if is_err { "failed" } else { "completed" },
+                    ));
+                }
+            }
+            "assistant" => {
+                if !m.content.trim().is_empty() {
+                    turn_has_assistant = true;
+                    restored.push(ProviderMessage::Assistant {
+                        content: Some(m.content),
+                        tool_calls: Vec::new(),
+                    });
+                }
+            }
+            "turn_end" => {
+                if !turn_has_assistant
+                    && matches!(restored.last(), Some(ProviderMessage::User { .. }))
+                    && let Ok(obj) = serde_json::from_str::<serde_json::Value>(&m.content)
+                {
+                    let outcome = obj
+                        .get("outcome")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("completed");
+                    let err_str = obj
+                        .get("error")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    let duration_ms = obj.get("duration_ms").and_then(|v| v.as_u64()).unwrap_or(0);
+                    let was_cancelled = outcome.eq_ignore_ascii_case("cancelled")
+                        || outcome.eq_ignore_ascii_case("canceled");
+                    if was_cancelled || outcome != "completed" || err_str.is_some() {
+                        let summary = summarize_interrupted_turn_from_tools(
+                            &pending_tools,
+                            was_cancelled,
+                            err_str,
+                            duration_ms,
+                        );
+                        restored.push(ProviderMessage::Assistant {
+                            content: Some(summary),
+                            tool_calls: Vec::new(),
+                        });
+                        turn_has_assistant = true;
+                    }
+                }
+                pending_tools.clear();
+            }
+            _ => {}
+        }
+    }
+    restored
 }
 
 fn terminal_state(
@@ -1686,17 +1882,22 @@ impl RuntimeSession {
         mode: PermissionMode,
         force_read_only: bool,
     ) -> Result<(), &'static str> {
-        let trust_changed = {
+        let (trust_changed, decision_changed) = {
             let mut g = self.inner.lock().expect("session mutex");
             let prev_trust = g.trust_policy.trust_mode;
+            let prev_mode = g.trust_policy.effective_permission_mode();
             g.trust_policy.set_permission_mode(mode, force_read_only)?;
             let next_trust = g.trust_policy.trust_mode;
-            if (next_trust != TrustMode::Trusted || !g.pending_approvals.is_empty())
+            let next_mode = g.trust_policy.effective_permission_mode();
+            let trust_changed = prev_trust != next_trust;
+            let decision_changed = trust_changed || prev_mode != next_mode;
+            if decision_changed
+                && (next_trust != TrustMode::Trusted || !g.pending_approvals.is_empty())
                 && let Some(cancel) = &g.active_turn_cancel
             {
                 cancel.cancel();
             }
-            if prev_trust != next_trust && !self.is_ephemeral_wingman_session() {
+            if trust_changed && !self.is_ephemeral_wingman_session() {
                 let now = Utc::now().to_rfc3339();
                 let _ = self.storage.upsert_session(&SessionRecord {
                     id: self.session_id.clone(),
@@ -1715,8 +1916,11 @@ impl RuntimeSession {
                     tag: None,
                 });
             }
-            prev_trust != next_trust
+            (trust_changed, decision_changed)
         };
+        if !decision_changed {
+            return Ok(());
+        }
         if trust_changed {
             self.reload_extensions();
         }
@@ -1729,8 +1933,12 @@ impl RuntimeSession {
     }
 
     pub fn set_trust_mode(&self, mode: TrustMode) {
-        {
+        let changed = {
             let mut g = self.inner.lock().expect("session mutex");
+            let prev_trust = g.trust_policy.trust_mode;
+            if prev_trust == mode {
+                return;
+            }
             if mode != TrustMode::Trusted {
                 g.trust_policy.clear_session_grants();
                 g.trust_policy.permission_mode = PermissionMode::ReadOnly;
@@ -1760,8 +1968,11 @@ impl RuntimeSession {
                     tag: None,
                 });
             }
+            true
+        };
+        if changed {
+            self.reload_extensions();
         }
-        self.reload_extensions();
     }
 
     pub fn mcp(&self) -> &McpManager {
@@ -1825,8 +2036,17 @@ impl RuntimeSession {
         );
     }
 
+    pub fn workspace_mode(&self) -> WorkspaceMode {
+        match &self.workspace_root {
+            Some(root) => WorkspaceMode::Project { root: root.clone() },
+            None => WorkspaceMode::Standalone {
+                scratch_dir: self.cwd.clone(),
+            },
+        }
+    }
+
     pub fn is_standalone(&self) -> bool {
-        self.workspace_root.is_none()
+        self.workspace_mode().is_standalone()
     }
 
     pub fn workspace_root(&self) -> Option<&PathBuf> {
@@ -1845,23 +2065,18 @@ impl RuntimeSession {
     }
 
     pub fn all_tool_specs(&self) -> Vec<ProviderToolSpec> {
-        let mut specs = if self.workspace_root.is_some() {
-            self.tools.specs()
-        } else {
-            self.tools
+        let mut specs = match self.workspace_mode() {
+            WorkspaceMode::Project { .. } => self.tools.specs(),
+            WorkspaceMode::Standalone { .. } => self
+                .tools
                 .specs()
                 .into_iter()
-                .filter(|t| {
-                    !matches!(
-                        t.name.as_str(),
-                        "Read" | "Edit" | "ApplyPatch" | "Write" | "Glob" | "Grep" | "Bash"
-                    )
-                })
-                .collect()
+                .filter(|t| !is_repo_tool_name(t.name.as_str()))
+                .collect(),
         };
         specs.push(ProviderToolSpec {
             name: "RuntimeStatus".into(),
-            description: "Read-only inspection of live Soteria runtime capabilities, trust mode, reasoning config, connected MCP servers, and ComputerUse readiness. Safe to call when asked what Soteria can do.".into(),
+            description: "Read-only live environment diagnostics for macOS permissions, setup/readiness status, trust mode, reasoning config, connected MCP servers, and ComputerUse readiness. Call ONLY when (1) the user explicitly asks to check macOS permissions, setup status, or runtime readiness, or (2) a desktop, browser, or tool operation actually failed and needs environment diagnostics. Do NOT call RuntimeStatus to answer general questions about Soteria's built-in tools, settings, or features already described in the tool schemas.".into(),
             parameters: serde_json::json!({
                 "type": "object",
                 "properties": {
@@ -2218,7 +2433,7 @@ impl RuntimeSession {
                 detail: if has_workspace {
                     "Read, Edit, Write, Glob, Grep, Bash active".into()
                 } else {
-                    "Repo tools paused until a project folder is attached".into()
+                    "Read, Edit, ApplyPatch, Write, Glob, Grep, and Bash are paused until a project folder is attached".into()
                 },
             },
             RuntimeCapabilityEntry {
@@ -2327,11 +2542,7 @@ impl RuntimeSession {
             },
             RuntimeTechnicalEntry {
                 label: "Workspace".into(),
-                value: self
-                    .workspace_root
-                    .as_ref()
-                    .map(|p| p.display().to_string())
-                    .unwrap_or_else(|| "None (Standalone chat)".into()),
+                value: self.workspace_mode().display_label(),
             },
             RuntimeTechnicalEntry {
                 label: "Active Chat Model".into(),
@@ -2963,7 +3174,7 @@ Operational HID: {hid_state} | Overall host readiness: {}",
             self.session_id,
             title_str,
             tag_str,
-            diag.cwd,
+            self.workspace_mode().display_label(),
             self.trust_mode(),
             diag.phase,
             diag.turn_count,
@@ -3211,7 +3422,7 @@ Emit fenced ` ```soteria-ui ` JSON (`{protocol_version:\"1.0\", id, component, p
 - `callout`: `{body, tone?:\"info|note|tip|success|warning|error|danger\", title?}`\n\
 - `progress`: `{label, status?:\"running|completed|failed|indeterminate|queued\", value?:0.0..1.0, detail?}` (omit `value` if `status:\"indeterminate\"`)\n\
 - `diagram`: `{nodes:[{id, label, subtitle?, tone?}], edges?:[{from, to, label?}], title?, direction?:\"horizontal|vertical\"}`\n\
-- `control`: `{control_type?:\"button|select|toggle|slider\", label, action, value?, prompt?, options?, min?, max?, step?}` — actions: `button` (`ask_followup|refresh_diff|set_diff_scope|open_diff_drawer|open_system_settings` with `value:\"screen_recording|accessibility|microphone\"`), `select` (`set_diff_scope|select_option|ask_followup`), `toggle` (`select_option|set_diff_scope`), `slider` (`update_slider`)"
+- `control`: `{control_type?:\"button|select|toggle|slider\", label, action, value?, prompt?, options?, min?, max?, step?}` — actions: `button` (`ask_followup|refresh_diff|set_diff_scope|open_diff_drawer|open_system_settings` with `value:\"screen_recording|accessibility|microphone\"`), `select` (`set_diff_scope|select_option|ask_followup`), `toggle` (`select_option|set_diff_scope`), `slider` (`update_slider`). Prefer compact `button` controls for follow-up/next-topic prompts instead of stuffing them into a `select` dropdown; `select` is for picking a parameter/option and requires clicking its action button."
         } else {
             "Visuals: concise Markdown by default."
         };
@@ -3224,6 +3435,22 @@ Emit fenced ` ```soteria-ui ` JSON (`{protocol_version:\"1.0\", id, component, p
             rules.push(
                 "- If `WebSearch` misses an explicit domain or URL, call `WebFetch` directly.",
             );
+        }
+        if tool_names.contains(&"WebSearch") || tool_names.contains(&"WebFetch") {
+            rules.push("- Embed verified `https://` image URLs directly as `![caption](https://...)` Markdown; they render inline.");
+        }
+        if tool_names.contains(&"RuntimeStatus") {
+            rules.push("- Call `RuntimeStatus` only for explicit permissions/readiness checks or real tool failures — never for general questions about Soteria.");
+        }
+        let image_gen_rule = if tool_names.contains(&"generate_image") {
+            Some(crate::image_gen::format_image_gen_prompt_hint(
+                &crate::image_gen::ImageGenerationStore::open_default(),
+            ))
+        } else {
+            None
+        };
+        if let Some(rule) = image_gen_rule.as_deref() {
+            rules.push(rule);
         }
         rules.push("- Never blindly retry a tool blocked by permission mode, sandbox policy, or user denial — explain the blocker once and stop.");
         rules.push(
@@ -3816,6 +4043,8 @@ Permission mode: {perm_label} — {perm_desc}\n\
         state.turn_count += 1;
         state.active_turn_id = Some(id.into());
         state.active_turn_cancel = Some(cancel.clone());
+        state.active_turn_started = Some(std::time::Instant::now());
+        state.last_turn_duration_ms = None;
         state.status = RuntimeSessionStatus::Running;
         state.phase = ExecutionPhase::Preparation;
         state.last_error = None;
@@ -3915,7 +4144,6 @@ Permission mode: {perm_label} — {perm_desc}\n\
             )
             .await;
 
-        let duration_ms = started.elapsed().as_millis() as u64;
         let cancelled = cancel.is_cancelled();
         let rollback_in_memory = cancelled || matches!(turn_result, Err(TurnError::Provider(_)));
 
@@ -3956,17 +4184,40 @@ Permission mode: {perm_label} — {perm_desc}\n\
             }
             Err(other) => Err(other.to_string()),
         };
-        {
+        let duration_ms = {
             let mut g = self.inner.lock().expect("session mutex");
+            let elapsed_ms = g
+                .active_turn_started
+                .take()
+                .unwrap_or(started)
+                .elapsed()
+                .as_millis() as u64;
             g.active_turn_id = None;
             g.active_turn_cancel = None;
-            g.last_turn_duration_ms = Some(duration_ms);
+            g.last_turn_duration_ms = Some(elapsed_ms);
             g.status = final_status;
             g.phase = final_phase;
             if rollback_in_memory {
-                // Roll back orphan user / intermediate tool-call messages from failed or
-                // cancelled provider turns so subsequent turns start from a clean conversation.
+                let summary = summarize_interrupted_turn(
+                    &g.messages[pre_turn_msg_len..],
+                    cancelled,
+                    mapped_result.as_ref().err().map(String::as_str),
+                    elapsed_ms,
+                );
+                // Strip orphan tool-call / tool-result messages that break strict provider
+                // alternation, while preserving a clean User + Assistant interruption summary so
+                // subsequent turns know what was attempted and why it stopped.
                 g.messages.truncate(pre_turn_msg_len);
+                let trimmed_user = user_text.trim();
+                if !trimmed_user.is_empty() {
+                    g.messages.push(ProviderMessage::User {
+                        content: trimmed_user.to_string(),
+                    });
+                    g.messages.push(ProviderMessage::Assistant {
+                        content: Some(summary),
+                        tool_calls: Vec::new(),
+                    });
+                }
             }
             if let Err(message) = &mapped_result {
                 g.last_error = Some(message.clone());
@@ -3977,7 +4228,8 @@ Permission mode: {perm_label} — {perm_desc}\n\
                     });
                 }
             }
-        }
+            elapsed_ms
+        };
         let _ = self.events_tx.send(RuntimeEvent::SessionStatus {
             session_id: self.session_id.clone(),
             status: final_status,
@@ -4015,7 +4267,7 @@ Permission mode: {perm_label} — {perm_desc}\n\
             "security" => format!(
                 "Trust: {:?}\nWorkspace: {}\nOutside-workspace boundary: STRICT READ-ONLY (mutations and credential/key reads outside cwd blocked; native input needs --control-app opt-in).",
                 self.trust_mode(),
-                self.cwd.display()
+                self.workspace_mode().display_label()
             ),
             "mcp" => {
                 let servers = self.mcp.list();
@@ -4088,10 +4340,13 @@ Permission mode: {perm_label} — {perm_desc}\n\
             summary: format!("ComputerUse · {op}"),
             detail_line: None,
         });
-        controller
-            .ready(cancel)
-            .await
-            .map_err(|_| ProviderError::Cancelled)?;
+        controller.ready(cancel).await.map_err(|e| {
+            if cancel.is_cancelled() {
+                ProviderError::Cancelled
+            } else {
+                ProviderError::Transport(format!("ComputerUse readiness failed: {e}"))
+            }
+        })?;
         let result = tokio::select! {
             biased;
             _=cancel.cancelled()=>return Err(ProviderError::Cancelled),
@@ -4199,6 +4454,18 @@ Permission mode: {perm_label} — {perm_desc}\n\
                 });
                 return Ok((msg, false, "WebFetch cached".into(), None));
             }
+            if self.workspace_mode().is_standalone() && is_repo_tool_name(tool.name()) {
+                let msg = format!(
+                    "{} is paused in standalone chat until a project folder is attached.",
+                    tool.name()
+                );
+                self.emit_semantic(SemanticEvent::ToolFailed {
+                    tool_use_id: tc.id.clone(),
+                    error: msg.clone(),
+                });
+                return Ok((msg, true, "Workspace required".into(), None));
+            }
+
             let target = tool.target_path(&tc.arguments);
             let allowed = self
                 .authorize_tool_call(
@@ -4252,6 +4519,18 @@ Permission mode: {perm_label} — {perm_desc}\n\
                     Ok((res.output, res.is_error, res.summary, None))
                 }
             };
+        }
+
+        if self.workspace_mode().is_standalone() && is_repo_tool_name(tool.name()) {
+            let msg = format!(
+                "{} is paused in standalone chat until a project folder is attached.",
+                tool.name()
+            );
+            self.emit_semantic(SemanticEvent::ToolFailed {
+                tool_use_id: tc.id.clone(),
+                error: msg.clone(),
+            });
+            return Ok((msg, true, "Workspace required".into(), None));
         }
 
         let target = tool.target_path(&tc.arguments);
@@ -4755,25 +5034,6 @@ Permission mode: {perm_label} — {perm_desc}\n\
                         );
                         if emit_readiness_cards {
                             let snapshot = self.runtime_inspection_snapshot();
-                            let blocks = self.runtime_inspection_ui_blocks();
-                            for block in blocks {
-                                if let Ok(json_str) = serde_json::to_string(&block) {
-                                    let _ = self.storage.append_message_with_meta(
-                                        &self.session_id,
-                                        &Uuid::new_v4().to_string(),
-                                        "ui_block",
-                                        &json_str,
-                                        None,
-                                        None,
-                                        None,
-                                    );
-                                }
-                                let _ = self.events_tx.send(RuntimeEvent::UiStream {
-                                    session_id: self.session_id.clone(),
-                                    turn_id: turn_id.to_string(),
-                                    event: Box::new(UiStreamEvent::Ui { block }),
-                                });
-                            }
                             if let Ok(snap_json) = serde_json::to_string(&snapshot) {
                                 let _ = self.storage.append_message_with_meta(
                                     &self.session_id,
@@ -4793,7 +5053,7 @@ Permission mode: {perm_label} — {perm_desc}\n\
                         });
                         let out = if emit_readiness_cards {
                             format!(
-                                "{raw_report}\n\n[UI Note: Structured runtime readiness, permissions, and capabilities are already displayed visually to the user. Summarize in 1-2 calm sentences instead of repeating long bullet lists.]"
+                                "{raw_report}\n\n[UI Note: RuntimeStatus is shown as a collapsed tool pill in chat; summarize the key relevant finding concisely in plain prose (1-3 sentences). The full dashboard is available via the sidebar Runtime status panel.]"
                             )
                         } else {
                             raw_report
@@ -5544,6 +5804,7 @@ impl AgentSessionRuntime {
                 turn_count: 0,
                 active_turn_id: None,
                 active_turn_cancel: None,
+                active_turn_started: None,
                 last_turn_duration_ms: None,
                 last_error: None,
                 last_usage: None,
@@ -5662,6 +5923,7 @@ impl AgentSessionRuntime {
                 turn_count: 0,
                 active_turn_id: None,
                 active_turn_cancel: None,
+                active_turn_started: None,
                 last_turn_duration_ms: None,
                 last_error: None,
                 last_usage: None,
@@ -5745,22 +6007,11 @@ impl AgentSessionRuntime {
         self.storage
             .fork_session_messages(&current.session_id, &next.session_id)
             .map_err(|e| e.to_string())?;
-        let restored: Vec<ProviderMessage> = self
-            .storage
-            .load_messages(&next.session_id)
-            .map_err(|e| e.to_string())?
-            .into_iter()
-            .filter_map(|m| match m.role.as_str() {
-                "user" => Some(ProviderMessage::User {
-                    content: extract_stored_user_text(&m.content),
-                }),
-                "assistant" => Some(ProviderMessage::Assistant {
-                    content: Some(m.content),
-                    tool_calls: Vec::new(),
-                }),
-                _ => None,
-            })
-            .collect();
+        let restored = restore_provider_messages(
+            self.storage
+                .load_messages(&next.session_id)
+                .map_err(|e| e.to_string())?,
+        );
         next.inner.lock().expect("session mutex").messages = restored;
         let _ = self.storage.rename_session(
             &next.session_id,
@@ -5830,19 +6081,7 @@ impl AgentSessionRuntime {
                 .and_then(|raw| serde_json::from_str::<TokenUsage>(raw).ok())
                 .filter(|u| u.input_tokens > 0 || u.output_tokens > 0)
         });
-        let restored: Vec<ProviderMessage> = stored_msgs
-            .into_iter()
-            .filter_map(|m| match m.role.as_str() {
-                "user" => Some(ProviderMessage::User {
-                    content: extract_stored_user_text(&m.content),
-                }),
-                "assistant" => Some(ProviderMessage::Assistant {
-                    content: Some(m.content),
-                    tool_calls: Vec::new(),
-                }),
-                _ => None,
-            })
-            .collect();
+        let restored = restore_provider_messages(stored_msgs);
 
         let model = self.model_for_session(provider.as_ref(), session_id)?;
         let provider_label = provider
@@ -5895,6 +6134,7 @@ impl AgentSessionRuntime {
                 turn_count: 0,
                 active_turn_id: None,
                 active_turn_cancel: None,
+                active_turn_started: None,
                 last_turn_duration_ms: None,
                 last_error: None,
                 last_usage: restored_usage,
@@ -6570,17 +6810,143 @@ mod batch_regression {
             ui_block_events, 0,
             "RuntimeStatus(section=reasoning) must not spam Screen Recording readiness UI cards"
         );
-        assert!(
-            solo.messages().is_empty(),
-            "Failed provider turn must roll back orphan tool-call/tool-result messages"
+        let after_turn1 = solo.messages();
+        assert_eq!(
+            after_turn1.len(),
+            2,
+            "Failed provider turn must strip orphan tool calls and keep a clean User + Assistant summary pair"
         );
+        assert!(
+            after_turn1
+                .iter()
+                .all(|m| !matches!(m, ProviderMessage::Tool { .. })),
+            "No orphan tool-result messages may remain"
+        );
+        let summary_text = match &after_turn1[1] {
+            ProviderMessage::Assistant {
+                content: Some(text),
+                tool_calls,
+            } => {
+                assert!(tool_calls.is_empty());
+                text
+            }
+            other => panic!("expected Assistant interruption summary, got {other:?}"),
+        };
+        assert!(summary_text.contains("RuntimeStatus"));
+        assert!(summary_text.contains("503"));
 
-        // Turn 2 starts cleanly without stale RuntimeStatus output from failed Turn 1
+        // Turn 2 receives the clean interruption summary without raw orphan tool payloads
         let reply = solo.submit_user_turn("wtf").await.unwrap();
         assert_eq!(reply, "clean turn");
         let calls = adapter.seen_messages.lock().unwrap();
         let turn2_req = calls.last().unwrap();
-        assert_eq!(turn2_req.len(), 2); // System + User("wtf") only
+        assert_eq!(turn2_req.len(), 4); // System + User("now") + Assistant(summary) + User("wtf")
+    }
+
+    #[tokio::test]
+    async fn interrupted_turn_preserves_summary_across_cancel_error_and_reload() {
+        // 1. In-memory interruption summary for user cancellation & timeout error
+        let cancel_msgs = vec![
+            ProviderMessage::User {
+                content: "generate a ghibli wallpaper".into(),
+            },
+            ProviderMessage::Assistant {
+                content: None,
+                tool_calls: vec![soteria_providers::ToolCallItem {
+                    id: "tc_ws".into(),
+                    name: "WebSearch".into(),
+                    arguments: json!({ "query": "ghibli" }),
+                    thought_signature: None,
+                }],
+            },
+            ProviderMessage::Tool {
+                tool_call_id: "tc_ws".into(),
+                name: "WebSearch".into(),
+                content: "timed out".into(),
+                is_error: true,
+            },
+            ProviderMessage::Assistant {
+                content: None,
+                tool_calls: vec![soteria_providers::ToolCallItem {
+                    id: "tc_img".into(),
+                    name: "generate_image".into(),
+                    arguments: json!({ "prompt": "hills" }),
+                    thought_signature: None,
+                }],
+            },
+        ];
+        let cancel_summary = summarize_interrupted_turn(&cancel_msgs, true, None, 208_297);
+        assert!(cancel_summary.contains("user cancellation"));
+        assert!(cancel_summary.contains("3m 28s"));
+        assert!(cancel_summary.contains("WebSearch (failed)"));
+        assert!(cancel_summary.contains("generate_image (in progress)"));
+
+        let timeout_summary = summarize_interrupted_turn(
+            &cancel_msgs,
+            false,
+            Some("Local image generation timed out after 300s"),
+            300_100,
+        );
+        assert!(timeout_summary.contains("timed out after 5m 0s"));
+        assert!(timeout_summary.contains("generate_image (in progress)"));
+
+        // 2. SQLite reload reconstructs User + Assistant summary from persisted turn_end/tool rows
+        let db = StorageDb::open_in_memory().unwrap();
+        let rt = AgentSessionRuntime::new(db.clone());
+        let sess = rt.create_standalone_session(None).unwrap();
+        let sid = sess.session_id.clone();
+        db.append_message_with_meta(&sid, "u1", "user", "make a wallpaper", None, None, None)
+            .unwrap();
+        db.append_message_with_meta(
+            &sid,
+            "t1",
+            "tool",
+            &json!({ "name": "generate_image", "is_error": true }).to_string(),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        db.append_message_with_meta(
+            &sid,
+            "e1",
+            "turn_end",
+            &json!({
+                "duration_ms": 208297,
+                "outcome": "cancelled",
+                "error": "Request cancelled"
+            })
+            .to_string(),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        db.append_message_with_meta(&sid, "u2", "user", "why did it stop?", None, None, None)
+            .unwrap();
+
+        let restored = restore_provider_messages(db.load_messages(&sid).unwrap());
+        assert_eq!(restored.len(), 3);
+        match &restored[0] {
+            ProviderMessage::User { content } => assert_eq!(content, "make a wallpaper"),
+            other => panic!("expected User, got {other:?}"),
+        }
+        match &restored[1] {
+            ProviderMessage::Assistant {
+                content: Some(text),
+                tool_calls,
+            } => {
+                assert!(tool_calls.is_empty());
+                assert!(text.contains("user cancellation"));
+                assert!(text.contains("3m 28s"));
+                assert!(text.contains("generate_image (failed)"));
+            }
+            other => panic!("expected Assistant summary, got {other:?}"),
+        }
+        match &restored[2] {
+            ProviderMessage::User { content } => assert_eq!(content, "why did it stop?"),
+            other => panic!("expected follow-up User, got {other:?}"),
+        }
     }
 
     #[tokio::test]
@@ -7181,5 +7547,202 @@ mod batch_regression {
             MAX_LENGTH_CONTINUATIONS,
             100
         ));
+    }
+
+    #[test]
+    fn system_prompt_documents_generate_image_without_vendor_names() {
+        let rt = AgentSessionRuntime::new(StorageDb::open_in_memory().unwrap());
+        let solo = rt.create_standalone_session(None).unwrap();
+        let sys = solo.system_prompt_for_turn(false, false);
+        assert!(
+            sys.contains("generate_image"),
+            "system prompt must document generate_image"
+        );
+
+        let rt_status = crate::image_gen::LocalMlxRuntimeStatus {
+            mflux_available: false,
+            mflux_generate_path: None,
+            mflux_save_path: None,
+            uv_available: false,
+            uv_path: None,
+            install_command: crate::image_gen::MFLUX_INSTALL_COMMAND.into(),
+        };
+        let empty = crate::image_gen::ImageGenSnapshot {
+            active_backend_id: None,
+            backends: vec![],
+            runtime: rt_status.clone(),
+            local_models: vec![],
+        };
+        let hint_zero = crate::image_gen::format_image_gen_prompt_hint_from_snapshot(&empty);
+        assert!(
+            hint_zero.contains("Settings → Image Generation"),
+            "unconfigured prompt hint must guide users to Settings → Image Generation"
+        );
+        let lower_zero = hint_zero.to_ascii_lowercase();
+        for forbidden in ["agnes", "dall-e", "midjourney", "imagen", "flux"] {
+            assert!(
+                !lower_zero.contains(forbidden),
+                "system prompt must stay provider-agnostic (found {forbidden:?})"
+            );
+        }
+
+        let one = crate::image_gen::ImageGenSnapshot {
+            active_backend_id: Some("alpha".into()),
+            backends: vec![crate::image_gen::ImageBackendConfig {
+                id: "alpha".into(),
+                name: "Studio Alpha".into(),
+                kind: crate::image_gen::ImageBackendKind::OpenaiCompatible,
+                base_url: "https://example.invalid/v1".into(),
+                model: "m1".into(),
+                default_size: "1024x1024".into(),
+                default_ratio: "1:1".into(),
+                has_api_key: false,
+                quantize: None,
+                steps: None,
+                local_status: None,
+                local_path: None,
+                local_progress: None,
+                local_progress_fraction: None,
+                local_error: None,
+            }],
+            runtime: rt_status,
+            local_models: vec![],
+        };
+        let hint_one = crate::image_gen::format_image_gen_prompt_hint_from_snapshot(&one);
+        assert!(hint_one.contains("immediately without asking"));
+        assert!(!hint_one.contains("Configured image backends:"));
+    }
+
+    #[tokio::test]
+    async fn trust_decision_changed_is_idempotent_and_workspace_mode_is_unified() {
+        let rt = AgentSessionRuntime::new(StorageDb::open_in_memory().unwrap());
+        let solo = rt.create_standalone_session(None).unwrap();
+        let mut rx = solo.subscribe();
+
+        // Transition ReadOnly -> FullAccess emits exactly 1 TrustDecisionChanged.
+        solo.set_permission_mode(PermissionMode::FullAccess, false)
+            .unwrap();
+        // Repeating FullAccess must NOT emit duplicates.
+        solo.set_permission_mode(PermissionMode::FullAccess, false)
+            .unwrap();
+        solo.set_permission_mode(PermissionMode::FullAccess, false)
+            .unwrap();
+        // Repeating same trust mode is also a no-op.
+        solo.set_trust_mode(TrustMode::Trusted);
+
+        let mut trust_events = 0;
+        while let Ok(ev) = rx.try_recv() {
+            if matches!(
+                ev,
+                RuntimeEvent::SemanticEventEmitted { ref envelope, .. }
+                    if matches!(envelope.event, SemanticEvent::TrustDecisionChanged { .. })
+            ) {
+                trust_events += 1;
+            }
+        }
+        assert_eq!(
+            trust_events, 1,
+            "expected exactly 1 TrustDecisionChanged event"
+        );
+
+        // WorkspaceMode is the single source of truth across status, inspection, and tool gate.
+        assert!(solo.workspace_mode().is_standalone());
+        let snap = solo.runtime_inspection_snapshot();
+        let ws_detail = snap
+            .technical_details
+            .iter()
+            .find(|e| e.label == "Workspace")
+            .unwrap();
+        assert!(ws_detail.value.contains("Standalone chat"));
+        assert!(ws_detail.value.contains("scratch:"));
+        assert!(solo.status_report().contains("Standalone chat"));
+        assert!(
+            solo.runtime_status_section("security")
+                .contains("Standalone chat")
+        );
+        assert!(
+            solo.runtime_inspection_snapshot()
+                .capabilities
+                .iter()
+                .any(|c| c.detail.contains("Glob, Grep, and Bash are paused"))
+        );
+
+        let tool_names: Vec<_> = solo.all_tool_specs().into_iter().map(|t| t.name).collect();
+        for repo_tool in [
+            "Read",
+            "Edit",
+            "ApplyPatch",
+            "Write",
+            "Glob",
+            "Grep",
+            "Bash",
+        ] {
+            assert!(!tool_names.contains(&repo_tool.to_string()));
+        }
+
+        let mut fetched = HashMap::new();
+        let bash_tool = solo.tools.get("Bash").unwrap();
+        let tc = soteria_providers::ToolCallItem {
+            id: "tc-solo-bash".into(),
+            name: "Bash".into(),
+            arguments: json!({"command": "echo hi"}),
+            thought_signature: None,
+        };
+        let (out, is_err, summary, _) = solo
+            .execute_registered_tool(bash_tool, &tc, &mut fetched, &CancellationToken::new())
+            .await
+            .unwrap();
+        assert!(is_err);
+        assert_eq!(summary, "Workspace required");
+        assert!(out.contains("standalone chat"));
+    }
+
+    #[test]
+    fn begin_turn_resets_stale_duration_and_stamps_fresh_monotonic_start() {
+        struct StubProvider;
+        #[async_trait::async_trait]
+        impl ProviderAdapter for StubProvider {
+            fn kind(&self) -> soteria_providers::ProviderKind {
+                soteria_providers::ProviderKind::OpenAiCompatible
+            }
+            fn model(&self) -> &str {
+                "stub-model"
+            }
+            fn endpoint(&self) -> Option<&str> {
+                Some("http://127.0.0.1:1")
+            }
+            async fn list_models(&self) -> Result<Vec<String>, ProviderError> {
+                Ok(vec!["stub-model".into()])
+            }
+            async fn stream_chat(
+                &self,
+                _req: soteria_providers::ProviderChatRequest,
+                _tx: tokio::sync::mpsc::Sender<StreamChunk>,
+                _cancel: CancellationToken,
+            ) -> Result<(), ProviderError> {
+                Ok(())
+            }
+        }
+        let rt = AgentSessionRuntime::new(StorageDb::open_in_memory().unwrap());
+        let solo = rt
+            .create_standalone_session(Some(Arc::new(StubProvider)))
+            .unwrap();
+        {
+            let mut g = solo.inner.lock().unwrap();
+            g.last_turn_duration_ms = Some(6_563_000); // stale 109m 23s
+        }
+        let cancel = CancellationToken::new();
+        solo.begin_turn(
+            ProviderMessage::User {
+                content: "next turn".into(),
+            },
+            "turn-2",
+            &cancel,
+        )
+        .unwrap();
+        let g = solo.inner.lock().unwrap();
+        assert_eq!(g.last_turn_duration_ms, None);
+        assert!(g.active_turn_started.is_some());
+        assert!(g.active_turn_started.unwrap().elapsed().as_secs() < 5);
     }
 }

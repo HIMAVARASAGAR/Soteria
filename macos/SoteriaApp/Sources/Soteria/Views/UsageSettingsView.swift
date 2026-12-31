@@ -49,7 +49,7 @@ struct UsageSettingsSection: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
+        VStack(alignment: .leading, spacing: 14) {
             // Controls row
             HStack(spacing: 10) {
                 Picker("", selection: $range) {
@@ -65,7 +65,7 @@ struct UsageSettingsSection: View {
 
                 Spacer()
 
-                if state.isLoadingUsage {
+                if state.isLoadingUsage && stats != nil {
                     ProgressView().controlSize(.mini)
                 }
 
@@ -280,8 +280,8 @@ struct UsageSettingsSection: View {
                     }
                 }
 
-                Text("Local metrics from ~/.soteria/soteria.db · Lifetime totals sum provider-reported input and output tokens; cached reads are shown separately to avoid double-counting.")
-                    .font(.system(size: 11))
+                Text("~/.soteria/soteria.db · cached reads shown separately to avoid double-counting.")
+                    .font(.system(size: 10.5, design: .monospaced))
                     .foregroundStyle(SoteriaTheme.textTertiary)
             } else if state.isLoadingUsage {
                 SettingsCard {
@@ -364,13 +364,15 @@ struct UsageHeatmapView: View {
     @State private var hoveredCell: UsageSummaryModel.HeatmapCell?
     @State private var pinnedCell: UsageSummaryModel.HeatmapCell?
 
-    private static let ramp: [Color] = [
-        SoteriaTheme.well,
-        Color(lightHex: 0xCCE8E3, darkHex: 0x163834),
-        Color(lightHex: 0x84CFC3, darkHex: 0x1D5952),
-        Color(lightHex: 0x35A495, darkHex: 0x26867A),
-        Color(lightHex: 0x0F6B60, darkHex: 0x3EC1B2),
-    ]
+    private static var ramp: [Color] {
+        [
+            SoteriaTheme.surfaceHover,
+            SoteriaTheme.accent.opacity(0.24),
+            SoteriaTheme.accent.opacity(0.45),
+            SoteriaTheme.accent.opacity(0.70),
+            SoteriaTheme.accent,
+        ]
+    }
 
     private var activeCell: UsageSummaryModel.HeatmapCell? {
         hoveredCell ?? pinnedCell

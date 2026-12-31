@@ -814,6 +814,15 @@ impl RuntimeTool for WebSearchTool {
             .clone()
             .or_else(active_host_browser_bridge);
 
+        let ddg = self
+            .ddg_base_override
+            .as_deref()
+            .unwrap_or(DEFAULT_DDG_SEARCH_URL);
+        let brave = self
+            .brave_base_override
+            .as_deref()
+            .unwrap_or(DEFAULT_BRAVE_SEARCH_URL);
+
         let (via_label, response) = if let Some(b) = bridge {
             let call = tokio::select! {
                 _ = cancel.cancelled() => Err("WebSearch cancelled".to_string()),
@@ -821,24 +830,33 @@ impl RuntimeTool for WebSearchTool {
             };
             match call {
                 Ok(res) => ("webkit", res),
-                Err(err) => {
+                Err(_) if cancel.is_cancelled() => {
                     return ToolExecutionResult {
-                        output: format!("WebSearch via embedded browser failed: {err}"),
+                        output: "WebSearch cancelled".into(),
                         is_error: true,
-                        summary: "WebSearch error".into(),
+                        summary: "WebSearch cancelled".into(),
                         file_diff: None,
                     };
                 }
+                Err(browser_err) => {
+                    // Fall back immediately to direct HTTP search when the embedded browser
+                    // panel is closed, unavailable, or times out.
+                    match http_fallback_search(&safe_query, num_results, ddg, brave, cancel).await {
+                        Ok(res) => ("http", res),
+                        Err(http_err) => {
+                            return ToolExecutionResult {
+                                output: format!(
+                                    "WebSearch failed (browser: {browser_err}; http fallback: {http_err})"
+                                ),
+                                is_error: true,
+                                summary: "WebSearch error".into(),
+                                file_diff: None,
+                            };
+                        }
+                    }
+                }
             }
         } else {
-            let ddg = self
-                .ddg_base_override
-                .as_deref()
-                .unwrap_or(DEFAULT_DDG_SEARCH_URL);
-            let brave = self
-                .brave_base_override
-                .as_deref()
-                .unwrap_or(DEFAULT_BRAVE_SEARCH_URL);
             match http_fallback_search(&safe_query, num_results, ddg, brave, cancel).await {
                 Ok(res) => ("http", res),
                 Err(err) => {
@@ -1327,5 +1345,77 @@ print(x)</code></pre>
             md.contains("([Ref](https://example.com/ref))"),
             "Opening parenthesis must not gain an extra space, got:\n{md}"
         );
+    }
+
+    #[tokio::test]
+    async fn web_search_falls_back_to_http_when_browser_bridge_is_closed() {
+        struct FailingBridge;
+        impl HostBrowserBridge for FailingBridge {
+            fn search<'a>(
+                &'a self,
+                _query: &'a str,
+                _max_results: usize,
+            ) -> std::pin::Pin<
+                Box<
+                    dyn std::future::Future<Output = Result<BrowserSearchResponse, String>>
+                        + Send
+                        + 'a,
+                >,
+            > {
+                Box::pin(async {
+                    Err("Embedded browser panel is closed; use HTTP fallback".into())
+                })
+            }
+            fn fetch<'a>(
+                &'a self,
+                _url: &'a str,
+                _offset: usize,
+                _max_chars: usize,
+            ) -> std::pin::Pin<
+                Box<
+                    dyn std::future::Future<Output = Result<BrowserFetchResponse, String>>
+                        + Send
+                        + 'a,
+                >,
+            > {
+                Box::pin(async { Err("closed".into()) })
+            }
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            if let Ok((mut stream, _)) = listener.accept().await {
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf).await;
+                let body = r#"<html><body><div class="result"><a class="result__a" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fexample.org%2Fghibli">Ghibli Guide</a><a class="result__snippet">Hand-painted landscapes.</a></div></body></html>"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let tool = WebSearchTool {
+            bridge_override: Some(Arc::new(FailingBridge)),
+            ddg_base_override: Some(format!("http://{addr}/ddg")),
+            brave_base_override: Some(format!("http://{addr}/brave")),
+        };
+        let out = tool
+            .execute(
+                Path::new("/tmp"),
+                &json!({ "query": "ghibli wallpaper" }),
+                CancellationToken::new(),
+            )
+            .await;
+        assert!(
+            !out.is_error,
+            "expected HTTP fallback success: {}",
+            out.output
+        );
+        assert!(out.output.contains("https://example.org/ghibli"));
+        assert!(out.summary.contains("via http"));
+        server.abort();
     }
 }

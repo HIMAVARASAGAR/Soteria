@@ -72,10 +72,51 @@ enum EffortColorRamp {
         }
     }
 
+    private static func hexRGB(_ hex: UInt32) -> (r: Double, g: Double, b: Double) {
+        (
+            r: Double((hex >> 16) & 0xFF) / 255.0,
+            g: Double((hex >> 8) & 0xFF) / 255.0,
+            b: Double(hex & 0xFF) / 255.0
+        )
+    }
+
+    private static func mix(
+        _ a: (r: Double, g: Double, b: Double),
+        _ b: (r: Double, g: Double, b: Double),
+        t: Double
+    ) -> (r: Double, g: Double, b: Double) {
+        let k = min(max(t, 0.0), 1.0)
+        return (
+            r: a.r + (b.r - a.r) * k,
+            g: a.g + (b.g - a.g) * k,
+            b: a.b + (b.b - a.b) * k
+        )
+    }
+
+    static func themeAccentRGB(at fraction: Double, isDark: Bool) -> (r: Double, g: Double, b: Double) {
+        let palette = SoteriaTheme.activePreset.palette(isDark: isDark)
+        let accent = hexRGB(palette.accentHex)
+        let secondary = hexRGB(palette.secondarySeriesHex)
+        let muted = mix(hexRGB(palette.textTertiaryHex), accent, t: isDark ? 0.58 : 0.62)
+        let peak = isDark
+            ? mix(accent, (1.0, 1.0, 1.0), t: 0.22)
+            : mix(accent, (0.0, 0.0, 0.0), t: 0.16)
+        let harmonizedPeak = (SoteriaTheme.activePreset == .warmPaper)
+            ? peak
+            : mix(peak, secondary, t: 0.28)
+        let t = min(max(fraction, 0.0), 1.0)
+        return t <= 0.5
+            ? mix(muted, accent, t: t / 0.5)
+            : mix(accent, harmonizedPeak, t: (t - 0.5) / 0.5)
+    }
+
     static func labelColor(fraction: Double, isOff: Bool) -> Color {
-        Color(nsColor: NSColor(name: nil) { appearance in
+        if isOff {
+            return SoteriaTheme.textTertiary
+        }
+        return Color(nsColor: NSColor(name: nil) { appearance in
             let isDark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-            let c = rgbComponents(at: fraction, isOff: isOff, isDark: isDark)
+            let c = themeAccentRGB(at: fraction, isDark: isDark)
             return NSColor(srgbRed: c.r, green: c.g, blue: c.b, alpha: 1.0)
         })
     }
@@ -89,8 +130,16 @@ enum EffortColorRamp {
             )
         }
         let clamped = min(max(fraction, 0.08), 1.0)
-        let leading = labelColor(fraction: max(0.0, clamped * 0.22), isOff: false)
-        let trailing = labelColor(fraction: clamped, isOff: false)
+        let leading = Color(nsColor: NSColor(name: nil) { appearance in
+            let isDark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            let c = themeAccentRGB(at: max(0.0, clamped * 0.22), isDark: isDark)
+            return NSColor(srgbRed: c.r, green: c.g, blue: c.b, alpha: 1.0)
+        })
+        let trailing = Color(nsColor: NSColor(name: nil) { appearance in
+            let isDark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            let c = themeAccentRGB(at: clamped, isDark: isDark)
+            return NSColor(srgbRed: c.r, green: c.g, blue: c.b, alpha: 1.0)
+        })
         return LinearGradient(
             colors: [leading, trailing],
             startPoint: .leading,
@@ -196,6 +245,7 @@ enum DotMatrixHalftone {
 struct ModelPickerPopover: View {
     @EnvironmentObject var state: AppState
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var showingModelSelector: Bool = false
     @State private var selectedProfileID: String?
     @State private var navigatingForward: Bool = true
@@ -259,15 +309,15 @@ struct ModelPickerPopover: View {
             }
         }
         .frame(width: isShowingEffortCard ? 292 : 332, height: isShowingEffortCard ? 118 : 324)
-        .background(SoteriaTheme.floating)
-        .overlay(
-            RoundedRectangle(cornerRadius: 18, style: .continuous)
-                .strokeBorder(SoteriaTheme.hairlineBorder, lineWidth: 1)
+        .soteriaMaterialSurface(
+            role: .popover,
+            in: RoundedRectangle(cornerRadius: 18, style: .continuous),
+            showBorder: true
         )
         .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
         .shadow(color: Color.black.opacity(colorScheme == .dark ? 0.36 : 0.12), radius: 22, x: 0, y: 8)
         .shadow(color: Color.black.opacity(colorScheme == .dark ? 0.20 : 0.05), radius: 3, x: 0, y: 1)
-        .animation(.spring(response: 0.28, dampingFraction: 0.84), value: isShowingEffortCard)
+        .animation(SoteriaMotion.resolve(SoteriaMotion.smooth, reduceMotion: reduceMotion), value: isShowingEffortCard)
         .onAppear {
             showingModelSelector = false
             if orderedGroups.count == 1 {
@@ -291,7 +341,7 @@ struct ModelPickerPopover: View {
                 navigatingForward = true
                 // Open directly on active provider's models if only 1 provider, else provider list
                 selectedProfileID = (orderedGroups.count == 1) ? orderedGroups.first?.profileID : nil
-                withAnimation(.spring(response: 0.28, dampingFraction: 0.84)) {
+                withAnimation(SoteriaMotion.resolve(SoteriaMotion.smooth, reduceMotion: reduceMotion)) {
                     showingModelSelector = true
                 }
             },
@@ -379,7 +429,7 @@ struct ModelPickerPopover: View {
             HStack(spacing: 7) {
                 Button {
                     navigatingForward = false
-                    withAnimation(.spring(response: 0.28, dampingFraction: 0.84)) {
+                    withAnimation(SoteriaMotion.resolve(SoteriaMotion.smooth, reduceMotion: reduceMotion)) {
                         showingModelSelector = false
                     }
                 } label: {
@@ -430,7 +480,7 @@ struct ModelPickerPopover: View {
                             ProviderLevelRow(group: group, isSyncing: state.isRefreshingModels) {
                                 navigatingForward = true
                                 modelQuery = ""
-                                withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
+                                withAnimation(SoteriaMotion.resolve(SoteriaMotion.smooth, reduceMotion: reduceMotion)) {
                                     selectedProfileID = group.profileID
                                 }
                             }
@@ -453,7 +503,7 @@ struct ModelPickerPopover: View {
                     Button {
                         navigatingForward = false
                         searchFocused = false
-                        withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
+                        withAnimation(SoteriaMotion.resolve(SoteriaMotion.smooth, reduceMotion: reduceMotion)) {
                             selectedProfileID = nil
                         }
                     } label: {
@@ -473,7 +523,7 @@ struct ModelPickerPopover: View {
                     Button {
                         navigatingForward = false
                         searchFocused = false
-                        withAnimation(.spring(response: 0.28, dampingFraction: 0.84)) {
+                        withAnimation(SoteriaMotion.resolve(SoteriaMotion.smooth, reduceMotion: reduceMotion)) {
                             showingModelSelector = false
                         }
                     } label: {
@@ -573,10 +623,10 @@ struct ModelPickerPopover: View {
                             ) {
                                 // Switch model without closing popover, update effort state,
                                 // and glide back to the compact Effort Card (active or greyed-out Default).
-                                NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .default)
+                                SoteriaHaptics.levelChange()
                                 Task {
                                     await state.selectModelFromPicker(profileID: group.profileID, model: model)
-                                    withAnimation(.spring(response: 0.28, dampingFraction: 0.84)) {
+                                    withAnimation(SoteriaMotion.resolve(SoteriaMotion.smooth, reduceMotion: reduceMotion)) {
                                         showingModelSelector = false
                                     }
                                 }
@@ -720,7 +770,7 @@ struct CodexEffortSlider: View {
 
         guard isHighestTier else {
             if showMaxTierWarning {
-                withAnimation(.easeOut(duration: 0.18)) {
+                withAnimation(SoteriaMotion.resolve(SoteriaMotion.snappy, reduceMotion: reduceMotion)) {
                     showMaxTierWarning = false
                 }
             }
@@ -734,21 +784,25 @@ struct CodexEffortSlider: View {
             guard !Task.isCancelled, previewIndex == efforts.count - 1 else { return }
 
             shimmerPhase = 1.35
-            withAnimation(.easeOut(duration: 0.18)) {
+            withAnimation(SoteriaMotion.resolve(SoteriaMotion.snappy, reduceMotion: reduceMotion)) {
                 showMaxTierWarning = true
             }
 
-            for sweep in 0..<2 {
-                guard !Task.isCancelled else { return }
-                shimmerPhase = 1.35
-                withAnimation(.easeInOut(duration: 0.62)) {
-                    shimmerPhase = -0.35
+            if !reduceMotion {
+                for sweep in 0..<2 {
+                    guard !Task.isCancelled else { return }
+                    shimmerPhase = 1.35
+                    withAnimation(SoteriaMotion.resolve(SoteriaMotion.smooth, reduceMotion: reduceMotion)) {
+                        shimmerPhase = -0.35
+                    }
+                    try? await Task.sleep(nanoseconds: sweep == 0 ? 660_000_000 : 700_000_000)
                 }
-                try? await Task.sleep(nanoseconds: sweep == 0 ? 660_000_000 : 700_000_000)
+            } else {
+                try? await Task.sleep(nanoseconds: 1_200_000_000)
             }
 
             guard !Task.isCancelled else { return }
-            withAnimation(.easeInOut(duration: 0.28)) {
+            withAnimation(SoteriaMotion.resolve(SoteriaMotion.smooth, reduceMotion: reduceMotion)) {
                 showMaxTierWarning = false
             }
         }
@@ -849,7 +903,7 @@ struct CodexEffortSlider: View {
                     : 0.0
                 let animMix = animationIntensity
                 let springAnim: Animation? = (dragFraction == nil)
-                    ? .spring(response: 0.26, dampingFraction: 0.80)
+                    ? SoteriaMotion.resolve(SoteriaMotion.snappy, reduceMotion: reduceMotion)
                     : nil
 
                 ZStack(alignment: .leading) {
@@ -916,8 +970,8 @@ struct CodexEffortSlider: View {
                         Circle()
                             .fill(
                                 isReasoningSupported
-                                    ? Color(lightHex: 0xFFFFFF, darkHex: 0xF5F3EE)
-                                    : Color(lightHex: 0xEAE6DC, darkHex: 0x353430)
+                                    ? SoteriaTheme.elevated
+                                    : SoteriaTheme.surfaceHover
                             )
                             .frame(width: thumbDiameter, height: thumbDiameter)
                             .overlay(
@@ -957,7 +1011,7 @@ struct CodexEffortSlider: View {
                             dragFraction = raw
                             let idx = Self.tierIndex(for: raw, count: efforts.count)
                             if idx != previewIndex {
-                                NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .default)
+                                SoteriaHaptics.levelChange()
                                 previewIndex = idx
                                 evaluateMaxTierDwell(for: idx)
                             } else if wasIdle && idx == efforts.count - 1 {
@@ -971,12 +1025,12 @@ struct CodexEffortSlider: View {
                             let raw = min(max(Double((value.location.x - inset) / usable), 0.0), 1.0)
                             let idx = Self.tierIndex(for: raw, count: efforts.count)
                             if idx != previewIndex {
-                                NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .default)
+                                SoteriaHaptics.levelChange()
                                 previewIndex = idx
                                 evaluateMaxTierDwell(for: idx)
                             }
                             let committed = efforts[idx]
-                            withAnimation(.spring(response: 0.26, dampingFraction: 0.80)) {
+                            withAnimation(SoteriaMotion.resolve(SoteriaMotion.snappy, reduceMotion: reduceMotion)) {
                                 dragFraction = nil
                             }
                             // Commit to Rust daemon ONLY on drag release
@@ -1017,6 +1071,10 @@ struct CodexEffortSlider: View {
     private func animatedEnergyCanvas(now: TimeInterval, intensity: Double) -> some View {
         Canvas { context, size in
             let isDark = (colorScheme == .dark)
+            let accentTint = EffortColorRamp.themeAccentRGB(at: 0.85, isDark: isDark)
+            let sheenR = accentTint.r + (1.0 - accentTint.r) * (isDark ? 0.68 : 0.62)
+            let sheenG = accentTint.g + (1.0 - accentTint.g) * (isDark ? 0.68 : 0.62)
+            let sheenB = accentTint.b + (1.0 - accentTint.b) * (isDark ? 0.68 : 0.62)
 
             // Layer 1: Sweeping soft specular highlight band gliding rightward toward the thumb
             let sweepCycle = (now * 0.48).truncatingRemainder(dividingBy: 1.45) - 0.22
@@ -1030,9 +1088,9 @@ struct CodexEffortSlider: View {
             )
             let sheenPeak = Color(
                 .sRGB,
-                red: isDark ? 0.72 : 0.68,
-                green: isDark ? 0.98 : 0.96,
-                blue: isDark ? 0.93 : 0.90,
+                red: sheenR,
+                green: sheenG,
+                blue: sheenB,
                 opacity: (isDark ? 0.22 : 0.24) * intensity
             )
             context.fill(
@@ -1053,10 +1111,10 @@ struct CodexEffortSlider: View {
                 let topRowCenterY = (size.height - totalGridH) * 0.5
                 let rightAnchor = max(0, size.width - (thumbDiameter + 4.5))
 
-                // Luminous seafoam-ivory micro-pixel tint harmonized with Soteria mineral teal
-                let pixelR = isDark ? 0.78 : 0.72
-                let pixelG = isDark ? 0.99 : 0.97
-                let pixelB = isDark ? 0.95 : 0.92
+                // Luminous accent-tinted micro-pixel highlight harmonized with active theme preset
+                let pixelR = accentTint.r + (1.0 - accentTint.r) * (isDark ? 0.78 : 0.72)
+                let pixelG = accentTint.g + (1.0 - accentTint.g) * (isDark ? 0.78 : 0.72)
+                let pixelB = accentTint.b + (1.0 - accentTint.b) * (isDark ? 0.78 : 0.72)
 
                 for col in 0..<cols {
                     let revIdx = cols - 1 - col
@@ -1080,7 +1138,7 @@ struct CodexEffortSlider: View {
                 }
             }
 
-            // Layer 3: Continuous leftward-streaming luminous ceramic stardust motes
+            // Layer 3: Continuous leftward-streaming luminous stardust motes
             let moteCount = max(6, Int((18.0 * intensity).rounded()))
             for i in 0..<moteCount {
                 guard let mote = DotMatrixHalftone.moteState(
@@ -1092,7 +1150,7 @@ struct CodexEffortSlider: View {
                     intensity: intensity
                 ) else { continue }
 
-                // Soft outer seafoam halo
+                // Soft outer accent-tinted halo
                 let glowRect = CGRect(
                     x: mote.x - mote.radius * 2.2,
                     y: mote.y - mote.radius * 2.2,
@@ -1101,7 +1159,7 @@ struct CodexEffortSlider: View {
                 )
                 context.fill(
                     Path(ellipseIn: glowRect),
-                    with: .color(Color(.sRGB, red: 0.68, green: 0.98, blue: 0.93, opacity: mote.alpha * 0.28))
+                    with: .color(Color(.sRGB, red: sheenR, green: sheenG, blue: sheenB, opacity: mote.alpha * 0.28))
                 )
 
                 // Crisp warm-ceramic ivory core

@@ -10,7 +10,8 @@ SWIFT_DIR="$PWD/macos/SoteriaApp"
 APP_OUT="$PWD/target/macos/Soteria.app"
 BUNDLE_ID="${SOTERIA_BUNDLE_ID:-in.himavarasagar.soteria}"
 DEFAULT_CODESIGN_ID="Soteria Local Dev"
-REQUESTED_CODESIGN_ID="${CODESIGN_IDENTITY:-$DEFAULT_CODESIGN_ID}"
+USER_CODESIGN_ID="${SOTERIA_CODESIGN_IDENTITY:-${CODESIGN_IDENTITY:-}}"
+REQUESTED_CODESIGN_ID="${USER_CODESIGN_ID:-$DEFAULT_CODESIGN_ID}"
 
 if [[ ! -f "$PWD/macos/AppIcon.icns" ]]; then
   echo "==> Generating macOS AppIcon.icns..."
@@ -49,10 +50,10 @@ RESOLVED_CODESIGN_ID="$REQUESTED_CODESIGN_ID"
 PERSISTENT_CERT_MISSING=0
 
 if [[ "$REQUESTED_CODESIGN_ID" == "-" ]]; then
-  echo "WARN: CODESIGN_IDENTITY='-' forces ad-hoc signing; macOS TCC permissions will re-prompt after rebuilds." >&2
+  echo "WARN: SOTERIA_CODESIGN_IDENTITY='-' forces ad-hoc signing; macOS TCC permissions will re-prompt after rebuilds." >&2
 elif ! grep -Fq "\"$REQUESTED_CODESIGN_ID\"" <<<"$AVAILABLE_IDENTITIES" && ! grep -Fq "$REQUESTED_CODESIGN_ID" <<<"$AVAILABLE_IDENTITIES"; then
   APPLE_DEV_ID="$(grep -Eo '"Apple Development:[^"]+"' <<<"$AVAILABLE_IDENTITIES" | head -n 1 | tr -d '"' || true)"
-  if [[ -z "${CODESIGN_IDENTITY:-}" && -n "$APPLE_DEV_ID" ]]; then
+  if [[ -z "$USER_CODESIGN_ID" && -n "$APPLE_DEV_ID" ]]; then
     echo "==> '$DEFAULT_CODESIGN_ID' not found; using persistent Keychain identity: $APPLE_DEV_ID"
     RESOLVED_CODESIGN_ID="$APPLE_DEV_ID"
   else
@@ -126,7 +127,7 @@ Identity "$REQUESTED_CODESIGN_ID" was not found in your Keychain, so this build
 used fallback signing. Because ad-hoc CDHashes change every rebuild, macOS will
 re-prompt for Accessibility and Screen Recording until a persistent cert is used.
 
-1. Create "$DEFAULT_CODESIGN_ID" once (or set CODESIGN_IDENTITY to an existing
+1. Create "$DEFAULT_CODESIGN_ID" once (or set SOTERIA_CODESIGN_IDENTITY to an existing
    Keychain identity such as an "Apple Development: ..." certificate):
    - Open Keychain Access -> menu bar: Keychain Access > Certificate Assistant >
      Create a Certificate...

@@ -1,5 +1,28 @@
 import Foundation
 
+/// Tracks local selection for a `select` visual control without auto-submitting on picker change.
+public struct SelectControlState: Equatable {
+    public var selectedOption: String
+    public let action: String
+    public private(set) var submittedValues: [String] = []
+
+    public init(options: [String], initialValue: String, action: String) {
+        self.selectedOption = VisualBlockValidator.resolveSelectDefault(initialValue, in: options)
+        self.action = action
+    }
+
+    public mutating func select(_ option: String) {
+        selectedOption = option
+    }
+
+    @discardableResult
+    public mutating func submit() -> (action: String, value: String)? {
+        guard !selectedOption.isEmpty else { return nil }
+        submittedValues.append(selectedOption)
+        return (action, selectedOption)
+    }
+}
+
 public enum VisualEngineLimits {
     public static let protocolVersion = "1.0"
     public static let maxIDLength = 128
@@ -493,13 +516,12 @@ public enum VisualBlockValidator {
                 return fail(block.id, "control", "Unsupported system settings target '\(payloadVal)'")
             }
             let options = ((props["options"] as? [Any]) ?? []).map { stringify($0) }
+            var resolvedPayloadVal = payloadVal
             if ctrlType == "select" {
                 guard !options.isEmpty, options.count <= VisualEngineLimits.maxControlOptions else {
                     return fail(block.id, "control", "Select control options out of bounds")
                 }
-                if !payloadVal.isEmpty && !options.contains(payloadVal) {
-                    return fail(block.id, "control", "Select default '\(payloadVal)' not in options")
-                }
+                resolvedPayloadVal = Self.resolveSelectDefault(payloadVal, in: options)
             }
             let minVal = finiteDouble(props["min"]) ?? 0.0
             let maxVal = finiteDouble(props["max"]) ?? 100.0
@@ -515,7 +537,7 @@ public enum VisualBlockValidator {
                     controlType: ctrlType,
                     label: label,
                     action: action,
-                    payloadValue: payloadVal,
+                    payloadValue: resolvedPayloadVal,
                     options: options,
                     min: minVal,
                     max: maxVal,
@@ -609,6 +631,30 @@ public enum VisualBlockValidator {
             return d.isFinite ? d : nil
         }
         return nil
+    }
+
+    /// Resolves a `select` control's default value resiliently without failing the block:
+    /// exact match -> case-insensitive match -> normalized separator match -> `options.first`.
+    public static func resolveSelectDefault(_ rawDefault: String, in options: [String]) -> String {
+        guard !options.isEmpty else { return "" }
+        let trimmed = rawDefault.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return options[0] }
+        if options.contains(trimmed) { return trimmed }
+        if let ci = options.first(where: { $0.caseInsensitiveCompare(trimmed) == .orderedSame }) {
+            return ci
+        }
+        let norm: (String) -> String = { s in
+            s.lowercased()
+                .replacingOccurrences(of: "_", with: " ")
+                .replacingOccurrences(of: "-", with: " ")
+                .split(whereSeparator: \.isWhitespace)
+                .joined(separator: " ")
+        }
+        let targetNorm = norm(trimmed)
+        if !targetNorm.isEmpty, let fuzzy = options.first(where: { norm($0) == targetNorm }) {
+            return fuzzy
+        }
+        return options[0]
     }
 
     private static func stringify(_ raw: Any) -> String {
@@ -718,30 +764,399 @@ public struct MarkdownListItem: Identifiable, Equatable {
     public let children: [MarkdownListItem]
 }
 
+public struct MarkdownImageItem: Identifiable, Equatable {
+    public let id: String
+    public let alt: String
+    public let url: String
+    public let isRemoteHTTPS: Bool
+
+    public var isLocalFile: Bool { !isRemoteHTTPS }
+
+    public init(id: String, alt: String, url: String, isRemoteHTTPS: Bool) {
+        self.id = id
+        self.alt = alt
+        self.url = url
+        self.isRemoteHTTPS = isRemoteHTTPS
+    }
+}
+
 public enum TranscriptSegment: Identifiable, Equatable {
     case heading(id: String, level: Int, text: String)
     case paragraph(id: String, text: String)
+    case mathBlock(id: String, latex: String)
+    case images(id: String, items: [MarkdownImageItem])
     case list(id: String, ordered: Bool, items: [MarkdownListItem])
     case blockquote(id: String, text: String)
     case divider(id: String)
     case code(id: String, language: String, code: String)
     case table(id: String, columns: [TableColumnSpec], rows: [[String]])
     case visual(id: String, block: ValidatedVisualBlock)
+    case visualLoading(id: String)
     case fallback(id: String, error: VisualFallbackError)
 
     public var id: String {
         switch self {
         case .heading(let id, _, _),
              .paragraph(let id, _),
+             .mathBlock(let id, _),
+             .images(let id, _),
              .list(let id, _, _),
              .blockquote(let id, _),
              .divider(let id),
              .code(let id, _, _),
              .table(let id, _, _),
              .visual(let id, _),
+             .visualLoading(let id),
              .fallback(let id, _):
             return id
         }
+    }
+}
+
+public struct NumericChartPoint: Identifiable, Equatable {
+    public let id: Int
+    public let xValue: Double
+    public let xLabel: String
+    public let series: String
+    public let value: Double
+}
+
+public enum VisualChartHelpers {
+    /// Returns numeric X points when every point's `xLabel` parses cleanly as a finite `Double`
+    /// with at least 2 distinct X positions; otherwise `nil` (categorical axis).
+    public static func numericPoints(from points: [ChartPointData]) -> [NumericChartPoint]? {
+        guard !points.isEmpty else { return nil }
+        var converted: [NumericChartPoint] = []
+        converted.reserveCapacity(points.count)
+        var distinct = Set<Double>()
+        for pt in points {
+            let trimmed = pt.xLabel.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty, let num = Double(trimmed), num.isFinite else {
+                return nil
+            }
+            distinct.insert(num)
+            converted.append(NumericChartPoint(
+                id: pt.id,
+                xValue: num,
+                xLabel: pt.xLabel,
+                series: pt.series,
+                value: pt.value
+            ))
+        }
+        guard distinct.count >= 2 else { return nil }
+        return converted
+    }
+}
+
+/// Lightweight, dependency-free LaTeX-to-Unicode math formatter that handles inline `$...$`
+/// (without breaking currency like `$50` or `$100`) and display `$$...$$` formulas cleanly.
+public enum MathTextFormatter {
+    private static let greekAndSymbols: [(String, String)] = [
+        // Longest command names first so prefixes never shadow longer names.
+        ("\\Rightarrow", "⇒"), ("\\rightarrow", "→"), ("\\Leftarrow", "⇐"), ("\\leftarrow", "←"),
+        ("\\leftrightarrow", "↔"), ("\\varepsilon", "ε"), ("\\vartheta", "θ"), ("\\varphi", "φ"),
+        ("\\epsilon", "ε"), ("\\lambda", "λ"), ("\\Lambda", "Λ"), ("\\approx", "≈"),
+        ("\\partial", "∂"), ("\\forall", "∀"), ("\\exists", "∃"), ("\\subset", "⊂"),
+        ("\\notin", "∉"), ("\\equiv", "≡"), ("\\infty", "∞"), ("\\nabla", "∇"),
+        ("\\times", "×"), ("\\alpha", "α"), ("\\gamma", "γ"), ("\\Gamma", "Γ"),
+        ("\\delta", "δ"), ("\\Delta", "Δ"), ("\\theta", "θ"), ("\\Theta", "Θ"),
+        ("\\kappa", "κ"), ("\\sigma", "σ"), ("\\Sigma", "Σ"), ("\\omega", "ω"),
+        ("\\Omega", "Ω"), ("\\cdot", "·"), ("\\beta", "β"), ("\\zeta", "ζ"),
+        ("\\circ", "°"), ("\\quad", " "), ("\\qquad", "  "), ("\\ldots", "…"),
+        ("\\cdots", "…"), ("\\leq", "≤"), ("\\geq", "≥"), ("\\neq", "≠"),
+        ("\\div", "÷"), ("\\sum", "∑"), ("\\prod", "∏"), ("\\int", "∫"),
+        ("\\eta", "η"), ("\\rho", "ρ"), ("\\tau", "τ"), ("\\phi", "φ"),
+        ("\\Phi", "Φ"), ("\\chi", "χ"), ("\\psi", "ψ"), ("\\Psi", "Ψ"),
+        ("\\sin", "sin"), ("\\cos", "cos"), ("\\tan", "tan"), ("\\exp", "exp"),
+        ("\\log", "log"), ("\\ln", "ln"), ("\\max", "max"), ("\\min", "min"),
+        ("\\pm", "±"), ("\\mp", "∓"), ("\\le", "≤"), ("\\ge", "≥"),
+        ("\\ne", "≠"), ("\\to", "→"), ("\\mu", "μ"), ("\\nu", "ν"),
+        ("\\xi", "ξ"), ("\\pi", "π"), ("\\Pi", "Π"), ("\\in", "∈"),
+        ("\\left", ""), ("\\right", ""), ("\\Big", ""), ("\\big", ""),
+        ("\\,", " "), ("\\;", " "), ("\\!", ""),
+    ]
+
+    private static let superscriptMap: [Character: Character] = [
+        "0": "⁰", "1": "¹", "2": "²", "3": "³", "4": "⁴",
+        "5": "⁵", "6": "⁶", "7": "⁷", "8": "⁸", "9": "⁹",
+        "+": "⁺", "-": "⁻", "=": "⁼", "(": "⁽", ")": "⁾",
+        "n": "ⁿ", "i": "ⁱ", "t": "ᵗ", "x": "ˣ", "a": "ᵃ",
+        "b": "ᵇ", "c": "ᶜ", "d": "ᵈ", "e": "ᵉ", "k": "ᵏ",
+        "m": "ᵐ", "p": "ᵖ", "r": "ʳ", "s": "ˢ", "y": "ʸ",
+    ]
+
+    private static let subscriptMap: [Character: Character] = [
+        "0": "₀", "1": "₁", "2": "₂", "3": "₃", "4": "₄",
+        "5": "₅", "6": "₆", "7": "₇", "8": "₈", "9": "₉",
+        "+": "₊", "-": "₋", "=": "₌", "(": "₍", ")": "₎",
+        "a": "ₐ", "e": "ₑ", "h": "ₕ", "i": "ᵢ", "j": "ⱼ",
+        "k": "ₖ", "l": "ₗ", "m": "ₘ", "n": "ₙ", "o": "ₒ",
+        "p": "ₚ", "r": "ᵣ", "s": "ₛ", "t": "ₜ", "u": "ᵤ",
+        "v": "ᵥ", "x": "ₓ",
+    ]
+
+    /// Replaces valid inline `$...$` expressions inside prose while preserving currency like `$100`.
+    public static func renderInlineMath(in text: String) -> String {
+        guard text.contains("$") else { return text }
+        var output = ""
+        var i = text.startIndex
+        while i < text.endIndex {
+            let ch = text[i]
+            if ch == "\\" {
+                let next = text.index(after: i)
+                if next < text.endIndex, text[next] == "$" {
+                    output.append("$")
+                    i = text.index(after: next)
+                    continue
+                }
+            }
+            if ch == "$",
+               let next = Optional(text.index(after: i)), next < text.endIndex,
+               text[next] != "$", !text[next].isWhitespace,
+               let closeIdx = findClosingDollar(in: text, startingAt: next) {
+                let inner = String(text[next..<closeIdx])
+                if looksLikeMathExpression(inner) {
+                    output.append(format(inner))
+                    i = text.index(after: closeIdx)
+                    continue
+                }
+            }
+            output.append(ch)
+            i = text.index(after: i)
+        }
+        return output
+    }
+
+    private static func findClosingDollar(in text: String, startingAt start: String.Index) -> String.Index? {
+        var cursor = start
+        while cursor < text.endIndex {
+            if text[cursor] == "\\" {
+                cursor = text.index(after: cursor)
+                if cursor < text.endIndex { cursor = text.index(after: cursor) }
+                continue
+            }
+            if text[cursor] == "$" {
+                let prev = text.index(before: cursor)
+                guard !text[prev].isWhitespace else { return nil }
+                let after = text.index(after: cursor)
+                if after < text.endIndex, text[after].isNumber {
+                    return nil
+                }
+                return cursor
+            }
+            cursor = text.index(after: cursor)
+        }
+        return nil
+    }
+
+    private static func looksLikeMathExpression(_ raw: String) -> Bool {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed.count <= 200 else { return false }
+        // Reject currency values / spans like `50`, `1,200.50`, or `50 and `
+        let numericOnly = trimmed.allSatisfy { $0.isNumber || $0 == "," || $0 == "." }
+        if numericOnly { return false }
+        let mathSignals = "\\^_=+-*/<>()[]{}±×÷≤≥≠≈√ωζηαβγθ"
+        if trimmed.contains(where: { mathSignals.contains($0) }) {
+            return true
+        }
+        // Single Latin letter like `$x$`, `$t$`, `$Q$`
+        if trimmed.count == 1, let first = trimmed.first, first.isLetter {
+            return true
+        }
+        return false
+    }
+
+    /// Formats a LaTeX math expression into crisp Unicode mathematical notation.
+    public static func format(_ raw: String) -> String {
+        var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        s = replaceWrapper(s, command: "\\text") { $0 }
+        s = replaceWrapper(s, command: "\\mathrm") { $0 }
+        s = replaceWrapper(s, command: "\\mathbf") { $0 }
+        s = replaceWrapper(s, command: "\\mathit") { $0 }
+        s = replaceFractions(s)
+        s = replaceWrapper(s, command: "\\sqrt") { inner in
+            let trimmed = inner.trimmingCharacters(in: .whitespaces)
+            return trimmed.count == 1 ? "√\(trimmed)" : "√(\(trimmed))"
+        }
+        for (cmd, repl) in greekAndSymbols {
+            s = s.replacingOccurrences(of: cmd, with: repl)
+        }
+        s = replaceScript(s, marker: "^", table: superscriptMap)
+        s = replaceScript(s, marker: "_", table: subscriptMap)
+        s = s.replacingOccurrences(of: "{", with: "")
+            .replacingOccurrences(of: "}", with: "")
+        return s.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+    }
+
+    private static func readBraceGroup(in s: String, from openIdx: String.Index) -> (content: String, end: String.Index)? {
+        guard openIdx < s.endIndex, s[openIdx] == "{" else { return nil }
+        var depth = 0
+        var cursor = openIdx
+        let innerStart = s.index(after: openIdx)
+        while cursor < s.endIndex {
+            if s[cursor] == "{" { depth += 1 }
+            else if s[cursor] == "}" {
+                depth -= 1
+                if depth == 0 {
+                    return (String(s[innerStart..<cursor]), s.index(after: cursor))
+                }
+            }
+            cursor = s.index(after: cursor)
+        }
+        return nil
+    }
+
+    private static func replaceWrapper(_ input: String, command: String, transform: (String) -> String) -> String {
+        var s = input
+        while let range = s.range(of: command) {
+            let openIdx = range.upperBound
+            guard let group = readBraceGroup(in: s, from: openIdx) else { break }
+            s.replaceSubrange(range.lowerBound..<group.end, with: transform(group.content))
+        }
+        return s
+    }
+
+    private static func replaceFractions(_ input: String) -> String {
+        var s = input
+        for cmd in ["\\dfrac", "\\tfrac", "\\frac"] {
+            while let range = s.range(of: cmd) {
+                var cursor = range.upperBound
+                while cursor < s.endIndex, s[cursor].isWhitespace { cursor = s.index(after: cursor) }
+                guard let num = readBraceGroup(in: s, from: cursor) else { break }
+                var denStart = num.end
+                while denStart < s.endIndex, s[denStart].isWhitespace { denStart = s.index(after: denStart) }
+                guard let den = readBraceGroup(in: s, from: denStart) else { break }
+                let n = num.content.trimmingCharacters(in: .whitespaces)
+                let d = den.content.trimmingCharacters(in: .whitespaces)
+                let nFmt = (n.count <= 2 || !n.contains(" ")) ? n : "(\(n))"
+                let dFmt = (d.count <= 2 || !d.contains(" ")) ? d : "(\(d))"
+                s.replaceSubrange(range.lowerBound..<den.end, with: "\(nFmt)/\(dFmt)")
+            }
+        }
+        return s
+    }
+
+    private static func replaceScript(_ input: String, marker: Character, table: [Character: Character]) -> String {
+        var out = ""
+        var i = input.startIndex
+        while i < input.endIndex {
+            if input[i] == marker {
+                let next = input.index(after: i)
+                if next < input.endIndex {
+                    let rawScript: String
+                    let after: String.Index
+                    if input[next] == "{", let group = readBraceGroup(in: input, from: next) {
+                        rawScript = group.content
+                        after = group.end
+                    } else {
+                        rawScript = String(input[next])
+                        after = input.index(after: next)
+                    }
+                    let mapped = rawScript.map { table[$0] }
+                    if mapped.allSatisfy({ $0 != nil }) {
+                        out.append(contentsOf: mapped.compactMap { $0 })
+                    } else {
+                        out.append(marker)
+                        out.append(rawScript.count == 1 ? rawScript : "(\(rawScript))")
+                    }
+                    i = after
+                    continue
+                }
+            }
+            out.append(input[i])
+            i = input.index(after: i)
+        }
+        return out
+    }
+}
+
+/// Thread-safe in-memory cache for parsed Markdown ASTs & validated `soteria-ui` blocks,
+/// keyed deterministically by `(messageID, FNV-1a contentHash)` so scrolling messages back
+/// into the viewport never re-parses Markdown or re-decodes JSON on the main thread.
+public final class TranscriptParseCache: @unchecked Sendable {
+    public static let shared = TranscriptParseCache()
+
+    private final class EntryBox {
+        let segments: [TranscriptSegment]
+        init(_ segments: [TranscriptSegment]) {
+            self.segments = segments
+        }
+    }
+
+    private let cache = NSCache<NSString, EntryBox>()
+    private let statsLock = NSLock()
+    private var _hits: Int = 0
+    private var _misses: Int = 0
+
+    public init(countLimit: Int = 250) {
+        cache.countLimit = countLimit
+    }
+
+    public var hits: Int {
+        statsLock.lock()
+        defer { statsLock.unlock() }
+        return _hits
+    }
+
+    public var misses: Int {
+        statsLock.lock()
+        defer { statsLock.unlock() }
+        return _misses
+    }
+
+    public func reset() {
+        cache.removeAllObjects()
+        statsLock.lock()
+        _hits = 0
+        _misses = 0
+        statsLock.unlock()
+    }
+
+    /// Computes a deterministic 64-bit FNV-1a hex fingerprint of markdown text and attached blocks.
+    public static func contentFingerprint(markdown: String, attachedBlocks: [VisualBlock]) -> String {
+        var hash: UInt64 = 0xcbf29ce484222325
+        let prime: UInt64 = 0x100000001b3
+        func feed(_ bytes: some Sequence<UInt8>) {
+            for b in bytes {
+                hash ^= UInt64(b)
+                hash = hash &* prime
+            }
+        }
+        feed(markdown.utf8)
+        feed([0xff])
+        for blk in attachedBlocks {
+            feed(blk.id.utf8)
+            feed([0x3a])
+            feed(blk.component.rawName.utf8)
+            feed([0x3a])
+            feed(String(blk.revision).utf8)
+            feed([0x3b])
+        }
+        return String(hash, radix: 16)
+    }
+
+    public func segments(
+        cacheKey: String?,
+        markdown: String,
+        attachedBlocks: [VisualBlock] = []
+    ) -> [TranscriptSegment] {
+        guard let cacheKey, !cacheKey.isEmpty else {
+            return TranscriptParser.parse(markdown: markdown, attachedBlocks: attachedBlocks)
+        }
+        let fp = Self.contentFingerprint(markdown: markdown, attachedBlocks: attachedBlocks)
+        let key = "\(cacheKey)::\(fp)" as NSString
+        if let hit = cache.object(forKey: key) {
+            statsLock.lock()
+            _hits += 1
+            statsLock.unlock()
+            return hit.segments
+        }
+        let parsed = TranscriptParser.parse(markdown: markdown, attachedBlocks: attachedBlocks)
+        cache.setObject(EntryBox(parsed), forKey: key)
+        statsLock.lock()
+        _misses += 1
+        statsLock.unlock()
+        return parsed
     }
 }
 
@@ -774,9 +1189,11 @@ public enum TranscriptParser {
                 let lang = String(trimmed.dropFirst(3)).trimmingCharacters(in: .whitespaces).lowercased()
                 idx += 1
                 var codeLines: [String] = []
+                var closedFence = false
                 while idx < lines.count {
                     if lines[idx].trimmingCharacters(in: .whitespaces).hasPrefix("```") {
                         idx += 1
+                        closedFence = true
                         break
                     }
                     codeLines.append(lines[idx])
@@ -793,11 +1210,56 @@ public enum TranscriptParser {
                         case .failure(let err):
                             segments.append(.fallback(id: nextID("fb"), error: err))
                         }
+                    } else if !closedFence {
+                        // Still streaming the fenced visual payload — never leak raw JSON syntax.
+                        segments.append(.visualLoading(id: nextID("uiload")))
                     } else {
-                        segments.append(.code(id: nextID("code"), language: lang, code: body))
+                        segments.append(.fallback(
+                            id: nextID("fb"),
+                            error: VisualFallbackError(
+                                id: "soteria-ui",
+                                componentName: "soteria-ui",
+                                reason: "Incomplete or invalid JSON payload"
+                            )
+                        ))
                     }
                 } else {
                     segments.append(.code(id: nextID("code"), language: lang, code: body))
+                }
+                continue
+            }
+
+            // 1b. Display math block ($$ ... $$ single-line or multi-line)
+            if trimmed.hasPrefix("$$") {
+                let afterOpen = String(trimmed.dropFirst(2))
+                if let closeRange = afterOpen.range(of: "$$") {
+                    let latex = String(afterOpen[..<closeRange.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !latex.isEmpty {
+                        segments.append(.mathBlock(id: nextID("math"), latex: latex))
+                    }
+                    idx += 1
+                    continue
+                }
+                var mathLines: [String] = []
+                if !afterOpen.trimmingCharacters(in: .whitespaces).isEmpty {
+                    mathLines.append(afterOpen)
+                }
+                idx += 1
+                while idx < lines.count {
+                    let cur = lines[idx]
+                    let ct = cur.trimmingCharacters(in: .whitespaces)
+                    if let closeRange = ct.range(of: "$$") {
+                        let beforeClose = String(ct[..<closeRange.lowerBound]).trimmingCharacters(in: .whitespaces)
+                        if !beforeClose.isEmpty { mathLines.append(beforeClose) }
+                        idx += 1
+                        break
+                    }
+                    mathLines.append(cur)
+                    idx += 1
+                }
+                let latex = mathLines.joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines)
+                if !latex.isEmpty {
+                    segments.append(.mathBlock(id: nextID("math"), latex: latex))
                 }
                 continue
             }
@@ -893,15 +1355,35 @@ public enum TranscriptParser {
                 continue
             }
 
-            // 7. Paragraph block (merges wrapped paragraph lines cleanly until blank line or block opener)
+            // 6b. Consecutive standalone Markdown image lines (remote https:// or local files)
+            if let firstImages = extractOnlyImages(from: trimmed, idGen: { nextID("img") }), !firstImages.isEmpty {
+                var gallery = firstImages
+                idx += 1
+                while idx < lines.count {
+                    let nextTrimmed = lines[idx].trimmingCharacters(in: .whitespaces)
+                    guard !nextTrimmed.isEmpty,
+                          let more = extractOnlyImages(from: nextTrimmed, idGen: { nextID("img") }),
+                          !more.isEmpty else { break }
+                    gallery.append(contentsOf: more)
+                    idx += 1
+                }
+                segments.append(.images(id: nextID("imgs"), items: gallery))
+                continue
+            }
+
+            // 7. Paragraph block (merges wrapped paragraph lines cleanly until blank line or block opener;
+            // splits out any inline Markdown images so they render as real image cards instead of bare alt text).
             var paraLines: [String] = []
             while idx < lines.count {
                 let l = lines[idx]
                 let lt = l.trimmingCharacters(in: .whitespaces)
-                if lt.isEmpty || lt.hasPrefix("```") || lt.hasPrefix(">") || lt == "---" || lt == "***" || lt == "___" {
+                if lt.isEmpty || lt.hasPrefix("```") || lt.hasPrefix("$$") || lt.hasPrefix(">") || lt == "---" || lt == "***" || lt == "___" {
                     break
                 }
                 if parseHeading(lt) != nil || parseListMarker(l) != nil {
+                    break
+                }
+                if extractOnlyImages(from: lt, idGen: { "probe" }) != nil {
                     break
                 }
                 if lt.hasPrefix("|"), idx + 1 < lines.count, isTableSeparator(lines[idx + 1]) {
@@ -912,7 +1394,7 @@ public enum TranscriptParser {
             }
             let paraText = paraLines.joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines)
             if !paraText.isEmpty {
-                segments.append(.paragraph(id: nextID("p"), text: paraText))
+                appendParagraphWithInlineImages(paraText, into: &segments, nextID: nextID)
             } else {
                 idx += 1
             }
@@ -928,6 +1410,174 @@ public enum TranscriptParser {
         }
 
         return segments
+    }
+
+    /// Scans one Markdown image token `![alt](url "optional title")` starting at `start`,
+    /// supporting angle-bracketed destinations and balanced parentheses in URLs (e.g. Wikimedia).
+    private static func scanMarkdownImage(
+        in text: String,
+        from start: String.Index
+    ) -> (alt: String, url: String, nextIndex: String.Index)? {
+        guard start < text.endIndex, text[start] == "!" else { return nil }
+        let openBracket = text.index(after: start)
+        guard openBracket < text.endIndex, text[openBracket] == "[" else { return nil }
+
+        var cursor = text.index(after: openBracket)
+        var bracketDepth = 1
+        while cursor < text.endIndex, bracketDepth > 0 {
+            let ch = text[cursor]
+            if ch == "\\" {
+                cursor = text.index(after: cursor)
+                if cursor < text.endIndex { cursor = text.index(after: cursor) }
+                continue
+            }
+            if ch == "[" { bracketDepth += 1 }
+            else if ch == "]" { bracketDepth -= 1 }
+            if bracketDepth > 0 {
+                cursor = text.index(after: cursor)
+            }
+        }
+        guard bracketDepth == 0 else { return nil }
+        let closeBracket = cursor
+        let alt = String(text[text.index(after: openBracket)..<closeBracket])
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let openParen = text.index(after: closeBracket)
+        guard openParen < text.endIndex, text[openParen] == "(" else { return nil }
+
+        var urlCursor = text.index(after: openParen)
+        while urlCursor < text.endIndex, text[urlCursor].isWhitespace {
+            urlCursor = text.index(after: urlCursor)
+        }
+        guard urlCursor < text.endIndex else { return nil }
+
+        let dest: String
+        if text[urlCursor] == "<" {
+            let angleStart = text.index(after: urlCursor)
+            guard let angleEnd = text[angleStart...].firstIndex(of: ">") else { return nil }
+            dest = String(text[angleStart..<angleEnd]).trimmingCharacters(in: .whitespaces)
+            urlCursor = text.index(after: angleEnd)
+            while urlCursor < text.endIndex, text[urlCursor] != ")" {
+                urlCursor = text.index(after: urlCursor)
+            }
+            guard urlCursor < text.endIndex else { return nil }
+        } else {
+            let destStart = urlCursor
+            var parenDepth = 0
+            while urlCursor < text.endIndex {
+                let ch = text[urlCursor]
+                if ch == "(" {
+                    parenDepth += 1
+                } else if ch == ")" {
+                    if parenDepth == 0 { break }
+                    parenDepth -= 1
+                } else if ch.isWhitespace && parenDepth == 0 {
+                    break
+                }
+                urlCursor = text.index(after: urlCursor)
+            }
+            dest = String(text[destStart..<urlCursor]).trimmingCharacters(in: .whitespaces)
+            while urlCursor < text.endIndex, text[urlCursor] != ")" {
+                if text[urlCursor] == "\"" {
+                    urlCursor = text.index(after: urlCursor)
+                    while urlCursor < text.endIndex, text[urlCursor] != "\"" {
+                        urlCursor = text.index(after: urlCursor)
+                    }
+                    if urlCursor < text.endIndex { urlCursor = text.index(after: urlCursor) }
+                } else {
+                    urlCursor = text.index(after: urlCursor)
+                }
+            }
+            guard urlCursor < text.endIndex else { return nil }
+        }
+
+        let afterClose = text.index(after: urlCursor)
+        guard !dest.isEmpty else { return nil }
+        return (alt: alt, url: dest, nextIndex: afterClose)
+    }
+
+    private static func classifyMarkdownImage(alt: String, rawURL: String, idGen: () -> String) -> MarkdownImageItem? {
+        let trimmed = rawURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        let lower = trimmed.lowercased()
+        if lower.hasPrefix("https://") {
+            return MarkdownImageItem(id: idGen(), alt: alt, url: trimmed, isRemoteHTTPS: true)
+        }
+        if lower.hasPrefix("file://") {
+            let path = String(trimmed.dropFirst("file://".count))
+            let decoded = path.removingPercentEncoding ?? path
+            return MarkdownImageItem(id: idGen(), alt: alt, url: decoded, isRemoteHTTPS: false)
+        }
+        if trimmed.hasPrefix("/") || trimmed.hasPrefix("~/") {
+            let expanded = (trimmed as NSString).expandingTildeInPath
+            return MarkdownImageItem(id: idGen(), alt: alt, url: expanded, isRemoteHTTPS: false)
+        }
+        return nil
+    }
+
+    /// Returns parsed images when a trimmed line consists solely of one or more Markdown images.
+    private static func extractOnlyImages(from trimmed: String, idGen: () -> String) -> [MarkdownImageItem]? {
+        guard trimmed.contains("![") else { return nil }
+        var items: [MarkdownImageItem] = []
+        var cursor = trimmed.startIndex
+        while cursor < trimmed.endIndex {
+            while cursor < trimmed.endIndex, trimmed[cursor].isWhitespace {
+                cursor = trimmed.index(after: cursor)
+            }
+            if cursor == trimmed.endIndex { break }
+            guard let scanned = scanMarkdownImage(in: trimmed, from: cursor),
+                  let item = classifyMarkdownImage(alt: scanned.alt, rawURL: scanned.url, idGen: idGen) else {
+                return nil
+            }
+            items.append(item)
+            cursor = scanned.nextIndex
+        }
+        return items.isEmpty ? nil : items
+    }
+
+    /// Splits inline Markdown image tokens out of paragraph prose so they render as real image cards.
+    private static func appendParagraphWithInlineImages(
+        _ text: String,
+        into segments: inout [TranscriptSegment],
+        nextID: (String) -> String
+    ) {
+        guard text.contains("![") else {
+            segments.append(.paragraph(id: nextID("p"), text: text))
+            return
+        }
+        var buffer = ""
+        var pendingImages: [MarkdownImageItem] = []
+        var cursor = text.startIndex
+
+        func flushBuffer() {
+            let trimmed = buffer.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                segments.append(.paragraph(id: nextID("p"), text: trimmed))
+            }
+            buffer.removeAll(keepingCapacity: true)
+        }
+        func flushImages() {
+            if !pendingImages.isEmpty {
+                segments.append(.images(id: nextID("imgs"), items: pendingImages))
+                pendingImages.removeAll(keepingCapacity: true)
+            }
+        }
+
+        while cursor < text.endIndex {
+            if text[cursor] == "!",
+               let scanned = scanMarkdownImage(in: text, from: cursor),
+               let item = classifyMarkdownImage(alt: scanned.alt, rawURL: scanned.url, idGen: { nextID("img") }) {
+                flushBuffer()
+                pendingImages.append(item)
+                cursor = scanned.nextIndex
+            } else {
+                if !pendingImages.isEmpty && !text[cursor].isWhitespace {
+                    flushImages()
+                }
+                buffer.append(text[cursor])
+                cursor = text.index(after: cursor)
+            }
+        }
+        flushImages()
+        flushBuffer()
     }
 
     private static func parseHeading(_ trimmed: String) -> (Int, String)? {

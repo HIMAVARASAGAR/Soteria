@@ -2,6 +2,7 @@ import AppKit
 import ApplicationServices
 import AVFoundation
 import CoreGraphics
+import QuartzCore
 import ScreenCaptureKit
 import Speech
 import SwiftUI
@@ -426,16 +427,39 @@ final class NonActivatingOverlayPanel: NSPanel {
     override var canBecomeMain: Bool { false }
 }
 
+/// Public cursor action vocabulary shared between `DesktopOverlayEngine`, executors, and showcases.
+public enum WingmanCursorActionKind: String, Equatable, Sendable {
+    case move
+    case click
+    case doubleClick = "double_click"
+    case drag
+    case scroll
+    case type
+    case wait
+    case pause
+    case cancel
+}
+
 /// Sleek, proportional rounded solid-black pointer (~22pt silhouette inside a 32x32pt panel)
-/// with a crisp outer-only pure-white border and smooth concave inner notch.
+/// with a crisp outer-only pure-white border, smooth concave inner notch, velocity-aligned banking,
+/// and optical contact shadow.
 /// Zero status indicator, zero nameplate pill, zero colored dot, zero attached text bubble.
 public final class WingmanCursorView: NSView {
     public static let panelSize = CGSize(width: 32, height: 32)
     public static let hotspotTopLeft = CGPoint(x: 5.6, y: 5.4)
 
+    public enum InterruptTone: Equatable {
+        case pause
+        case cancel
+    }
+
     public var isClicking: Bool = false { didSet { needsDisplay = true } }
     public var isPaused: Bool = false { didSet { needsDisplay = true } }
     public var rippleProgress: CGFloat = 0 { didSet { needsDisplay = true } }
+    public var tiltDegrees: CGFloat = 0 { didSet { needsDisplay = true } }
+    public var flightLift: CGFloat = 0 { didSet { needsDisplay = true } }
+    public var interruptTone: InterruptTone? { didSet { needsDisplay = true } }
+    public var interruptFlash: CGFloat = 0 { didSet { needsDisplay = true } }
 
     /// Builds the sleek rounded-arrowhead pointer path (~17.5pt black core + 2.2pt outer white border = ~22pt total).
     public static func makePointerCGPath() -> CGPath {
@@ -467,54 +491,61 @@ public final class WingmanCursorView: NSView {
         guard let ctx = NSGraphicsContext.current?.cgContext else { return }
         let tipX = Self.hotspotTopLeft.x
         let tipY = Self.panelSize.height - Self.hotspotTopLeft.y
-        let baseAlpha: CGFloat = isPaused ? 0.58 : 1.0
+        let baseAlpha: CGFloat = isPaused ? 0.62 : 1.0
+        let lift = max(0, min(1, flightLift))
 
-        // Transient click ring + tactile squish when clicking
+        // Tactile click squish (unclipped full concentric rings render on the annotation canvas)
         var clickScale: CGFloat = 1.0
         if isClicking {
             let t = max(0, min(1, rippleProgress))
             if t < 0.36 {
                 let down = t / 0.36
-                clickScale = 1.0 - 0.12 * sin(down * .pi * 0.5)
+                clickScale = 1.0 - 0.13 * sin(down * .pi * 0.5)
             } else {
                 let up = (t - 0.36) / 0.64
-                clickScale = 0.88 + 0.12 * (1.0 - pow(1.0 - up, 3.0))
+                clickScale = 0.87 + 0.13 * (1.0 - pow(1.0 - up, 3.0))
             }
-
-            let ease = 1.0 - pow(1.0 - t, 3.0)
-            let radius = 4.2 + 8.5 * ease
-            let alpha = (1.0 - t) * 0.64
-            ctx.saveGState()
-            ctx.setStrokeColor(CGColor(red: 1.0, green: 1.0, blue: 1.0, alpha: alpha))
-            ctx.setLineWidth(1.8)
-            ctx.strokeEllipse(in: CGRect(
-                x: tipX - radius,
-                y: tipY - radius,
-                width: radius * 2.0,
-                height: radius * 2.0
-            ))
-            ctx.restoreGState()
+        }
+        if let _ = interruptTone, interruptFlash > 0.01 {
+            clickScale *= (1.0 - 0.08 * sin(interruptFlash * .pi))
         }
 
         let pointerPath = Self.makePointerCGPath()
 
         ctx.saveGState()
         ctx.setAlpha(baseAlpha)
-        if abs(clickScale - 1.0) > 0.001 {
-            ctx.translateBy(x: tipX, y: tipY)
-            ctx.scaleBy(x: clickScale, y: clickScale)
-            ctx.translateBy(x: -tipX, y: -tipY)
+        ctx.translateBy(x: tipX, y: tipY)
+        if abs(tiltDegrees) > 0.05 {
+            ctx.rotate(by: -tiltDegrees * .pi / 180.0)
         }
+        if abs(clickScale - 1.0) > 0.001 {
+            ctx.scaleBy(x: clickScale, y: clickScale)
+        }
+        ctx.translateBy(x: -tipX, y: -tipY)
 
-        // 1. Crisp outer-only pure-white border (4.4pt behind black fill -> 2.2pt visible outer rim) + soft shadow
+        // Subtle outer border tint shift during Pause / Emergency Stop feedback
+        let rimColor: CGColor = {
+            if let tone = interruptTone, interruptFlash > 0.02 {
+                let k = min(1.0, interruptFlash)
+                switch tone {
+                case .pause:
+                    return CGColor(red: 1.0, green: 1.0 - 0.24 * k, blue: 1.0 - 0.62 * k, alpha: 1.0)
+                case .cancel:
+                    return CGColor(red: 1.0, green: 1.0 - 0.56 * k, blue: 1.0 - 0.56 * k, alpha: 1.0)
+                }
+            }
+            return CGColor(red: 1.0, green: 1.0, blue: 1.0, alpha: 1.0)
+        }()
+
+        // 1. Crisp outer-only rim + velocity-aware optical contact shadow
         ctx.saveGState()
         ctx.setShadow(
-            offset: CGSize(width: 0, height: -1.4),
-            blur: 3.8,
-            color: CGColor(red: 0, green: 0, blue: 0, alpha: 0.36)
+            offset: CGSize(width: -0.4 * lift, height: -1.4 - 1.8 * lift),
+            blur: 3.6 + 2.6 * lift,
+            color: CGColor(red: 0, green: 0, blue: 0, alpha: 0.36 - 0.08 * lift)
         )
         ctx.addPath(pointerPath)
-        ctx.setStrokeColor(CGColor(red: 1.0, green: 1.0, blue: 1.0, alpha: 1.0))
+        ctx.setStrokeColor(rimColor)
         ctx.setLineWidth(4.4)
         ctx.setLineJoin(.round)
         ctx.setLineCap(.round)
@@ -522,7 +553,7 @@ public final class WingmanCursorView: NSView {
         ctx.restoreGState()
 
         ctx.addPath(pointerPath)
-        ctx.setStrokeColor(CGColor(red: 1.0, green: 1.0, blue: 1.0, alpha: 1.0))
+        ctx.setStrokeColor(rimColor)
         ctx.setLineWidth(4.3)
         ctx.setLineJoin(.round)
         ctx.setLineCap(.round)
@@ -547,17 +578,58 @@ final class WingmanAnnotationCanvasView: NSView {
         let targetQuartzRect: CGRect
     }
 
+    struct ClickRippleEffect: Equatable {
+        let id: UUID
+        let quartzPoint: CGPoint
+        let startTime: TimeInterval
+        let duration: TimeInterval
+        let isDouble: Bool
+    }
+
+    struct TargetFlashEffect: Equatable {
+        let id: UUID
+        let quartzRect: CGRect
+        let startTime: TimeInterval
+        let duration: TimeInterval
+    }
+
+    struct ScrollGlideEffect: Equatable {
+        let id: UUID
+        let quartzPoint: CGPoint
+        let deltaX: CGFloat
+        let deltaY: CGFloat
+        let startTime: TimeInterval
+        let duration: TimeInterval
+    }
+
+    struct DragTrailEffect: Equatable {
+        let id: UUID
+        let startQuartz: CGPoint
+        let endQuartz: CGPoint
+        let startTime: TimeInterval
+        let duration: TimeInterval
+    }
+
     var items: [WingmanAnnotationItem] = [] { didSet { needsDisplay = true } }
+    var clickRipples: [ClickRippleEffect] = [] { didSet { needsDisplay = true } }
+    var targetFlashes: [TargetFlashEffect] = [] { didSet { needsDisplay = true } }
+    var scrollGlides: [ScrollGlideEffect] = [] { didSet { needsDisplay = true } }
+    var dragTrails: [DragTrailEffect] = [] { didSet { needsDisplay = true } }
     var pulsePhase: CGFloat = 0 { didSet { needsDisplay = true } }
     var showActiveAura: Bool = false { didSet { needsDisplay = true } }
     var isAuraWorking: Bool = false { didSet { needsDisplay = true } }
     var isAuraPaused: Bool = false { didSet { needsDisplay = true } }
     var replyTargetLink: ReplyTargetLink? { didSet { needsDisplay = true } }
 
+    private func resolvedWingmanAccent() -> NSColor {
+        NSColor(SoteriaTheme.wingmanAccent).usingColorSpace(.sRGB)
+            ?? NSColor(srgbRed: 0.145, green: 0.535, blue: 1.0, alpha: 1.0)
+    }
+
     private func accentColor(for tone: WingmanAnnotationTone) -> NSColor {
         switch tone {
         case .sky, .teal:
-            return NSColor(srgbRed: 0.145, green: 0.535, blue: 1.0, alpha: 1.0) // #2588FF Azure Sky
+            return resolvedWingmanAccent()
         case .guideViolet:
             return NSColor(srgbRed: 0.388, green: 0.400, blue: 0.945, alpha: 1.0) // #6366F1
         case .previewAmber:
@@ -572,6 +644,142 @@ final class WingmanAnnotationCanvasView: NSView {
         guard let win = window, let ctx = NSGraphicsContext.current?.cgContext else { return }
         let primaryHeight = CoordinateConverter.primaryDisplayHeight()
         let pulse = 0.5 + 0.5 * sin(pulsePhase * .pi * 2.0)
+        let now = ProcessInfo.processInfo.systemUptime
+        let skyAccent = resolvedWingmanAccent()
+
+        // Transient AX-target bounding-box highlight flashes (~380ms, clean rounded rect, zero obstruction)
+        for flash in targetFlashes {
+            let t = max(0, min(1, (now - flash.startTime) / max(0.05, flash.duration)))
+            guard t < 1.0 else { continue }
+            let fadeIn = min(1.0, t / 0.18)
+            let fadeOut = 1.0 - pow(max(0, (t - 0.18) / 0.82), 1.65)
+            let alpha = CGFloat(fadeIn * fadeOut)
+            let screenRect = CoordinateConverter.quartzToAppKit(rect: flash.quartzRect, primaryHeight: primaryHeight)
+            let localRect = NSRect(
+                x: screenRect.origin.x - win.frame.origin.x,
+                y: screenRect.origin.y - win.frame.origin.y,
+                width: max(screenRect.width, 16),
+                height: max(screenRect.height, 16)
+            ).insetBy(dx: -3.5, dy: -3.5)
+            let radius = min(11.0, min(localRect.width, localRect.height) * 0.28)
+            let path = NSBezierPath(roundedRect: localRect, xRadius: radius, yRadius: radius)
+            skyAccent.withAlphaComponent(0.085 * alpha).setFill()
+            path.fill()
+            NSColor.white.withAlphaComponent(0.42 * alpha).setStroke()
+            path.lineWidth = 2.0
+            path.stroke()
+            skyAccent.withAlphaComponent(0.78 * alpha).setStroke()
+            path.lineWidth = 1.25
+            path.stroke()
+        }
+
+        // Transient kinetic drag trails (subtle hairline dashed arc + origin/destination anchors)
+        for drag in dragTrails {
+            let t = max(0, min(1, (now - drag.startTime) / max(0.05, drag.duration)))
+            guard t < 1.0 else { continue }
+            let alpha = CGFloat(1.0 - pow(t, 1.5))
+            let startLocal = NSPoint(
+                x: drag.startQuartz.x - win.frame.origin.x,
+                y: (primaryHeight - drag.startQuartz.y) - win.frame.origin.y
+            )
+            let endLocal = NSPoint(
+                x: drag.endQuartz.x - win.frame.origin.x,
+                y: (primaryHeight - drag.endQuartz.y) - win.frame.origin.y
+            )
+            let dx = endLocal.x - startLocal.x
+            let dy = endLocal.y - startLocal.y
+            let dist = hypot(dx, dy)
+            guard dist > 6 else { continue }
+            let mid = CGPoint(x: (startLocal.x + endLocal.x) * 0.5, y: (startLocal.y + endLocal.y) * 0.5)
+            let nx = -dy / dist
+            let ny = dx / dist
+            let ctrl = CGPoint(x: mid.x + nx * min(24.0, dist * 0.10), y: mid.y + ny * min(24.0, dist * 0.10))
+
+            let path = NSBezierPath()
+            path.move(to: startLocal)
+            path.curve(to: endLocal, controlPoint1: ctrl, controlPoint2: ctrl)
+            let dashes: [CGFloat] = [5.0, 4.0]
+            path.setLineDash(dashes, count: 2, phase: CGFloat(t * -18.0))
+            skyAccent.withAlphaComponent(0.68 * alpha).setStroke()
+            path.lineWidth = 1.6
+            path.lineCapStyle = .round
+            path.stroke()
+
+            let dot = NSBezierPath(ovalIn: NSRect(x: startLocal.x - 3.5, y: startLocal.y - 3.5, width: 7, height: 7))
+            skyAccent.withAlphaComponent(0.55 * alpha).setFill()
+            dot.fill()
+        }
+
+        // Transient unclipped concentric hairline click ripples (single & double click)
+        for ripple in clickRipples {
+            let elapsed = now - ripple.startTime
+            let offsets: [TimeInterval] = ripple.isDouble ? [0.0, 0.085] : [0.0]
+            let centerX = ripple.quartzPoint.x - win.frame.origin.x
+            let centerY = (primaryHeight - ripple.quartzPoint.y) - win.frame.origin.y
+            for delay in offsets {
+                let localElapsed = elapsed - delay
+                guard localElapsed >= 0 else { continue }
+                let t = min(1.0, localElapsed / max(0.05, ripple.duration))
+                guard t < 1.0 else { continue }
+                let ease = 1.0 - pow(1.0 - t, 3.0)
+                let outerR = CGFloat(5.0 + 21.0 * ease)
+                let outerAlpha = CGFloat((1.0 - t) * 0.72)
+                let innerR = CGFloat(3.5 + 13.0 * ease)
+                let innerAlpha = CGFloat((1.0 - t) * 0.56)
+
+                ctx.saveGState()
+                ctx.setStrokeColor(skyAccent.withAlphaComponent(outerAlpha).cgColor)
+                ctx.setLineWidth(1.5 - 0.5 * CGFloat(t))
+                ctx.strokeEllipse(in: CGRect(x: centerX - outerR, y: centerY - outerR, width: outerR * 2, height: outerR * 2))
+
+                ctx.setStrokeColor(CGColor(red: 1.0, green: 1.0, blue: 1.0, alpha: innerAlpha))
+                ctx.setLineWidth(1.1)
+                ctx.strokeEllipse(in: CGRect(x: centerX - innerR, y: centerY - innerR, width: innerR * 2, height: innerR * 2))
+                ctx.restoreGState()
+            }
+        }
+
+        // Transient kinetic scroll directional chevron glides
+        for glide in scrollGlides {
+            let t = max(0, min(1, (now - glide.startTime) / max(0.05, glide.duration)))
+            guard t < 1.0 else { continue }
+            let alpha = CGFloat(sin(t * .pi) * 0.88)
+            let originX = glide.quartzPoint.x - win.frame.origin.x
+            let originY = (primaryHeight - glide.quartzPoint.y) - win.frame.origin.y
+            // Note: Quartz deltaY > 0 typically means scroll up (content moves down), convert cleanly to screen direction
+            let vx = glide.deltaX
+            let vy = glide.deltaY
+            let len = hypot(vx, vy)
+            guard len > 0.1 else { continue }
+            let angle = atan2(vy, vx)
+            let travel = CGFloat(14.0 * (1.0 - pow(1.0 - t, 2.5)))
+
+            ctx.saveGState()
+            ctx.translateBy(x: originX, y: originY)
+            ctx.rotate(by: angle)
+            ctx.setLineCap(.round)
+            ctx.setLineJoin(.round)
+
+            for i in 0..<2 {
+                let offset = CGFloat(i) * 7.5 + travel - 6.0
+                let chevronAlpha = alpha * (i == 0 ? 0.52 : 0.96)
+                let p = CGMutablePath()
+                p.move(to: CGPoint(x: offset - 4.5, y: -5.0))
+                p.addLine(to: CGPoint(x: offset, y: 0.0))
+                p.addLine(to: CGPoint(x: offset - 4.5, y: 5.0))
+
+                ctx.addPath(p)
+                ctx.setStrokeColor(CGColor(red: 1.0, green: 1.0, blue: 1.0, alpha: chevronAlpha * 0.8))
+                ctx.setLineWidth(3.4)
+                ctx.strokePath()
+
+                ctx.addPath(p)
+                ctx.setStrokeColor(skyAccent.withAlphaComponent(chevronAlpha).cgColor)
+                ctx.setLineWidth(1.8)
+                ctx.strokePath()
+            }
+            ctx.restoreGState()
+        }
 
         // Zero blue screen perimeter glow — keep the user's desktop completely untouched!
 
@@ -601,7 +809,6 @@ final class WingmanAnnotationCanvasView: NSView {
             )
         }
 
-        let now = ProcessInfo.processInfo.systemUptime
         for item in items {
             let remaining = max(0, item.expiresAt - now)
             let fadeAlpha: CGFloat = remaining < 0.35 ? CGFloat(remaining / 0.35) : 1.0
@@ -1010,6 +1217,11 @@ private struct TargetPillContent: View {
 /// Detached top-right frosted circular Pause/Resume control (`||` / `▶`) with hover-revealed
 /// Recorded Work (`clock.arrow.circlepath`) and Exit (`xmark`) circles — keeping the center HUD 100% pure.
 private struct WingmanCornerControlsView: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var contrast
+
     let isPaused: Bool
     let showWorkLog: Bool
     let workRecordCount: Int
@@ -1019,8 +1231,8 @@ private struct WingmanCornerControlsView: View {
 
     @State private var hoveringCluster: Bool = false
 
-    private static let darkInk = Color(hex: 0x0C1320)
-    private static let skyBlue = Color(hex: 0x1D74FF)
+    private var iconInk: Color { SoteriaTheme.textPrimary }
+    private var accent: Color { SoteriaTheme.wingmanAccent }
 
     var body: some View {
         HStack(spacing: 8) {
@@ -1029,15 +1241,15 @@ private struct WingmanCornerControlsView: View {
                     ZStack(alignment: .topTrailing) {
                         Image(systemName: "clock.arrow.circlepath")
                             .font(.system(size: 12.5, weight: .semibold))
-                            .foregroundStyle(showWorkLog ? Self.skyBlue : Self.darkInk.opacity(0.84))
+                            .foregroundStyle(showWorkLog ? accent : iconInk.opacity(0.84))
                             .frame(width: 32, height: 32)
                             .background(frostedCircleFill(highlighted: showWorkLog))
 
                         if workRecordCount > 0 {
                             Circle()
-                                .fill(Self.skyBlue)
+                                .fill(accent)
                                 .frame(width: 7, height: 7)
-                                .overlay(Circle().stroke(Color.white, lineWidth: 1.2))
+                                .overlay(Circle().stroke(SoteriaTheme.elevated, lineWidth: 1.2))
                                 .offset(x: 1, y: -1)
                         }
                     }
@@ -1049,7 +1261,7 @@ private struct WingmanCornerControlsView: View {
                 Button(action: onCloseWingman) {
                     Image(systemName: "xmark")
                         .font(.system(size: 11.5, weight: .bold))
-                        .foregroundStyle(Self.darkInk.opacity(0.82))
+                        .foregroundStyle(iconInk.opacity(0.82))
                         .frame(width: 32, height: 32)
                         .background(frostedCircleFill(highlighted: false))
                 }
@@ -1061,7 +1273,7 @@ private struct WingmanCornerControlsView: View {
             Button(action: onPauseToggle) {
                 Image(systemName: isPaused ? "play.fill" : "pause.fill")
                     .font(.system(size: 12.5, weight: .bold))
-                    .foregroundStyle(isPaused ? Self.skyBlue : Self.darkInk)
+                    .foregroundStyle(isPaused ? accent : iconInk)
                     .frame(width: 34, height: 34)
                     .background(frostedCircleFill(highlighted: isPaused))
             }
@@ -1072,7 +1284,7 @@ private struct WingmanCornerControlsView: View {
         .padding(.vertical, 14)
         .contentShape(Rectangle())
         .onHover { inside in
-            withAnimation(.spring(response: 0.22, dampingFraction: 0.82)) {
+            withAnimation(SoteriaMotion.resolve(SoteriaMotion.snappy, reduceMotion: reduceMotion)) {
                 hoveringCluster = inside
             }
         }
@@ -1080,53 +1292,109 @@ private struct WingmanCornerControlsView: View {
 
     @ViewBuilder
     private func frostedCircleFill(highlighted: Bool) -> some View {
-        ZStack {
-            LiquidFrostedGlassSurface()
-            Circle()
-                .fill(
-                    LinearGradient(
-                        colors: highlighted
-                            ? [Color.white.opacity(0.62), Color.white.opacity(0.40)]
-                            : [Color.white.opacity(0.50), Color.white.opacity(0.28)],
-                        startPoint: .top,
-                        endPoint: .bottom
-                    )
-                )
+        let isDark = colorScheme == .dark
+        Group {
+            if reduceTransparency {
+                Circle().fill(SoteriaTheme.elevated)
+            } else {
+                ZStack {
+                    LiquidFrostedGlassSurface()
+                    Circle()
+                        .fill(
+                            LinearGradient(
+                                colors: highlighted
+                                    ? [SoteriaTheme.elevated.opacity(isDark ? 0.66 : 0.72), SoteriaTheme.elevated.opacity(isDark ? 0.44 : 0.48)]
+                                    : [SoteriaTheme.elevated.opacity(isDark ? 0.54 : 0.62), SoteriaTheme.elevated.opacity(isDark ? 0.34 : 0.36)],
+                                startPoint: .top,
+                                endPoint: .bottom
+                            )
+                        )
+                }
+            }
         }
         .clipShape(Circle())
         .overlay(
             Circle()
                 .strokeBorder(
-                    highlighted ? Self.skyBlue.opacity(0.45) : Color.white.opacity(0.78),
-                    lineWidth: 1.0
+                    highlighted
+                        ? accent.opacity(contrast == .increased ? 0.80 : 0.52)
+                        : (reduceTransparency || contrast == .increased ? SoteriaTheme.borderStrong : SoteriaTheme.innerHighlight.opacity(0.75)),
+                    lineWidth: contrast == .increased ? 1.15 : 1.0
                 )
         )
-        .shadow(color: Color.black.opacity(0.16), radius: 8, x: 0, y: 3)
+        .shadow(color: SoteriaTheme.ambientShadowColor(isDark: isDark), radius: 8, x: 0, y: 3)
     }
 }
 
-/// Compact floating dark translucent keyboard/shortcut badge shown briefly when Wingman types or presses shortcuts.
+/// Compact minimal floating pill attached smoothly beside the cursor (`Click · Chrome`, `Type`, `Scroll`, `Wait`).
+private struct WingmanCursorActionPillView: View {
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.colorSchemeContrast) private var contrast
+    let text: String
+    let kind: WingmanCursorActionKind
+
+    private var indicatorColor: Color {
+        switch kind {
+        case .pause:
+            return SoteriaTheme.warning
+        case .cancel:
+            return SoteriaTheme.danger
+        default:
+            return SoteriaTheme.wingmanAccent
+        }
+    }
+
+    var body: some View {
+        HStack(spacing: 5.5) {
+            Circle()
+                .fill(indicatorColor)
+                .frame(width: 5.5, height: 5.5)
+            Text(text)
+                .font(.system(size: 11, weight: .semibold, design: .rounded))
+                .foregroundStyle(SoteriaTheme.textPrimary)
+                .lineLimit(1)
+        }
+        .padding(.horizontal, 9.5)
+        .padding(.vertical, 4.5)
+        .soteriaMaterialSurface(role: .floating, in: Capsule(), showBorder: false)
+        .overlay(
+            Capsule()
+                .strokeBorder(
+                    reduceTransparency || contrast == .increased
+                        ? SoteriaTheme.borderStrong
+                        : SoteriaTheme.hairline,
+                    lineWidth: contrast == .increased ? 1.0 : 0.75
+                )
+        )
+        .shadow(
+            color: SoteriaTheme.ambientShadowColor(isDark: colorScheme == .dark).opacity(0.75),
+            radius: 8,
+            x: 0,
+            y: 3
+        )
+    }
+}
+
+/// Compact floating translucent keyboard/shortcut badge shown briefly when Wingman types or presses shortcuts.
 private struct WingmanKeystrokeBadgeView: View {
+    @Environment(\.colorScheme) private var colorScheme
     let label: String
 
     var body: some View {
         HStack(spacing: 6) {
             Image(systemName: "keyboard")
                 .font(.system(size: 11, weight: .semibold))
-                .foregroundStyle(Color(hex: 0x7AD0FF))
+                .foregroundStyle(SoteriaTheme.wingmanAccent)
             Text(label)
                 .font(.system(size: 11.5, weight: .semibold, design: .rounded))
-                .foregroundStyle(Color.white.opacity(0.95))
+                .foregroundStyle(SoteriaTheme.textPrimary)
                 .lineLimit(1)
         }
         .padding(.horizontal, 11)
         .padding(.vertical, 6)
-        .background(Color(hex: 0x13161C).opacity(0.92), in: Capsule())
-        .overlay(
-            Capsule()
-                .strokeBorder(Color.white.opacity(0.22), lineWidth: 0.85)
-        )
-        .shadow(color: Color.black.opacity(0.28), radius: 10, x: 0, y: 4)
+        .soteriaMaterialSurface(role: .floating, in: Capsule())
+        .shadow(color: SoteriaTheme.ambientShadowColor(isDark: colorScheme == .dark), radius: 10, x: 0, y: 4)
     }
 }
 
@@ -1329,6 +1597,7 @@ public final class DesktopOverlayEngine: ObservableObject {
             replyPanel,
             cornerPanel,
             keystrokePanel,
+            actionPillPanel,
             cursorPanel,
             pillPanel,
             annotationPanel,
@@ -1336,8 +1605,26 @@ public final class DesktopOverlayEngine: ObservableObject {
         return panels.contains { $0 != nil }
     }
 
+    private final class DisplayLinkProxy: NSObject {
+        weak var owner: DesktopOverlayEngine?
+        init(owner: DesktopOverlayEngine) {
+            self.owner = owner
+        }
+        @objc func step(_ sender: Any) {
+            guard let owner else { return }
+            MainActor.assumeIsolated {
+                owner.tickCursor()
+            }
+        }
+    }
+
     private var cursorPanel: NSPanel?
     private var cursorView: WingmanCursorView?
+    private var actionPillPanel: NSPanel?
+    private var actionPillHideTask: Task<Void, Never>?
+    private var showcaseTask: Task<Void, Never>?
+    private var cursorDisplayLink: CADisplayLink?
+    private lazy var displayLinkProxy = DisplayLinkProxy(owner: self)
     private var pillPanel: NSPanel?
     private var annotationPanel: NSPanel?
     private var annotationView: WingmanAnnotationCanvasView?
@@ -1363,6 +1650,8 @@ public final class DesktopOverlayEngine: ObservableObject {
     private var motionStart: TimeInterval = 0
     private var motionDuration: TimeInterval = 0.24
     private var arcFlipSign: CGFloat = 1.0
+    private var interruptFlashStart: TimeInterval?
+    private var pendingClickConfirmation: (point: CGPoint, rect: CGRect?, isDouble: Bool)?
 
     private var lastEscTime: TimeInterval = 0
     private var globalKeyMonitor: Any?
@@ -1509,6 +1798,7 @@ public final class DesktopOverlayEngine: ObservableObject {
             replyPanel,
             cornerPanel,
             keystrokePanel,
+            actionPillPanel,
             cursorPanel,
             pillPanel,
             annotationPanel,
@@ -1546,10 +1836,15 @@ public final class DesktopOverlayEngine: ObservableObject {
         replyAutoDismissTask = nil
         keystrokeHideTask?.cancel()
         keystrokeHideTask = nil
-        motionTimer?.invalidate()
-        motionTimer = nil
+        actionPillHideTask?.cancel()
+        actionPillHideTask = nil
+        showcaseTask?.cancel()
+        showcaseTask = nil
+        stopCursorMotionDriver()
         annotationTimer?.invalidate()
         annotationTimer = nil
+        pendingClickConfirmation = nil
+        interruptFlashStart = nil
 
         // 2. Synchronously hide every Wingman overlay NSPanel without implicit fade animations,
         // and defer contentView/close teardown to the next main-queue turn so clicking a SwiftUI
@@ -1568,6 +1863,10 @@ public final class DesktopOverlayEngine: ObservableObject {
         }
 
         annotationView?.items = []
+        annotationView?.clickRipples = []
+        annotationView?.targetFlashes = []
+        annotationView?.scrollGlides = []
+        annotationView?.dragTrails = []
         annotationView?.showActiveAura = false
         annotationView?.replyTargetLink = nil
         hidePanel(annotationPanel)
@@ -1585,6 +1884,9 @@ public final class DesktopOverlayEngine: ObservableObject {
 
         hidePanel(keystrokePanel)
         keystrokePanel = nil
+
+        hidePanel(actionPillPanel)
+        actionPillPanel = nil
 
         hidePanel(cursorPanel)
         cursorPanel = nil
@@ -2077,6 +2379,7 @@ public final class DesktopOverlayEngine: ObservableObject {
         window === wingmanPanel
             || window === cornerPanel
             || window === keystrokePanel
+            || window === actionPillPanel
             || window === replyPanel
             || window === cursorPanel
             || window === pillPanel
@@ -2153,11 +2456,19 @@ public final class DesktopOverlayEngine: ObservableObject {
     private func updateAnnotationCanvasVisibility() {
         let hasReplyLink = (annotationView?.replyTargetLink != nil)
             || (isOnScreenReplyVisible && !currentOnScreenReplyText.isEmpty && currentReplyAnchorTargetRect != nil)
-        let shouldShow = !activeAnnotations.isEmpty || showActiveScreenAura || hasReplyLink
+        let hasTransientFX = !(annotationView?.clickRipples.isEmpty ?? true)
+            || !(annotationView?.targetFlashes.isEmpty ?? true)
+            || !(annotationView?.scrollGlides.isEmpty ?? true)
+            || !(annotationView?.dragTrails.isEmpty ?? true)
+        let shouldShow = !activeAnnotations.isEmpty || showActiveScreenAura || hasReplyLink || hasTransientFX
         guard shouldShow else {
             annotationTimer?.invalidate()
             annotationTimer = nil
             annotationView?.items = []
+            annotationView?.clickRipples = []
+            annotationView?.targetFlashes = []
+            annotationView?.scrollGlides = []
+            annotationView?.dragTrails = []
             annotationView?.showActiveAura = false
             annotationView?.replyTargetLink = nil
             annotationPanel?.orderOut(nil)
@@ -2190,7 +2501,8 @@ public final class DesktopOverlayEngine: ObservableObject {
         annotationPanel.orderFrontRegardless()
 
         if annotationTimer == nil {
-            annotationTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 30.0, repeats: true) { [weak self] _ in
+            let fps = hasTransientFX ? (1.0 / 60.0) : (1.0 / 30.0)
+            annotationTimer = Timer.scheduledTimer(withTimeInterval: fps, repeats: true) { [weak self] _ in
                 Task { @MainActor [weak self] in
                     self?.tickAnnotations()
                 }
@@ -2204,8 +2516,23 @@ public final class DesktopOverlayEngine: ObservableObject {
         if filtered.count != activeAnnotations.count {
             activeAnnotations = filtered
         }
+        if let view = annotationView {
+            let activeRipples = view.clickRipples.filter { now < $0.startTime + $0.duration + ($0.isDouble ? 0.09 : 0.0) }
+            let activeFlashes = view.targetFlashes.filter { now < $0.startTime + $0.duration }
+            let activeGlides = view.scrollGlides.filter { now < $0.startTime + $0.duration }
+            let activeDrags = view.dragTrails.filter { now < $0.startTime + $0.duration }
+            if activeRipples.count != view.clickRipples.count { view.clickRipples = activeRipples }
+            if activeFlashes.count != view.targetFlashes.count { view.targetFlashes = activeFlashes }
+            if activeGlides.count != view.scrollGlides.count { view.scrollGlides = activeGlides }
+            if activeDrags.count != view.dragTrails.count { view.dragTrails = activeDrags }
+            view.needsDisplay = true
+        }
         let hasReplyLink = (annotationView?.replyTargetLink != nil)
-        if activeAnnotations.isEmpty && !showActiveScreenAura && !hasReplyLink {
+        let hasTransientFX = !(annotationView?.clickRipples.isEmpty ?? true)
+            || !(annotationView?.targetFlashes.isEmpty ?? true)
+            || !(annotationView?.scrollGlides.isEmpty ?? true)
+            || !(annotationView?.dragTrails.isEmpty ?? true)
+        if activeAnnotations.isEmpty && !showActiveScreenAura && !hasReplyLink && !hasTransientFX {
             updateAnnotationCanvasVisibility()
             return
         }
@@ -2213,7 +2540,7 @@ public final class DesktopOverlayEngine: ObservableObject {
         annotationView?.pulsePhase = CGFloat(now.truncatingRemainder(dividingBy: 1.6) / 1.6)
     }
 
-    // MARK: - Persistent Independent Cursor
+    // MARK: - Persistent Independent Cursor & Skydive Choreography
 
     public func activatePersistentSecondCursor(presentWindow: Bool = true) {
         persistentPresenceEnabled = true
@@ -2228,8 +2555,10 @@ public final class DesktopOverlayEngine: ObservableObject {
     public func deactivatePersistentSecondCursor() {
         persistentPresenceEnabled = false
         isSecondCursorAlive = false
-        motionTimer?.invalidate()
-        motionTimer = nil
+        stopCursorMotionDriver()
+        actionPillHideTask?.cancel()
+        actionPillHideTask = nil
+        actionPillPanel?.orderOut(nil)
         cursorPanel?.orderOut(nil)
     }
 
@@ -2247,49 +2576,256 @@ public final class DesktopOverlayEngine: ObservableObject {
 
     public func moveFloatingCursor(
         to quartzPoint: CGPoint,
-        click: Bool = true
+        click: Bool = true,
+        speedHint: CGFloat = 1.0,
+        actionLabel: String? = nil,
+        targetApp: String? = nil,
+        targetRect: CGRect? = nil,
+        actionKind: WingmanCursorActionKind? = nil
     ) {
         ensureCursorPanel()
         guard let cursorPanel, let cursorView else { return }
 
+        let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
         let now = ProcessInfo.processInfo.systemUptime
         startPt = (cursorPanel.isVisible && currentCursorPt != .zero)
             ? currentCursorPt
             : CGPoint(x: quartzPoint.x - 96, y: max(42, quartzPoint.y - 42))
         targetPt = quartzPoint
 
-        // Natural curved quadratic Bezier glide
+        // Natural curved quadratic Bezier glide (flat/instant when Reduce Motion is enabled)
         let dx = targetPt.x - startPt.x
         let dy = targetPt.y - startPt.y
         let dist = hypot(dx, dy)
         let midX = (startPt.x + targetPt.x) * 0.5
         let midY = (startPt.y + targetPt.y) * 0.5
-        if dist > 18.0 {
+        if !reduceMotion && dist > 18.0 {
             arcFlipSign = -arcFlipSign
             let nx = -dy / dist
             let ny = dx / dist
-            let deflection = min(38.0, dist * 0.12) * arcFlipSign
+            let deflection = min(40.0, dist * 0.125) * arcFlipSign
             controlPt = CGPoint(x: midX + nx * deflection, y: midY + ny * deflection)
         } else {
             controlPt = CGPoint(x: midX, y: midY)
         }
 
         motionStart = now
-        motionDuration = min(0.32, max(0.13, dist / 1850.0 + 0.11))
+        motionDuration = reduceMotion ? 0.01 : WingmanMotionPhysics.glideDuration(distance: dist, speedHint: speedHint)
 
+        let resolvedKind = actionKind ?? (click ? .click : .move)
         cursorView.isClicking = click
         cursorView.rippleProgress = 0
+        cursorView.tiltDegrees = 0
+        cursorView.flightLift = 0
         cursorPanel.alphaValue = 1.0
         cursorPanel.orderFrontRegardless()
         isSecondCursorAlive = true
 
-        if motionTimer == nil {
-            motionTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 60.0, repeats: true) { [weak self] _ in
+        if click {
+            pendingClickConfirmation = (
+                point: quartzPoint,
+                rect: targetRect,
+                isDouble: resolvedKind == .doubleClick
+            )
+        } else {
+            pendingClickConfirmation = nil
+        }
+
+        if let label = actionLabel, !label.isEmpty {
+            showCursorActionPill(label: label, targetApp: targetApp, kind: resolvedKind)
+        } else if let targetApp, !targetApp.isEmpty, click {
+            showCursorActionPill(
+                label: resolvedKind == .doubleClick ? "Double Click" : "Click",
+                targetApp: targetApp,
+                kind: resolvedKind
+            )
+        }
+
+        startCursorMotionDriver()
+    }
+
+    /// Triggers an unclipped expanding concentric hairline ring + optional brief ~380ms AX-target box flash.
+    public func showClickConfirmation(
+        at quartzPoint: CGPoint,
+        targetRect: CGRect? = nil,
+        isDoubleClick: Bool = false
+    ) {
+        ensureAnnotationPanel()
+        guard let view = annotationView else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        let ripple = WingmanAnnotationCanvasView.ClickRippleEffect(
+            id: UUID(),
+            quartzPoint: quartzPoint,
+            startTime: now,
+            duration: 0.38,
+            isDouble: isDoubleClick
+        )
+        view.clickRipples.append(ripple)
+        if view.clickRipples.count > 6 {
+            view.clickRipples.removeFirst(view.clickRipples.count - 6)
+        }
+        if let rect = targetRect, rect.width >= 6, rect.height >= 6 {
+            let flash = WingmanAnnotationCanvasView.TargetFlashEffect(
+                id: UUID(),
+                quartzRect: rect,
+                startTime: now,
+                duration: 0.38
+            )
+            view.targetFlashes.append(flash)
+            if view.targetFlashes.count > 4 {
+                view.targetFlashes.removeFirst(view.targetFlashes.count - 4)
+            }
+        }
+        updateAnnotationCanvasVisibility()
+    }
+
+    /// Renders a crisp minimal directional scroll chevron glide at `quartzPoint` + optional action pill.
+    public func showScrollIndicator(
+        at quartzPoint: CGPoint,
+        deltaX: CGFloat,
+        deltaY: CGFloat,
+        targetApp: String? = nil
+    ) {
+        ensureAnnotationPanel()
+        guard let view = annotationView else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        let glide = WingmanAnnotationCanvasView.ScrollGlideEffect(
+            id: UUID(),
+            quartzPoint: quartzPoint,
+            deltaX: deltaX,
+            deltaY: deltaY,
+            startTime: now,
+            duration: 0.42
+        )
+        view.scrollGlides.append(glide)
+        if view.scrollGlides.count > 4 {
+            view.scrollGlides.removeFirst(view.scrollGlides.count - 4)
+        }
+        updateAnnotationCanvasVisibility()
+        if abs(deltaX) > 0.5 || abs(deltaY) > 0.5 {
+            showCursorActionPill(label: "Scroll", targetApp: targetApp, kind: .scroll, durationMs: 950)
+        }
+    }
+
+    /// Renders a subtle dashed hairline arc connecting drag origin to destination.
+    public func showDragIndicator(
+        from startQuartz: CGPoint,
+        to endQuartz: CGPoint,
+        targetApp: String? = nil
+    ) {
+        ensureAnnotationPanel()
+        guard let view = annotationView else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        let trail = WingmanAnnotationCanvasView.DragTrailEffect(
+            id: UUID(),
+            startQuartz: startQuartz,
+            endQuartz: endQuartz,
+            startTime: now,
+            duration: 0.54
+        )
+        view.dragTrails.append(trail)
+        if view.dragTrails.count > 3 {
+            view.dragTrails.removeFirst(view.dragTrails.count - 3)
+        }
+        updateAnnotationCanvasVisibility()
+        showCursorActionPill(label: "Drag", targetApp: targetApp, kind: .drag, durationMs: 1100)
+    }
+
+    /// Shows a compact floating material pill beside the cursor (`Click · Chrome`, `Type`, `Scroll`, `Wait`).
+    public func showCursorActionPill(
+        label: String,
+        targetApp: String? = nil,
+        kind: WingmanCursorActionKind = .move,
+        durationMs: Int = 1400
+    ) {
+        let trimmed = label.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        let displayText: String = {
+            if let app = targetApp?.trimmingCharacters(in: .whitespacesAndNewlines), !app.isEmpty {
+                return "\(trimmed) · \(app)"
+            }
+            return trimmed
+        }()
+
+        actionPillHideTask?.cancel()
+        let view = WingmanCursorActionPillView(text: displayText, kind: kind)
+        let controller = NSHostingController(rootView: view)
+        controller.sizingOptions = []
+        let hosting = controller.view
+        let measured = controller.sizeThatFits(in: CGSize(width: 240, height: 48))
+        let size = NSSize(width: max(54, ceil(measured.width)), height: max(24, ceil(measured.height)))
+        hosting.frame = NSRect(origin: .zero, size: size)
+        hosting.autoresizingMask = [.width, .height]
+
+        let panel = actionPillPanel ?? {
+            let p = NonActivatingOverlayPanel(
+                contentRect: NSRect(origin: .zero, size: size),
+                styleMask: [.borderless, .nonactivatingPanel],
+                backing: .buffered,
+                defer: false
+            )
+            p.isOpaque = false
+            p.backgroundColor = .clear
+            p.ignoresMouseEvents = true
+            p.hasShadow = false
+            p.hidesOnDeactivate = false
+            p.level = .floating
+            p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+            actionPillPanel = p
+            return p
+        }()
+
+        panel.contentView = hosting
+        panel.setContentSize(size)
+        repositionActionPill(at: currentCursorPt == .zero ? targetPt : currentCursorPt)
+        panel.alphaValue = 1.0
+        panel.orderFrontRegardless()
+        syncOverlayWindowRegistry()
+
+        let clampedMs = max(450, min(6000, durationMs))
+        actionPillHideTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(clampedMs))
+            guard !Task.isCancelled, let self, let pill = self.actionPillPanel else { return }
+            NSAnimationContext.runAnimationGroup { ctx in
+                ctx.duration = 0.22
+                pill.animator().alphaValue = 0
+            } completionHandler: { [weak self] in
                 Task { @MainActor [weak self] in
-                    self?.tickCursor()
+                    self?.actionPillPanel?.orderOut(nil)
                 }
             }
         }
+    }
+
+    /// Subtle micro-scale & border tint feedback on `Esc` stop or pause.
+    public func flashInterruptFeedback(kind: WingmanCursorActionKind) {
+        let tone: WingmanCursorView.InterruptTone = (kind == .pause) ? .pause : .cancel
+        cursorView?.interruptTone = tone
+        cursorView?.interruptFlash = 1.0
+        interruptFlashStart = ProcessInfo.processInfo.systemUptime
+        showCursorActionPill(
+            label: kind == .pause ? "Paused" : "Stopped",
+            kind: kind,
+            durationMs: 950
+        )
+        startCursorMotionDriver()
+    }
+
+    private func repositionActionPill(at quartzPoint: CGPoint) {
+        guard let pill = actionPillPanel, quartzPoint != .zero else { return }
+        let primaryHeight = CoordinateConverter.primaryDisplayHeight(forDisplayContaining: quartzPoint)
+        let display = CoordinateConverter.displayBounds(containing: quartzPoint)
+        let size = pill.frame.size
+        var appKitX = quartzPoint.x + 22.0
+        var appKitY = (primaryHeight - quartzPoint.y) - size.height - 16.0
+        if appKitX + size.width > display.maxX - 10.0 {
+            appKitX = quartzPoint.x - size.width - 14.0
+        }
+        let minY = primaryHeight - display.maxY + 10.0
+        if appKitY < minY {
+            appKitY = (primaryHeight - quartzPoint.y) + 12.0
+        }
+        pill.setFrameOrigin(NSPoint(x: appKitX, y: appKitY))
     }
 
     public func showTargetPill(appName: String, windowFrame: CGRect, isPaused: Bool) {
@@ -2352,8 +2888,10 @@ public final class DesktopOverlayEngine: ObservableObject {
             clearAnnotations()
         }
         if !(keepSecondCursorIfWingmanActive && persistentPresenceEnabled) {
-            motionTimer?.invalidate()
-            motionTimer = nil
+            stopCursorMotionDriver()
+            actionPillHideTask?.cancel()
+            actionPillHideTask = nil
+            actionPillPanel?.orderOut(nil)
             cursorPanel?.orderOut(nil)
             isSecondCursorAlive = false
         }
@@ -2363,12 +2901,49 @@ public final class DesktopOverlayEngine: ObservableObject {
         teardownAllWingmanPanels()
     }
 
+    /// Multi-stop Skydive choreography showcase: curved velocity-banked glide → target box + concentric
+    /// click ring + minimal action pill → kinetic scroll glide → clean fade-out with zero resting dot.
     public func runCursorShowcaseOnMainWindow() {
-        let winFrame = NSApp.keyWindow?.frame ?? NSRect(x: 200, y: 200, width: 900, height: 600)
+        showcaseTask?.cancel()
+        let winFrame = NSApp?.keyWindow?.frame ?? NSRect(x: 200, y: 200, width: 900, height: 600)
         let hPrimary = CoordinateConverter.primaryDisplayHeight()
-        let quartzX = winFrame.midX - 60
-        let quartzY = hPrimary - winFrame.midY
-        moveFloatingCursor(to: CGPoint(x: quartzX, y: quartzY), click: true)
+        let ptA = CGPoint(x: winFrame.midX - 110, y: hPrimary - (winFrame.midY + 36))
+        let ptB = CGPoint(x: winFrame.midX + 92, y: hPrimary - (winFrame.midY - 28))
+        let targetRectA = CGRect(x: ptA.x - 56, y: ptA.y - 18, width: 112, height: 36)
+
+        showcaseTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            self.moveFloatingCursor(
+                to: ptA,
+                click: true,
+                speedHint: 0.92,
+                actionLabel: "Click",
+                targetApp: "Soteria",
+                targetRect: targetRectA,
+                actionKind: .click
+            )
+            try? await Task.sleep(for: .milliseconds(720))
+            guard !Task.isCancelled else { return }
+            self.moveFloatingCursor(
+                to: ptB,
+                click: false,
+                speedHint: 1.0,
+                actionLabel: "Scroll",
+                targetApp: "Soteria",
+                actionKind: .scroll
+            )
+            try? await Task.sleep(for: .milliseconds(320))
+            guard !Task.isCancelled else { return }
+            self.showScrollIndicator(at: ptB, deltaX: 0, deltaY: -120, targetApp: "Soteria")
+            try? await Task.sleep(for: .milliseconds(750))
+            guard !Task.isCancelled else { return }
+            if !self.persistentPresenceEnabled {
+                self.actionPillHideTask?.cancel()
+                self.actionPillPanel?.orderOut(nil)
+                self.cursorPanel?.orderOut(nil)
+                self.isSecondCursorAlive = false
+            }
+        }
     }
 
     public func fetchControllableApps() async -> [RunningWindowApp] {
@@ -2425,16 +3000,55 @@ public final class DesktopOverlayEngine: ObservableObject {
         syncOverlayWindowRegistry()
     }
 
+    private func startCursorMotionDriver() {
+        if cursorDisplayLink != nil || motionTimer != nil { return }
+        if let view = cursorView, view.window?.screen != nil {
+            let link = view.displayLink(target: displayLinkProxy, selector: #selector(DisplayLinkProxy.step(_:)))
+            link.add(to: .main, forMode: .common)
+            cursorDisplayLink = link
+            return
+        }
+        motionTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 60.0, repeats: true) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.tickCursor()
+            }
+        }
+    }
+
+    public var isCursorMotionDriverActiveForTesting: Bool {
+        cursorDisplayLink != nil || motionTimer != nil
+    }
+
+    public func startCursorMotionDriverForTesting(duration: TimeInterval = 0.05) {
+        motionStart = ProcessInfo.processInfo.systemUptime
+        motionDuration = duration
+        startCursorMotionDriver()
+    }
+
+    public func tickCursorForTesting() {
+        tickCursor()
+    }
+
+    public func stopCursorMotionDriverForTesting() {
+        stopCursorMotionDriver()
+    }
+
+    private func stopCursorMotionDriver() {
+        cursorDisplayLink?.invalidate()
+        cursorDisplayLink = nil
+        motionTimer?.invalidate()
+        motionTimer = nil
+    }
+
     private func tickCursor() {
         guard let cursorPanel, let cursorView, cursorPanel.isVisible else {
-            motionTimer?.invalidate()
-            motionTimer = nil
+            stopCursorMotionDriver()
             return
         }
         let now = ProcessInfo.processInfo.systemUptime
         let elapsed = max(0, now - motionStart)
         let p = motionDuration > 0 ? min(1.0, elapsed / motionDuration) : 1.0
-        let eased = p * p * p * (p * (p * 6.0 - 15.0) + 10.0)
+        let eased = WingmanMotionPhysics.easeGlide(p)
 
         let pt = CoordinateConverter.quadraticBezier(
             from: startPt,
@@ -2442,19 +3056,44 @@ public final class DesktopOverlayEngine: ObservableObject {
             to: targetPt,
             t: CGFloat(eased)
         )
+        // Compute instantaneous velocity along the quadratic Bezier curve for natural banking tilt
+        let dt: CGFloat = 0.015
+        let ptNext = CoordinateConverter.quadraticBezier(
+            from: startPt,
+            control: controlPt,
+            to: targetPt,
+            t: CGFloat(min(1.0, eased + Double(dt)))
+        )
+        let invDur = CGFloat(1.0 / max(0.08, motionDuration))
+        let vx = ((ptNext.x - pt.x) / dt) * invDur
+        let vy = ((ptNext.y - pt.y) / dt) * invDur
+
+        let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        cursorView.tiltDegrees = reduceMotion ? 0 : WingmanMotionPhysics.bankingTiltDegrees(vx: vx, vy: vy, progress: p)
+        cursorView.flightLift = reduceMotion ? 0 : WingmanMotionPhysics.flightLift(vx: vx, vy: vy, progress: p)
+
         currentCursorPt = pt
 
         let origin = CoordinateConverter.quartzPointToPanelOrigin(
             quartzPoint: pt,
             panelSize: WingmanCursorView.panelSize,
             hotspotFromTopLeft: WingmanCursorView.hotspotTopLeft,
-            primaryHeight: CoordinateConverter.primaryDisplayHeight()
+            primaryHeight: CoordinateConverter.primaryDisplayHeight(forDisplayContaining: pt)
         )
         cursorPanel.setFrameOrigin(origin)
+        if let pill = actionPillPanel, pill.isVisible {
+            repositionActionPill(at: pt)
+        }
+
+        // Fire unclipped concentric click ring + target box highlight as the tip arrives on hotspot
+        if let pending = pendingClickConfirmation, p >= 0.88 {
+            pendingClickConfirmation = nil
+            showClickConfirmation(at: pending.point, targetRect: pending.rect, isDoubleClick: pending.isDouble)
+        }
 
         if cursorView.isClicking {
-            let rippleElapsed = max(0, elapsed - motionDuration * 0.60)
-            let rp = min(1.0, rippleElapsed / 0.34)
+            let rippleElapsed = max(0, elapsed - motionDuration * 0.62)
+            let rp = min(1.0, rippleElapsed / 0.30)
             cursorView.rippleProgress = CGFloat(rp)
             if rp >= 1.0 {
                 cursorView.isClicking = false
@@ -2462,11 +3101,25 @@ public final class DesktopOverlayEngine: ObservableObject {
             }
         }
 
-        if p >= 1.0 && !cursorView.isClicking {
+        var interruptActive = false
+        if let flashStart = interruptFlashStart {
+            let f = (now - flashStart) / 0.36
+            if f >= 1.0 {
+                interruptFlashStart = nil
+                cursorView.interruptTone = nil
+                cursorView.interruptFlash = 0
+            } else {
+                cursorView.interruptFlash = CGFloat(1.0 - f)
+                interruptActive = true
+            }
+        }
+
+        if p >= 1.0 && !cursorView.isClicking && !interruptActive {
+            cursorView.tiltDegrees = 0
+            cursorView.flightLift = 0
             if persistentPresenceEnabled {
-                // Settled cleanly at target — stop 60Hz timer to consume 0% idle CPU!
-                motionTimer?.invalidate()
-                motionTimer = nil
+                // Settled cleanly at target — stop display link to consume 0% idle CPU!
+                stopCursorMotionDriver()
             } else if elapsed > motionDuration + 2.0 {
                 let fade = max(0.0, 1.0 - (elapsed - (motionDuration + 2.0)) / 0.35)
                 cursorPanel.alphaValue = fade
@@ -2474,8 +3127,7 @@ public final class DesktopOverlayEngine: ObservableObject {
                     cursorPanel.orderOut(nil)
                     cursorPanel.alphaValue = 1.0
                     isSecondCursorAlive = false
-                    motionTimer?.invalidate()
-                    motionTimer = nil
+                    stopCursorMotionDriver()
                 }
             }
         }

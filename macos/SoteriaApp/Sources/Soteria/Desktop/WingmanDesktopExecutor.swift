@@ -16,6 +16,96 @@ public enum WingmanDesktopExecutor {
         public let windowBounds: CGRect
     }
 
+    public nonisolated static let maxBatchActions: Int = 10
+
+    /// Pure monotonic millisecond elapsed helper using `ContinuousClock`.
+    private nonisolated static func elapsedMs(since start: ContinuousClock.Instant) -> Int {
+        let d = start.duration(to: ContinuousClock.now)
+        let ms = Double(d.components.seconds) * 1000.0 + Double(d.components.attoseconds) / 1_000_000_000_000_000.0
+        return max(0, Int(ms.rounded()))
+    }
+
+    /// Executes a batch of action payloads sequentially with zero inter-step delay,
+    /// checking cancellation before every step and stopping immediately on cancellation
+    /// or `permission_denied` (or any failure when `stopOnError` is true).
+    public static func executeBatchSteps(
+        steps: [[String: Any]],
+        maxSteps: Int = maxBatchActions,
+        stopOnError: Bool = true,
+        isCancelled: () -> Bool = { false },
+        runStep: (_ index: Int, _ step: [String: Any]) async -> [String: Any]
+    ) async -> (
+        ok: Bool,
+        executedCount: Int,
+        totalExecMs: Int,
+        lastResult: [String: Any],
+        errorKind: String?
+    ) {
+        let capped = Array(steps.prefix(max(0, maxSteps)))
+        guard !capped.isEmpty else {
+            return (false, 0, 0, ["ok": false, "summary": "Empty batch", "error_kind": "invalid_input"], "invalid_input")
+        }
+
+        var executed = 0
+        var totalExecMs = 0
+        var lastResult: [String: Any] = ["ok": true, "summary": "Batch completed"]
+        for (idx, step) in capped.enumerated() {
+            if isCancelled() {
+                return (
+                    false,
+                    executed,
+                    totalExecMs,
+                    ["ok": false, "summary": "Batch cancelled before step \(idx + 1)", "error_kind": "cancelled"],
+                    "cancelled"
+                )
+            }
+            var stepParams = step
+            stepParams["skip_capture"] = true
+            let res = await runStep(idx, stepParams)
+            executed += 1
+            totalExecMs += (res["exec_ms"] as? Int) ?? 0
+            lastResult = res
+
+            let ok = (res["ok"] as? Bool) ?? false
+            let kind = res["error_kind"] as? String
+            if !ok {
+                if kind == "cancelled" || kind == "permission_denied" || stopOnError {
+                    return (false, executed, totalExecMs, res, kind ?? "unknown")
+                }
+            }
+        }
+        return (true, executed, totalExecMs, lastResult, nil)
+    }
+
+    private static func currentSpeedHint(to target: CGPoint) -> CGFloat {
+        let cur = CGEvent(source: nil)?.location ?? target
+        return ClickPhysics.recommendedSpeedHint(distancePt: hypot(target.x - cur.x, target.y - cur.y))
+    }
+
+    private static func errorResponse(
+        summary: String,
+        errorKind: String,
+        execMs: Int = 0,
+        targetApp: String? = nil,
+        batchedCount: Int = 1
+    ) -> [String: Any] {
+        var out: [String: Any] = [
+            "ok": false,
+            "summary": summary,
+            "error_kind": errorKind,
+            "capture_ms": 0,
+            "exec_ms": execMs,
+            "settle_ms": 0,
+            "frame_reused": false,
+            "batched_count": batchedCount,
+        ]
+        if let targetApp, !targetApp.isEmpty {
+            out["app_used"] = targetApp
+            out["target_app"] = targetApp
+        }
+        return out
+    }
+
     public static func execute(
         params: [String: Any],
         overlay: DesktopOverlayEngine,
@@ -23,6 +113,7 @@ public enum WingmanDesktopExecutor {
         presentOverlays: Bool,
         isCancelled: () -> Bool = { false }
     ) async -> [String: Any] {
+        let actionStart = ContinuousClock.now
         let action = ((params["action"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let displayID = screenStream.activeDisplayID
         let displayBounds = screenStream.activeDisplayBounds
@@ -47,59 +138,187 @@ public enum WingmanDesktopExecutor {
         let appHint = (params["app"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
 
         switch action {
+        case "batch", "batch_actions":
+            guard let rawSteps = params["actions"] as? [[String: Any]], !rawSteps.isEmpty else {
+                return errorResponse(summary: "Missing or empty batch actions", errorKind: "invalid_input", execMs: elapsedMs(since: actionStart), batchedCount: 0)
+            }
+            let stopOnError = (params["stop_on_error"] as? Bool) ?? true
+            let batchOutcome = await executeBatchSteps(
+                steps: rawSteps,
+                maxSteps: maxBatchActions,
+                stopOnError: stopOnError,
+                isCancelled: isCancelled
+            ) { _, stepParams in
+                await execute(
+                    params: stepParams,
+                    overlay: overlay,
+                    screenStream: screenStream,
+                    presentOverlays: presentOverlays,
+                    isCancelled: isCancelled
+                )
+            }
+            let targetApp = (batchOutcome.lastResult["target_app"] as? String)
+                ?? (batchOutcome.lastResult["app_used"] as? String)
+                ?? appHint
+            if !batchOutcome.ok {
+                if presentOverlays && batchOutcome.errorKind == "cancelled" {
+                    overlay.flashInterruptFeedback(kind: .cancel)
+                }
+                let failSummary = (batchOutcome.lastResult["summary"] as? String) ?? "Batch failed"
+                return errorResponse(
+                    summary: failSummary,
+                    errorKind: batchOutcome.errorKind ?? "unknown",
+                    execMs: batchOutcome.totalExecMs,
+                    targetApp: targetApp,
+                    batchedCount: batchOutcome.executedCount
+                )
+            }
+            let summary = "Executed \(batchOutcome.executedCount) actions"
+            if skipCapture {
+                return buildResponse(
+                    ok: true,
+                    summary: summary,
+                    appUsed: targetApp,
+                    snapshot: nil,
+                    execMs: batchOutcome.totalExecMs,
+                    settleMs: 0,
+                    captureMs: 0,
+                    frameReused: false,
+                    batchedCount: batchOutcome.executedCount
+                )
+            }
+            let snap = await screenStream.captureAdaptiveTurnContext(
+                minSettleMs: ClickPhysics.adaptiveSettleMinMs,
+                pollIntervalMs: ClickPhysics.adaptiveSettlePollMs,
+                stableAfterChangeMs: ClickPhysics.adaptiveSettleStableMs,
+                maxSettleMs: ClickPhysics.adaptiveSettleMaxMs,
+                isCancelled: isCancelled
+            )
+            return buildResponse(
+                ok: true,
+                summary: summary,
+                appUsed: targetApp,
+                snapshot: (snap.jpegBase64, snap.summary),
+                execMs: batchOutcome.totalExecMs,
+                settleMs: snap.settleMs,
+                captureMs: snap.captureMs,
+                frameReused: snap.frameReused,
+                batchedCount: batchOutcome.executedCount
+            )
+
         case "point_at":
             let pt = resolvedPoint ?? CGPoint(x: displayBounds.midX, y: displayBounds.midY)
             let x = Double(pt.x)
             let y = Double(pt.y)
             let w = max(28.0, ((params["width"] as? NSNumber)?.doubleValue ?? 40.0) * scale)
             let h = max(28.0, ((params["height"] as? NSNumber)?.doubleValue ?? 40.0) * scale)
+            let rect = CGRect(x: x - w * 0.5, y: y - h * 0.5, width: w, height: h)
             if presentOverlays {
-                overlay.moveFloatingCursor(to: pt, click: false)
+                overlay.moveFloatingCursor(
+                    to: pt,
+                    click: false,
+                    speedHint: currentSpeedHint(to: pt),
+                    actionLabel: "Point",
+                    targetApp: appHint,
+                    targetRect: rect,
+                    actionKind: .move
+                )
             }
-            let rect = [x - w * 0.5, y - h * 0.5, w, h]
+            let execMs = elapsedMs(since: actionStart)
             return [
                 "ok": true,
                 "summary": "Pointed on screen",
-                "anchor_rect": rect,
+                "anchor_rect": [Double(rect.minX), Double(rect.minY), Double(rect.width), Double(rect.height)],
+                "capture_ms": 0,
+                "exec_ms": execMs,
+                "settle_ms": 0,
+                "frame_reused": false,
+                "batched_count": 1,
             ]
 
         case "zoom_inspect":
             let pt = resolvedPoint ?? CGPoint(x: displayBounds.midX, y: displayBounds.midY)
             let norm = DisplayCoordinateMapper.displayPointToNormalized(pt, displayBounds: displayBounds)
+            let captureStart = ContinuousClock.now
             let cropB64 = screenStream.localCropJPEGBase64(around: pt, sizePt: 360.0, drawCrosshair: true)
-            let snap = screenStream.instantCachedTurnContext()
+            let snap = screenStream.instantCachedTurnContextWithMeta()
+            let captureMs = elapsedMs(since: captureStart)
             return [
                 "ok": cropB64 != nil,
                 "summary": "Zoomed around (\(norm.nx), \(norm.ny))",
                 "screen_jpeg_base64": cropB64 ?? snap.jpegBase64 ?? "",
                 "screen_summary": "local_crop: 360x360pt centered at (\(norm.nx), \(norm.ny)) with 1px crosshair\n\(snap.summary)",
+                "capture_ms": captureMs,
+                "exec_ms": max(0, elapsedMs(since: actionStart) - captureMs),
+                "settle_ms": 0,
+                "frame_reused": snap.frameReused,
+                "batched_count": 1,
             ]
 
         case "wait":
             let ms = max(50, min(3000, (params["ms"] as? NSNumber)?.intValue ?? 200))
+            if presentOverlays {
+                overlay.showCursorActionPill(label: "Wait", targetApp: appHint, kind: .wait, durationMs: min(1400, ms + 250))
+            }
             if !ClickPhysics.sleepCancellable(ms: ms, isCancelled: isCancelled) {
-                return ["ok": false, "summary": "Cancelled during wait"]
+                if presentOverlays { overlay.flashInterruptFeedback(kind: .cancel) }
+                return errorResponse(summary: "Cancelled during wait", errorKind: "cancelled", execMs: elapsedMs(since: actionStart))
             }
+            let execMs = elapsedMs(since: actionStart)
             if skipCapture {
-                return ["ok": true, "summary": "Waited \(ms)ms"]
+                return buildResponse(
+                    ok: true,
+                    summary: "Waited \(ms)ms",
+                    appUsed: appHint,
+                    snapshot: nil,
+                    execMs: execMs
+                )
             }
-            let snap = await screenStream.captureFreshTurnContext(settleMs: 0, requireNewFrame: true, maxWaitMs: ClickPhysics.postClickSettleMaxMs)
-            return buildResponse(ok: true, summary: "Waited \(ms)ms", appUsed: nil, snapshot: snap)
+            let snap = await screenStream.captureAdaptiveTurnContext(
+                minSettleMs: 0,
+                pollIntervalMs: ClickPhysics.adaptiveSettlePollMs,
+                stableAfterChangeMs: 20,
+                maxSettleMs: ClickPhysics.adaptiveSettleMaxMs,
+                isCancelled: isCancelled
+            )
+            return buildResponse(
+                ok: true,
+                summary: "Waited \(ms)ms",
+                appUsed: appHint,
+                snapshot: (snap.jpegBase64, snap.summary),
+                execMs: execMs,
+                settleMs: snap.settleMs,
+                captureMs: snap.captureMs,
+                frameReused: snap.frameReused
+            )
 
         case "click", "double_click":
             guard let rawPt = resolvedPoint else {
-                return ["ok": false, "summary": "Missing (x, y) coordinates"]
+                return errorResponse(summary: "Missing (x, y) coordinates", errorKind: "invalid_input", execMs: elapsedMs(since: actionStart))
             }
             // Snap slightly off-center clicks onto compact interactive AX controls (≤ 240×120pt),
             // leaving oversized containers, canvases, and non-AX WebUI cards untouched.
-            let pt = AXElementSnapper.snapPointIfInteractive(rawPt)
+            let snapped = AXElementSnapper.snapPointAndFrameIfInteractive(rawPt)
+            let pt = snapped.point
+            let targetRect = snapped.targetRect
             let resolved = resolveTargetApp(at: pt, appHint: appHint, fallbackDisplayBounds: displayBounds)
+            let appLabel = resolved?.name ?? appHint ?? "Desktop"
             if let resolved {
                 if !AXIsProcessTrusted() {
-                    return ["ok": false, "summary": "Accessibility permission required to safely verify target fields"]
+                    return errorResponse(
+                        summary: "Accessibility permission required to safely verify target fields",
+                        errorKind: "permission_denied",
+                        execMs: elapsedMs(since: actionStart),
+                        targetApp: resolved.name
+                    )
                 }
                 if isSecureTextField(pid: resolved.pid, at: pt) {
-                    return ["ok": false, "summary": "Skipped password field for safety"]
+                    return errorResponse(
+                        summary: "Skipped password field for safety",
+                        errorKind: "permission_denied",
+                        execMs: elapsedMs(since: actionStart),
+                        targetApp: resolved.name
+                    )
                 }
             }
 
@@ -115,18 +334,29 @@ public enum WingmanDesktopExecutor {
                 let frontPID = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0
                 if frontPID != resolved.pid {
                     if !ClickPhysics.activateAppAndWait(pid: resolved.pid, isCancelled: isCancelled) {
-                        return ["ok": false, "summary": "Cancelled before click"]
+                        if presentOverlays { overlay.flashInterruptFeedback(kind: .cancel) }
+                        return errorResponse(summary: "Cancelled before click", errorKind: "cancelled", execMs: elapsedMs(since: actionStart), targetApp: appLabel)
                     }
                 }
             }
 
             if isCancelled() {
-                return ["ok": false, "summary": "Cancelled before click"]
+                if presentOverlays { overlay.flashInterruptFeedback(kind: .cancel) }
+                return errorResponse(summary: "Cancelled before click", errorKind: "cancelled", execMs: elapsedMs(since: actionStart), targetApp: appLabel)
             }
 
             let baselineFingerprint = screenStream.latestFrameFingerprint
             if presentOverlays {
-                overlay.moveFloatingCursor(to: pt, click: true)
+                let actionLabel = isRight ? "Right-click" : (clicks == 2 ? "Double-click" : "Click")
+                overlay.moveFloatingCursor(
+                    to: pt,
+                    click: true,
+                    speedHint: currentSpeedHint(to: pt),
+                    actionLabel: actionLabel,
+                    targetApp: appLabel,
+                    targetRect: targetRect,
+                    actionKind: clicks == 2 ? .doubleClick : .click
+                )
             }
             let overlayWins = OverlayClickGuard.activeRegisteredOverlayWindows()
             let didClick = OverlayClickGuard.withPassThrough(at: pt, overlayWindows: overlayWins) {
@@ -134,27 +364,49 @@ public enum WingmanDesktopExecutor {
             }
             if didClick {
                 screenStream.recordLastClick(at: pt)
+                if presentOverlays {
+                    overlay.showClickConfirmation(at: pt, targetRect: targetRect, isDoubleClick: clicks == 2)
+                }
             } else {
-                return ["ok": false, "summary": "Click cancelled safely"]
+                if presentOverlays { overlay.flashInterruptFeedback(kind: .cancel) }
+                return errorResponse(summary: "Click cancelled safely", errorKind: "cancelled", execMs: elapsedMs(since: actionStart), targetApp: appLabel)
             }
 
-            let appLabel = resolved?.name ?? appHint ?? "Desktop"
+            let execMs = elapsedMs(since: actionStart)
             let label = isRight ? "Right-clicked in \(appLabel)" : (clicks == 2 ? "Double-clicked in \(appLabel)" : "Clicked in \(appLabel)")
             if skipCapture {
-                return ["ok": true, "summary": label, "app_used": appLabel]
+                return buildResponse(
+                    ok: true,
+                    summary: label,
+                    appUsed: appLabel,
+                    snapshot: nil,
+                    execMs: execMs
+                )
             }
-            // Adaptive post-click settle (150ms..250ms) so mid-animation transitions aren't misread as missed clicks.
-            let snap = await screenStream.captureFreshTurnContext(
-                settleMs: ClickPhysics.postClickSettleMinMs,
-                requireNewFrame: true,
-                maxWaitMs: ClickPhysics.postClickSettleMaxMs
+            // Adaptive post-click settle (~35ms..200ms): snappy native clicks return in ~40-65ms,
+            // while Chromium/Electron animations still settle completely before the next screenshot.
+            let snap = await screenStream.captureAdaptiveTurnContext(
+                minSettleMs: ClickPhysics.adaptiveSettleMinMs,
+                pollIntervalMs: ClickPhysics.adaptiveSettlePollMs,
+                stableAfterChangeMs: ClickPhysics.adaptiveSettleStableMs,
+                maxSettleMs: ClickPhysics.adaptiveSettleMaxMs,
+                isCancelled: isCancelled
             )
             // If click produced no frame diff, attach a local ~360×360pt crop with a 1px crosshair
             // at last_click so the VLM can see exact sub-pixel miss offset and correct in 1 step.
-            if screenStream.latestFrameFingerprint == baselineFingerprint && baselineFingerprint != 0,
+            if (snap.frameReused || screenStream.latestFrameFingerprint == baselineFingerprint) && baselineFingerprint != 0,
                let cropB64 = screenStream.localCropJPEGBase64(around: pt, sizePt: 360.0, drawCrosshair: true) {
                 let norm = DisplayCoordinateMapper.displayPointToNormalized(pt, displayBounds: displayBounds)
-                var res = buildResponse(ok: true, summary: "\(label) (no visual change detected)", appUsed: appLabel, snapshot: snap)
+                var res = buildResponse(
+                    ok: true,
+                    summary: "\(label) (no visual change detected)",
+                    appUsed: appLabel,
+                    snapshot: (snap.jpegBase64, snap.summary),
+                    execMs: execMs,
+                    settleMs: snap.settleMs,
+                    captureMs: snap.captureMs,
+                    frameReused: snap.frameReused
+                )
                 res["screen_jpeg_base64"] = cropB64
                 res["screen_summary"] = "retry_crop: 360x360pt centered at last_click (\(norm.nx), \(norm.ny)) with 1px crosshair (no frame diff)\n\(snap.summary)"
                 return res
@@ -163,38 +415,128 @@ public enum WingmanDesktopExecutor {
                 ok: true,
                 summary: label,
                 appUsed: appLabel,
-                snapshot: snap
+                snapshot: (snap.jpegBase64, snap.summary),
+                execMs: execMs,
+                settleMs: snap.settleMs,
+                captureMs: snap.captureMs,
+                frameReused: snap.frameReused
+            )
+
+        case "drag":
+            guard let startPt = resolvedPoint else {
+                return errorResponse(summary: "Missing start (x, y) coordinates", errorKind: "invalid_input", execMs: elapsedMs(since: actionStart))
+            }
+            let rawToX = (params["to_x"] as? NSNumber)?.doubleValue ?? (params["end_x"] as? NSNumber)?.doubleValue
+            let rawToY = (params["to_y"] as? NSNumber)?.doubleValue ?? (params["end_y"] as? NSNumber)?.doubleValue
+            guard let tx = rawToX, let ty = rawToY else {
+                return errorResponse(summary: "Missing destination (to_x, to_y) coordinates", errorKind: "invalid_input", execMs: elapsedMs(since: actionStart))
+            }
+            let endPt: CGPoint = isNormalized
+                ? DisplayCoordinateMapper.toQuartzPoint(.normalized(nx: tx, ny: ty, displayID: displayID), boundsProvider: { _ in displayBounds })
+                : DisplayCoordinateMapper.clampPoint(CGPoint(x: displayBounds.origin.x + tx * scale, y: displayBounds.origin.y + ty * scale), to: displayBounds)
+            let resolved = resolveTargetApp(at: startPt, appHint: appHint, fallbackDisplayBounds: displayBounds)
+            let appLabel = resolved?.name ?? appHint ?? "Desktop"
+            if let resolved {
+                let frontPID = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0
+                if frontPID != resolved.pid && !ClickPhysics.activateAppAndWait(pid: resolved.pid, isCancelled: isCancelled) {
+                    if presentOverlays { overlay.flashInterruptFeedback(kind: .cancel) }
+                    return errorResponse(summary: "Cancelled before drag", errorKind: "cancelled", execMs: elapsedMs(since: actionStart), targetApp: appLabel)
+                }
+            }
+            if presentOverlays {
+                overlay.showDragIndicator(from: startPt, to: endPt, targetApp: appLabel)
+                overlay.moveFloatingCursor(
+                    to: endPt,
+                    click: false,
+                    speedHint: currentSpeedHint(to: endPt),
+                    actionLabel: "Drag",
+                    targetApp: appLabel,
+                    targetRect: nil,
+                    actionKind: .drag
+                )
+            }
+            let overlayWins = OverlayClickGuard.activeRegisteredOverlayWindows()
+            let dragged = OverlayClickGuard.withPassThrough(at: startPt, overlayWindows: overlayWins) {
+                performHIDDrag(from: startPt, to: endPt, isCancelled: isCancelled)
+            }
+            if !dragged {
+                if presentOverlays { overlay.flashInterruptFeedback(kind: .cancel) }
+                return errorResponse(summary: "Drag cancelled safely", errorKind: "cancelled", execMs: elapsedMs(since: actionStart), targetApp: appLabel)
+            }
+            let execMs = elapsedMs(since: actionStart)
+            let label = "Dragged in \(appLabel)"
+            if skipCapture {
+                return buildResponse(ok: true, summary: label, appUsed: appLabel, snapshot: nil, execMs: execMs)
+            }
+            let snap = await screenStream.captureAdaptiveTurnContext(
+                minSettleMs: 35,
+                pollIntervalMs: ClickPhysics.adaptiveSettlePollMs,
+                stableAfterChangeMs: 25,
+                maxSettleMs: ClickPhysics.adaptiveSettleMaxMs,
+                isCancelled: isCancelled
+            )
+            return buildResponse(
+                ok: true,
+                summary: label,
+                appUsed: appLabel,
+                snapshot: (snap.jpegBase64, snap.summary),
+                execMs: execMs,
+                settleMs: snap.settleMs,
+                captureMs: snap.captureMs,
+                frameReused: snap.frameReused
             )
 
         case "type_text":
             let text = (params["text"] as? String) ?? ""
             guard !text.isEmpty else {
-                return ["ok": false, "summary": "Empty text"]
+                return errorResponse(summary: "Empty text", errorKind: "invalid_input", execMs: elapsedMs(since: actionStart))
             }
             let submit = (params["submit"] as? Bool) ?? false
             let clearFirst = (params["clear_first"] as? Bool) ?? false
-            let pt = resolvedPoint.map { AXElementSnapper.snapPointIfInteractive($0) }
+            let snapped = resolvedPoint.map { AXElementSnapper.snapPointAndFrameIfInteractive($0) }
+            let pt = snapped?.point
+            let targetRect = snapped?.targetRect
             let resolved = resolveTargetApp(at: pt, appHint: appHint, fallbackDisplayBounds: displayBounds)
+            let appLabel = resolved?.name ?? appHint ?? "App"
 
             if let pt {
                 if let resolved {
                     if !AXIsProcessTrusted() {
-                        return ["ok": false, "summary": "Accessibility permission required to safely verify target fields"]
+                        return errorResponse(
+                            summary: "Accessibility permission required to safely verify target fields",
+                            errorKind: "permission_denied",
+                            execMs: elapsedMs(since: actionStart),
+                            targetApp: appLabel
+                        )
                     }
                     if isSecureTextField(pid: resolved.pid, at: pt) {
-                        return ["ok": false, "summary": "Skipped password field for safety"]
+                        return errorResponse(
+                            summary: "Skipped password field for safety",
+                            errorKind: "permission_denied",
+                            execMs: elapsedMs(since: actionStart),
+                            targetApp: appLabel
+                        )
                     }
                 }
                 if let resolved {
                     let frontPID = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0
                     if frontPID != resolved.pid {
                         if !ClickPhysics.activateAppAndWait(pid: resolved.pid, isCancelled: isCancelled) {
-                            return ["ok": false, "summary": "Cancelled before typing"]
+                            if presentOverlays { overlay.flashInterruptFeedback(kind: .cancel) }
+                            return errorResponse(summary: "Cancelled before typing", errorKind: "cancelled", execMs: elapsedMs(since: actionStart), targetApp: appLabel)
                         }
                     }
                 }
                 if presentOverlays {
-                    overlay.moveFloatingCursor(to: pt, click: true)
+                    overlay.moveFloatingCursor(
+                        to: pt,
+                        click: true,
+                        speedHint: currentSpeedHint(to: pt),
+                        actionLabel: "Type",
+                        targetApp: appLabel,
+                        targetRect: targetRect,
+                        actionKind: .type
+                    )
                 }
                 let overlayWins = OverlayClickGuard.activeRegisteredOverlayWindows()
                 let didClick = OverlayClickGuard.withPassThrough(at: pt, overlayWindows: overlayWins) {
@@ -203,30 +545,42 @@ public enum WingmanDesktopExecutor {
                 if didClick {
                     screenStream.recordLastClick(at: pt)
                 } else {
-                    return ["ok": false, "summary": "Cancelled before typing"]
+                    if presentOverlays { overlay.flashInterruptFeedback(kind: .cancel) }
+                    return errorResponse(summary: "Cancelled before typing", errorKind: "cancelled", execMs: elapsedMs(since: actionStart), targetApp: appLabel)
                 }
                 if !ClickPhysics.sleepCancellable(ms: 45, isCancelled: isCancelled) {
-                    return ["ok": false, "summary": "Cancelled before typing"]
+                    if presentOverlays { overlay.flashInterruptFeedback(kind: .cancel) }
+                    return errorResponse(summary: "Cancelled before typing", errorKind: "cancelled", execMs: elapsedMs(since: actionStart), targetApp: appLabel)
                 }
+            } else if presentOverlays {
+                overlay.showCursorActionPill(label: "Type", targetApp: appLabel, kind: .type, durationMs: 1200)
             }
 
             if let resolved, isFocusedElementSecure(pid: resolved.pid) {
-                return ["ok": false, "summary": "Skipped password field for safety"]
+                return errorResponse(
+                    summary: "Skipped password field for safety",
+                    errorKind: "permission_denied",
+                    execMs: elapsedMs(since: actionStart),
+                    targetApp: appLabel
+                )
             }
 
             if clearFirst {
                 postHIDKey(keyCode: 0, flags: .maskCommand) // Cmd+A
                 if !ClickPhysics.sleepCancellable(ms: 14, isCancelled: isCancelled) {
-                    return ["ok": false, "summary": "Cancelled while clearing field"]
+                    if presentOverlays { overlay.flashInterruptFeedback(kind: .cancel) }
+                    return errorResponse(summary: "Cancelled while clearing field", errorKind: "cancelled", execMs: elapsedMs(since: actionStart), targetApp: appLabel)
                 }
                 postHIDKey(keyCode: 51, flags: []) // Delete
                 if !ClickPhysics.sleepCancellable(ms: 14, isCancelled: isCancelled) {
-                    return ["ok": false, "summary": "Cancelled while clearing field"]
+                    if presentOverlays { overlay.flashInterruptFeedback(kind: .cancel) }
+                    return errorResponse(summary: "Cancelled while clearing field", errorKind: "cancelled", execMs: elapsedMs(since: actionStart), targetApp: appLabel)
                 }
             }
 
             if !postUnicodeTextHID(text, multilineUsesShiftReturn: submit, isCancelled: isCancelled) {
-                return ["ok": false, "summary": "Typing cancelled"]
+                if presentOverlays { overlay.flashInterruptFeedback(kind: .cancel) }
+                return errorResponse(summary: "Typing cancelled", errorKind: "cancelled", execMs: elapsedMs(since: actionStart), targetApp: appLabel)
             }
 
             if submit {
@@ -234,56 +588,83 @@ public enum WingmanDesktopExecutor {
                 postHIDKey(keyCode: 36, flags: []) // Return
             }
 
-            let appLabel = resolved?.name ?? appHint ?? "App"
+            let execMs = elapsedMs(since: actionStart)
             let label = submit ? "Typed and sent in \(appLabel)" : "Typed in \(appLabel)"
             if skipCapture {
-                return ["ok": true, "summary": label, "app_used": appLabel]
+                return buildResponse(
+                    ok: true,
+                    summary: label,
+                    appUsed: appLabel,
+                    snapshot: nil,
+                    execMs: execMs
+                )
             }
-            let snap = await screenStream.captureFreshTurnContext(settleMs: 90, requireNewFrame: true, maxWaitMs: ClickPhysics.postClickSettleMaxMs)
+            let snap = await screenStream.captureAdaptiveTurnContext(
+                minSettleMs: 40,
+                pollIntervalMs: ClickPhysics.adaptiveSettlePollMs,
+                stableAfterChangeMs: 25,
+                maxSettleMs: 180,
+                isCancelled: isCancelled
+            )
             return buildResponse(
                 ok: true,
                 summary: label,
                 appUsed: appLabel,
-                snapshot: snap
+                snapshot: (snap.jpegBase64, snap.summary),
+                execMs: execMs,
+                settleMs: snap.settleMs,
+                captureMs: snap.captureMs,
+                frameReused: snap.frameReused
             )
 
         case "hotkey", "press_key":
             let rawKey = ((params["keys"] as? String) ?? (params["key"] as? String) ?? "")
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             guard let (keyCode, flags) = parseKeyShortcut(rawKey) else {
-                return ["ok": false, "summary": "Unsupported shortcut \(rawKey)"]
+                return errorResponse(summary: "Unsupported shortcut \(rawKey)", errorKind: "invalid_input", execMs: elapsedMs(since: actionStart))
             }
             let resolved = resolveTargetApp(at: nil, appHint: appHint)
+            let appLabel = resolved?.name ?? appHint ?? "Desktop"
             if let resolved, isFocusedElementSecure(pid: resolved.pid) {
-                return ["ok": false, "summary": "Skipped password field for safety"]
+                return errorResponse(summary: "Skipped password field for safety", errorKind: "permission_denied", execMs: elapsedMs(since: actionStart), targetApp: appLabel)
+            }
+            if presentOverlays {
+                overlay.showCursorActionPill(label: rawKey, targetApp: appLabel, kind: .type, durationMs: 1000)
             }
             postHIDKey(keyCode: keyCode, flags: flags)
-            let appLabel = resolved?.name ?? appHint ?? "Desktop"
+            let execMs = elapsedMs(since: actionStart)
             let label = "Pressed \(rawKey)"
             if skipCapture {
-                return ["ok": true, "summary": label, "app_used": appLabel]
+                return buildResponse(ok: true, summary: label, appUsed: appLabel, snapshot: nil, execMs: execMs)
             }
-            let snap = await screenStream.captureFreshTurnContext(settleMs: 55, requireNewFrame: true, maxWaitMs: 240)
+            let snap = await screenStream.captureAdaptiveTurnContext(
+                minSettleMs: 30,
+                pollIntervalMs: ClickPhysics.adaptiveSettlePollMs,
+                stableAfterChangeMs: 20,
+                maxSettleMs: 180,
+                isCancelled: isCancelled
+            )
             return buildResponse(
                 ok: true,
                 summary: label,
                 appUsed: appLabel,
-                snapshot: snap
+                snapshot: (snap.jpegBase64, snap.summary),
+                execMs: execMs,
+                settleMs: snap.settleMs,
+                captureMs: snap.captureMs,
+                frameReused: snap.frameReused
             )
 
         case "scroll":
             let ptOpt = resolvedPoint
             let resolved = resolveTargetApp(at: ptOpt, appHint: appHint)
+            let appLabel = resolved?.name ?? appHint ?? "App"
             let targetPt: CGPoint = ptOpt ?? {
                 if let r = resolved {
                     return CGPoint(x: r.windowBounds.midX, y: r.windowBounds.midY)
                 }
                 return CGPoint(x: displayBounds.midX, y: displayBounds.midY)
             }()
-
-            if presentOverlays {
-                overlay.moveFloatingCursor(to: targetPt, click: false)
-            }
 
             let dx: Int32
             let dy: Int32
@@ -301,27 +682,65 @@ public enum WingmanDesktopExecutor {
                 default: (dx, dy) = (0, Int32(-amount * 3))
                 }
             }
+            if presentOverlays {
+                overlay.moveFloatingCursor(
+                    to: targetPt,
+                    click: false,
+                    speedHint: currentSpeedHint(to: targetPt),
+                    actionLabel: "Scroll",
+                    targetApp: appLabel,
+                    targetRect: nil,
+                    actionKind: .scroll
+                )
+                overlay.showScrollIndicator(
+                    at: targetPt,
+                    deltaX: CGFloat(dx),
+                    deltaY: CGFloat(dy),
+                    targetApp: appLabel
+                )
+            }
             performHIDScroll(at: targetPt, dx: dx, dy: dy)
-            let appLabel = resolved?.name ?? appHint ?? "App"
+            let execMs = elapsedMs(since: actionStart)
             let label = "Scrolled in \(appLabel)"
             if skipCapture {
-                return ["ok": true, "summary": label, "app_used": appLabel]
+                return buildResponse(ok: true, summary: label, appUsed: appLabel, snapshot: nil, execMs: execMs)
             }
-            let snap = await screenStream.captureFreshTurnContext(settleMs: 50, requireNewFrame: true, maxWaitMs: 240)
+            let snap = await screenStream.captureAdaptiveTurnContext(
+                minSettleMs: 30,
+                pollIntervalMs: ClickPhysics.adaptiveSettlePollMs,
+                stableAfterChangeMs: 20,
+                maxSettleMs: 160,
+                isCancelled: isCancelled
+            )
             return buildResponse(
                 ok: true,
                 summary: label,
                 appUsed: appLabel,
-                snapshot: snap
+                snapshot: (snap.jpegBase64, snap.summary),
+                execMs: execMs,
+                settleMs: snap.settleMs,
+                captureMs: snap.captureMs,
+                frameReused: snap.frameReused
             )
 
         default:
-            let snap = await screenStream.captureFreshTurnContext(settleMs: 40, requireNewFrame: true, maxWaitMs: 240)
+            let execMs = elapsedMs(since: actionStart)
+            let snap = await screenStream.captureAdaptiveTurnContext(
+                minSettleMs: 25,
+                pollIntervalMs: ClickPhysics.adaptiveSettlePollMs,
+                stableAfterChangeMs: 20,
+                maxSettleMs: 160,
+                isCancelled: isCancelled
+            )
             return buildResponse(
                 ok: true,
                 summary: "Captured live screen",
                 appUsed: nil,
-                snapshot: snap
+                snapshot: (snap.jpegBase64, snap.summary),
+                execMs: execMs,
+                settleMs: snap.settleMs,
+                captureMs: snap.captureMs,
+                frameReused: snap.frameReused
             )
         }
     }
@@ -577,6 +996,53 @@ public enum WingmanDesktopExecutor {
         )
     }
 
+    private nonisolated static func performHIDDrag(
+        from start: CGPoint,
+        to end: CGPoint,
+        isCancelled: () -> Bool = { false }
+    ) -> Bool {
+        guard let src = CGEventSource(stateID: .hidSystemState) else { return false }
+        let path = ClickPhysics.glidePoints(from: start, to: end, steps: 10)
+        var isMouseDown = false
+        var lastPos = start
+
+        defer {
+            if isMouseDown,
+               let up = CGEvent(mouseEventSource: src, mouseType: .leftMouseUp, mouseCursorPosition: lastPos, mouseButton: .left) {
+                up.post(tap: .cghidEventTap)
+            }
+        }
+
+        if isCancelled() { return false }
+        if let move = CGEvent(mouseEventSource: src, mouseType: .mouseMoved, mouseCursorPosition: start, mouseButton: .left) {
+            move.post(tap: .cghidEventTap)
+        }
+        if !ClickPhysics.sleepCancellable(ms: 20, isCancelled: isCancelled) { return false }
+
+        if let down = CGEvent(mouseEventSource: src, mouseType: .leftMouseDown, mouseCursorPosition: start, mouseButton: .left) {
+            down.setIntegerValueField(.mouseEventClickState, value: 1)
+            isMouseDown = true
+            down.post(tap: .cghidEventTap)
+        }
+        if !ClickPhysics.sleepCancellable(ms: 20, isCancelled: isCancelled) { return false }
+
+        for pt in path {
+            if isCancelled() { return false }
+            lastPos = pt
+            if let drag = CGEvent(mouseEventSource: src, mouseType: .leftMouseDragged, mouseCursorPosition: pt, mouseButton: .left) {
+                drag.post(tap: .cghidEventTap)
+            }
+            if !ClickPhysics.sleepCancellable(ms: 12, isCancelled: isCancelled) { return false }
+        }
+
+        if let up = CGEvent(mouseEventSource: src, mouseType: .leftMouseUp, mouseCursorPosition: end, mouseButton: .left) {
+            up.setIntegerValueField(.mouseEventClickState, value: 1)
+            up.post(tap: .cghidEventTap)
+            isMouseDown = false
+        }
+        return true
+    }
+
     private nonisolated static func performHIDScroll(at pt: CGPoint, dx: Int32, dy: Int32) {
         guard let src = CGEventSource(stateID: .hidSystemState) else { return }
         let savedMouse = CGEvent(source: nil)?.location
@@ -816,18 +1282,35 @@ public enum WingmanDesktopExecutor {
         ok: Bool,
         summary: String,
         appUsed: String?,
-        snapshot: (jpegBase64: String?, summary: String)
+        snapshot: (jpegBase64: String?, summary: String)?,
+        execMs: Int = 0,
+        settleMs: Int = 0,
+        captureMs: Int = 0,
+        frameReused: Bool = false,
+        batchedCount: Int = 1,
+        errorKind: String? = nil
     ) -> [String: Any] {
         var out: [String: Any] = [
             "ok": ok,
             "summary": summary,
-            "screen_summary": snapshot.summary,
+            "capture_ms": max(0, captureMs),
+            "exec_ms": max(0, execMs),
+            "settle_ms": max(0, settleMs),
+            "frame_reused": frameReused,
+            "batched_count": max(0, batchedCount),
         ]
+        if let snapshot {
+            out["screen_summary"] = snapshot.summary
+            if let b64 = snapshot.jpegBase64, !b64.isEmpty {
+                out["screen_jpeg_base64"] = b64
+            }
+        }
         if let appUsed, !appUsed.isEmpty {
             out["app_used"] = appUsed
+            out["target_app"] = appUsed
         }
-        if let b64 = snapshot.jpegBase64, !b64.isEmpty {
-            out["screen_jpeg_base64"] = b64
+        if let errorKind, !errorKind.isEmpty {
+            out["error_kind"] = errorKind
         }
         return out
     }

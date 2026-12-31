@@ -87,8 +87,15 @@ impl Native {
                         .args(["-a", app])
                         .status();
                 }
-                for _ in 0..16 {
-                    std::thread::sleep(Duration::from_millis(160));
+                for attempt in 0..16 {
+                    let backoff_ms = match attempt {
+                        0 => 40,
+                        1 => 60,
+                        2 => 80,
+                        3 => 120,
+                        _ => 160,
+                    };
+                    std::thread::sleep(Duration::from_millis(backoff_ms));
                     if let Ok(w) = Self::try_resolve(env, app) {
                         return Ok(w);
                     }

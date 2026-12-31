@@ -1120,7 +1120,8 @@ final class SoteriaTests: XCTestCase {
 
         // 1. Configure every persisted setting on first launch
         let firstLaunch = AppState(defaults: suite)
-        XCTAssertEqual(firstLaunch.appearance, .light)
+        XCTAssertEqual(firstLaunch.appearance, .auto)
+        XCTAssertEqual(firstLaunch.themePreset, .obsidianGlass)
         XCTAssertTrue(firstLaunch.isSidebarVisible)
         XCTAssertEqual(firstLaunch.permissionMode, .allowBasic)
         XCTAssertFalse(firstLaunch.sendOnCommandEnter)
@@ -1128,6 +1129,7 @@ final class SoteriaTests: XCTestCase {
         XCTAssertTrue(firstLaunch.preferBackgroundControl)
 
         firstLaunch.appearance = .dark
+        firstLaunch.themePreset = .warmPaper
         firstLaunch.isSidebarVisible = false
         firstLaunch.permissionMode = .fullAccess
         firstLaunch.sendOnCommandEnter = true
@@ -1138,6 +1140,7 @@ final class SoteriaTests: XCTestCase {
         // 2. Simulate quitting & restarting Soteria -> ALL settings must restore identically!
         let secondLaunch = AppState(defaults: suite)
         XCTAssertEqual(secondLaunch.appearance, .dark, "App theme must persist across restarts")
+        XCTAssertEqual(secondLaunch.themePreset, .warmPaper, "Theme preset must persist across restarts")
         XCTAssertFalse(secondLaunch.isSidebarVisible, "Sidebar visibility must persist across restarts")
         XCTAssertEqual(secondLaunch.permissionMode, .fullAccess, "Permission mode must persist across restarts")
         XCTAssertTrue(secondLaunch.sendOnCommandEnter, "Send shortcut must persist across restarts")
@@ -2843,5 +2846,901 @@ final class SoteriaTests: XCTestCase {
             982,
             accuracy: 0.01
         )
+    }
+
+    @MainActor
+    func testTypingDisarmsDictationAndEnforcesTypedOverVoicePrecedence() {
+        let state = AppState()
+        state.enterWingman(
+            hideMainWindow: false,
+            presentPanel: false,
+            micStatusOverride: .authorized,
+            speechStatusOverride: .authorized
+        )
+
+        // Simulate active dictation inside Wingman orb
+        state.isDictating = true
+        state.wingmanTaskPhase = .listening
+
+        // Toggling ⌘D from orb -> typing pill MUST disarm mic immediately
+        state.toggleWingmanVoiceOrb(startVoiceCapture: false)
+        XCTAssertFalse(state.wingmanCompactOrbMode)
+        XCTAssertFalse(state.isDictating)
+        XCTAssertNotEqual(state.wingmanTaskPhase, .listening)
+
+        // Editing draft text while dictation flag is set MUST disarm dictation
+        state.isDictating = true
+        state.wingmanDraftPrompt = "open Notes"
+        state.notifyUserEditedWingmanDraft()
+        XCTAssertFalse(state.isDictating)
+
+        // Chat composer editing MUST also disarm dictation
+        state.isDictating = true
+        state.draftPrompt = "explain this function"
+        state.notifyUserEditedChatDraft()
+        XCTAssertFalse(state.isDictating)
+
+        // Pressing Enter in Wingman with typed text MUST synchronously:
+        // 1) capture submitted prompt into wingmanTaskGoal / active instruction
+        // 2) flip running/thinking state immediately BEFORE awaiting IPC
+        // 3) mark lastWingmanTurnWasTyped = true (so wingman_done never hijacks back to mic)
+        // 4) clear the draft box only after capturing
+        state.isDictating = true
+        state.wingmanDraftPrompt = "check my calendar"
+        let wTask = state.submitWingmanDraftFromUI()
+        XCTAssertNotNil(wTask)
+        XCTAssertFalse(state.isDictating)
+        XCTAssertTrue(state.isWingmanStreaming)
+        XCTAssertEqual(state.wingmanTaskPhase, .running)
+        XCTAssertEqual(state.wingmanTaskGoal, "check my calendar")
+        XCTAssertEqual(state.wingmanCurrentStepLabel, "Thinking…")
+        XCTAssertEqual(state.wingmanDraftPrompt, "")
+        XCTAssertTrue(state.lastWingmanTurnWasTyped)
+        wTask?.cancel()
+
+        // Pressing Enter in Chat composer MUST synchronously append optimistic user bubble,
+        // flip isStreaming = true, and clear draftPrompt BEFORE awaiting session creation / IPC
+        state.draftPrompt = "refactor click handler"
+        state.isDictating = true
+        let cTask = state.submitChatDraftFromUI()
+        XCTAssertNotNil(cTask)
+        XCTAssertFalse(state.isDictating)
+        XCTAssertTrue(state.isStreaming)
+        XCTAssertEqual(state.draftPrompt, "")
+        XCTAssertEqual(state.messages.last?.role, "user")
+        XCTAssertEqual(state.messages.last?.content, "refactor click handler")
+        cTask?.cancel()
+
+        state.exitWingman(expandMainWindow: false, resetSession: true)
+    }
+
+    func testGeneratedImageExtractorFindsMarkdownToolResultAndDeduplicatesPaths() {
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        let absPath = "\(home)/.soteria/generated/11111111-2222-3333-4444-555555555555.png"
+        let toolPath = "\(home)/.soteria/generated/aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee.png"
+        let text = """
+        Here is your image:
+        ![Generated image](file://\(absPath))
+        Also saved at ~/.soteria/generated/11111111-2222-3333-4444-555555555555.png
+        And ignore /tmp/not-generated/foo.png
+        """
+        let toolStep = ToolActivity(
+            id: "t1",
+            name: "generate_image",
+            summary: "Generated image",
+            completed: true,
+            isError: false,
+            detailOutput: "{\"ok\":true,\"path\":\"\(toolPath)\"}"
+        )
+        let extracted = GeneratedImageExtractor.extractPaths(
+            from: text,
+            toolSteps: [toolStep],
+            timeline: [.action(toolStep)]
+        )
+        XCTAssertEqual(extracted, [absPath, toolPath])
+        XCTAssertTrue(GeneratedImageExtractor.extractPaths(from: "No images here /tmp/a.png").isEmpty)
+
+        // Active image generation detection drives the Gemini-style loading placeholder card
+        let inFlight = ToolActivity(
+            id: "t2",
+            name: "generate_image",
+            summary: "Generating image",
+            completed: false,
+            isError: false
+        )
+        XCTAssertTrue(GeneratedImageExtractor.hasActiveImageGeneration(in: [.action(inFlight)]))
+        XCTAssertFalse(GeneratedImageExtractor.hasActiveImageGeneration(in: [.action(toolStep)]))
+        XCTAssertFalse(GeneratedImageExtractor.hasActiveImageGeneration(in: []))
+
+        // Dynamic aspect ratio extraction from active generate_image tool call arguments
+        let wide = ToolActivity(
+            id: "w1",
+            name: "generate_image",
+            summary: "Generating image",
+            completed: false,
+            isError: false,
+            detailOutput: "{\"prompt\":\"mountains\",\"ratio\":\"16:9\"}"
+        )
+        XCTAssertEqual(GeneratedImageExtractor.activeImageAspectRatio(in: [.action(wide)]), 16.0 / 9.0, accuracy: 0.001)
+
+        let tall = ToolActivity(
+            id: "t3",
+            name: "generate_image",
+            summary: "Generating image",
+            completed: false,
+            isError: false,
+            detailOutput: "{\"prompt\":\"phone wallpaper\",\"ratio\":\"9:16\"}"
+        )
+        XCTAssertEqual(GeneratedImageExtractor.activeImageAspectRatio(in: [.action(tall)]), 9.0 / 16.0, accuracy: 0.001)
+
+        let sized = ToolActivity(
+            id: "s1",
+            name: "generate_image",
+            summary: "Generating image",
+            completed: false,
+            isError: false,
+            detailOutput: "{\"prompt\":\"banner\",\"size\":\"1024x576\"}"
+        )
+        XCTAssertEqual(GeneratedImageExtractor.activeImageAspectRatio(in: [.action(sized)]), 1024.0 / 576.0, accuracy: 0.001)
+
+        // Clamping extreme ratios and default fallback when unspecified
+        let ultraWide = ToolActivity(
+            id: "u1",
+            name: "generate_image",
+            summary: "Generating image",
+            completed: false,
+            isError: false,
+            detailOutput: "{\"ratio\":\"5:1\"}"
+        )
+        XCTAssertEqual(GeneratedImageExtractor.activeImageAspectRatio(in: [.action(ultraWide)]), 21.0 / 9.0, accuracy: 0.001)
+        XCTAssertEqual(GeneratedImageExtractor.activeImageAspectRatio(in: [.action(inFlight)]), 4.0 / 3.0, accuracy: 0.001)
+    }
+
+    @MainActor
+    func testEnsureStandardEditMenuInstallsCopyPasteCutSelectAllWithoutDuplicates() {
+        let menuBar = NSMenu()
+        let appItem = NSMenuItem()
+        appItem.submenu = NSMenu(title: "Soteria")
+        menuBar.addItem(appItem)
+
+        AppDelegate.ensureStandardEditMenu(in: menuBar)
+        // Calling twice must be idempotent
+        AppDelegate.ensureStandardEditMenu(in: menuBar)
+
+        let editMenu = menuBar.items.first { $0.title == "Edit" }?.submenu
+        XCTAssertNotNil(editMenu)
+        let actions = editMenu?.items.compactMap(\.action) ?? []
+        XCTAssertTrue(actions.contains(#selector(NSText.cut(_:))))
+        XCTAssertTrue(actions.contains(#selector(NSText.copy(_:))))
+        XCTAssertTrue(actions.contains(#selector(NSText.paste(_:))))
+        XCTAssertTrue(actions.contains(#selector(NSText.selectAll(_:))))
+        XCTAssertEqual(actions.filter { $0 == #selector(NSText.paste(_:)) }.count, 1)
+    }
+
+    func testLocalImageModelSlugRoundTripsModelAndQuantize() {
+        let snap = ImageGenSnapshot()
+        let slug = snap.localModelSlug(model: "mflux-community/z-image-turbo-mflux-q4", quantize: 4)
+        let entry = LocalImageModelStatus(slug: slug, status: "downloading", path: "/tmp/\(slug)")
+        let parsed = entry.parsedModelAndQuantize
+        XCTAssertEqual(parsed.model, "mflux-community/z-image-turbo-mflux-q4")
+        XCTAssertEqual(parsed.quantize, 4)
+
+        let simple = LocalImageModelStatus(slug: "schnell-q8", status: "ready", path: "/tmp/schnell-q8")
+        XCTAssertEqual(simple.parsedModelAndQuantize.model, "schnell")
+        XCTAssertEqual(simple.parsedModelAndQuantize.quantize, 8)
+
+        let hf = LocalImageModelStatus(
+            slug: "hf__mflux-community__z-image-turbo-mflux-q4",
+            status: "ready",
+            path: "/Users/test/.cache/huggingface/hub/models--mflux-community--z-image-turbo-mflux-q4/snapshots/rev",
+            modelID: "mflux-community/z-image-turbo-mflux-q4",
+            sizeBytes: 5_900_000_000,
+            source: "hf_cache"
+        )
+        XCTAssertEqual(hf.parsedModelAndQuantize.model, "mflux-community/z-image-turbo-mflux-q4")
+        XCTAssertNotNil(hf.formattedSize)
+        let snapWithHF = ImageGenSnapshot(localModels: [hf])
+        XCTAssertEqual(
+            snapWithHF.localModelStatus(model: "mflux-community/z-image-turbo-mflux-q4", quantize: 4)?.source,
+            "hf_cache"
+        )
+    }
+
+    func testTranscriptParserExtractsLocalAndRemoteMarkdownImages() {
+        let md = """
+        Here are the photos:
+
+        ![Royal Enfield Hunter 350 Side View](https://upload.wikimedia.org/wikipedia/commons/a/ab/Royal_Enfield_(Hunter_350).jpg)
+        ![Rear Angle](https://upload.wikimedia.org/wikipedia/commons/b/bc/Hunter_350_rear.jpg "Rear view")
+
+        ![Local Render](/Users/test/.soteria/generated/abc.png)
+
+        Check this inline ![Badge](https://example.org/badge.png) right here.
+        """
+        let segments = TranscriptParser.parse(markdown: md)
+        let imageSegments = segments.compactMap { seg -> [MarkdownImageItem]? in
+            if case .images(_, let items) = seg { return items }
+            return nil
+        }
+        XCTAssertEqual(imageSegments.count, 3)
+
+        // Consecutive remote Wikimedia images grouped into a single strip (balanced parens preserved)
+        XCTAssertEqual(imageSegments[0].count, 2)
+        XCTAssertEqual(imageSegments[0][0].alt, "Royal Enfield Hunter 350 Side View")
+        XCTAssertEqual(
+            imageSegments[0][0].url,
+            "https://upload.wikimedia.org/wikipedia/commons/a/ab/Royal_Enfield_(Hunter_350).jpg"
+        )
+        XCTAssertTrue(imageSegments[0][0].isRemoteHTTPS)
+        XCTAssertEqual(imageSegments[0][1].alt, "Rear Angle")
+        XCTAssertEqual(imageSegments[0][1].url, "https://upload.wikimedia.org/wikipedia/commons/b/bc/Hunter_350_rear.jpg")
+
+        // Local file Markdown image parsed into .images (not stripped to bare alt text)
+        XCTAssertEqual(imageSegments[1].count, 1)
+        XCTAssertEqual(imageSegments[1][0].alt, "Local Render")
+        XCTAssertEqual(imageSegments[1][0].url, "/Users/test/.soteria/generated/abc.png")
+        XCTAssertTrue(imageSegments[1][0].isLocalFile)
+
+        // Inline remote image split out cleanly between surrounding prose paragraphs
+        XCTAssertEqual(imageSegments[2].count, 1)
+        XCTAssertEqual(imageSegments[2][0].url, "https://example.org/badge.png")
+        XCTAssertTrue(imageSegments[2][0].isRemoteHTTPS)
+
+        let paragraphTexts = segments.compactMap { seg -> String? in
+            if case .paragraph(_, let text) = seg { return text }
+            return nil
+        }
+        XCTAssertTrue(paragraphTexts.contains("Here are the photos:"))
+        XCTAssertTrue(paragraphTexts.contains("Check this inline"))
+        XCTAssertTrue(paragraphTexts.contains("right here."))
+        XCTAssertFalse(paragraphTexts.contains(where: { $0.contains("Hunter 350 Side View") }))
+    }
+
+    func testTranscriptParserHandlesInteractiveChartStreamingAndClosedValidation() {
+        // 1. Valid closed soteria-ui chart block parses cleanly into .visual(.chart)
+        let validChart = """
+        ```soteria-ui
+        {"protocol_version":"1.0","id":"ch1","component":"chart","props":{"title":"Quarterly Latency","chart_type":"line","x_key":"q","y_label":"ms","series":[{"key":"p50","label":"P50"},{"key":"p95","label":"P95"}],"data":[{"q":"Q1","p50":120,"p95":280},{"q":"Q2","p50":95,"p95":210}]}}
+        ```
+        """
+        let closedSegs = TranscriptParser.parse(markdown: validChart)
+        XCTAssertEqual(closedSegs.count, 1)
+        guard case .visual(_, let block) = closedSegs[0],
+              case .chart(let title, let chartType, let series, let points, let yLabel, _) = block.kind else {
+            return XCTFail("Expected validated chart visual block, got \(closedSegs)")
+        }
+        XCTAssertEqual(title, "Quarterly Latency")
+        XCTAssertEqual(chartType, "line")
+        XCTAssertEqual(series.count, 2)
+        XCTAssertEqual(points.count, 4)
+        XCTAssertEqual(yLabel, "ms")
+
+        // 2. Unclosed streaming soteria-ui fence emits .visualLoading (never leaks raw JSON as .code)
+        let streamingChart = """
+        ```soteria-ui
+        {"protocol_version":"1.0","id":"ch1","component":"chart","props":{"title":"Partial
+        """
+        let streamSegs = TranscriptParser.parse(markdown: streamingChart)
+        XCTAssertEqual(streamSegs.count, 1)
+        guard case .visualLoading = streamSegs[0] else {
+            return XCTFail("Expected .visualLoading during streaming, got \(streamSegs)")
+        }
+
+        // 3. Closed malformed soteria-ui fence emits .fallback (never leaks raw JSON as .code)
+        let brokenChart = """
+        ```soteria-ui
+        {not valid json}
+        ```
+        """
+        let brokenSegs = TranscriptParser.parse(markdown: brokenChart)
+        XCTAssertEqual(brokenSegs.count, 1)
+        guard case .fallback = brokenSegs[0] else {
+            return XCTFail("Expected .fallback for invalid closed payload, got \(brokenSegs)")
+        }
+    }
+
+    func testSelectControlDefaultFallbackResolvesResiliently() {
+        let options = ["Underdamped", "Critically Damped", "Overdamped"]
+        let block = VisualBlock.decode(from: [
+            "protocol_version": "1.0",
+            "id": "ctrl_damping",
+            "component": "control",
+            "props": [
+                "control_type": "select",
+                "label": "Damping Mode",
+                "action": "select_option",
+                "value": "unknown_preset",
+                "options": options,
+            ],
+        ])
+        switch VisualBlockValidator.validate(block) {
+        case .success(let valid):
+            guard case .control(_, _, _, let payload, let opts, _, _, _, _) = valid.kind else {
+                return XCTFail("Expected .control component")
+            }
+            XCTAssertEqual(opts, options)
+            XCTAssertEqual(payload, "Underdamped")
+        case .failure(let err):
+            XCTFail("Expected resilient fallback instead of unsupported error: \(err.reason)")
+        }
+
+        // Case-insensitive & separator-normalized matches resolve to the canonical option string
+        XCTAssertEqual(
+            VisualBlockValidator.resolveSelectDefault("critically_damped", in: options),
+            "Critically Damped"
+        )
+        XCTAssertEqual(
+            VisualBlockValidator.resolveSelectDefault("overdamped", in: options),
+            "Overdamped"
+        )
+    }
+
+    func testNumericXAxisDetectionForLineCharts() {
+        let numericPts = [
+            ChartPointData(id: 0, xLabel: "0", series: "x(t)", value: 1.0),
+            ChartPointData(id: 1, xLabel: "0.25", series: "x(t)", value: 0.72),
+            ChartPointData(id: 2, xLabel: "0.5", series: "x(t)", value: 0.41),
+        ]
+        let parsed = VisualChartHelpers.numericPoints(from: numericPts)
+        XCTAssertNotNil(parsed)
+        XCTAssertEqual(parsed?.map(\.xValue), [0.0, 0.25, 0.5])
+
+        let categoricalPts = [
+            ChartPointData(id: 0, xLabel: "Q1", series: "Latency", value: 120),
+            ChartPointData(id: 1, xLabel: "Q2", series: "Latency", value: 95),
+        ]
+        XCTAssertNil(VisualChartHelpers.numericPoints(from: categoricalPts))
+    }
+
+    func testMathFormattingPreservesCurrencyAndParsesInlineAndBlockMath() {
+        // Currency amounts remain completely untouched
+        let currency = "This costs $50 today and $100 next month ($1,200/yr)."
+        XCTAssertEqual(MathTextFormatter.renderInlineMath(in: currency), currency)
+
+        // Inline LaTeX math converts cleanly to Unicode symbols/subscripts/superscripts
+        let inline = MathTextFormatter.renderInlineMath(in: "Natural frequency $\\omega_n = \\sqrt{k/m}$ with damping $\\zeta \\pm 0.1$ and $x^2$.")
+        XCTAssertTrue(inline.contains("ωₙ = √(k/m)"), "got: \(inline)")
+        XCTAssertTrue(inline.contains("ζ ± 0.1"), "got: \(inline)")
+        XCTAssertTrue(inline.contains("x²"), "got: \(inline)")
+
+        // Display math block parses into .mathBlock segment
+        let md = """
+        Consider:
+
+        $$
+        \\omega_d = \\omega_n \\sqrt{1 - \\zeta^2}
+        $$
+
+        Price stays $100.
+        """
+        let segs = TranscriptParser.parse(markdown: md)
+        let mathBlocks = segs.compactMap { seg -> String? in
+            if case .mathBlock(_, let latex) = seg { return latex }
+            return nil
+        }
+        XCTAssertEqual(mathBlocks.count, 1)
+        XCTAssertTrue(MathTextFormatter.format(mathBlocks[0]).contains("ω_d = ωₙ √(1 - ζ²)") || MathTextFormatter.format(mathBlocks[0]).contains("ωd = ωₙ √(1 - ζ²)"))
+    }
+
+    func testTranscriptParseCacheReusesBlocksAndInvalidatesOnChange() {
+        let cache = TranscriptParseCache(countLimit: 32)
+        let md1 = "# Hello\n\nSome paragraph with `code`."
+        let first = cache.segments(cacheKey: "msg-1", markdown: md1)
+        XCTAssertEqual(cache.misses, 1)
+        XCTAssertEqual(cache.hits, 0)
+
+        let second = cache.segments(cacheKey: "msg-1", markdown: md1)
+        XCTAssertEqual(cache.misses, 1)
+        XCTAssertEqual(cache.hits, 1)
+        XCTAssertEqual(first, second)
+
+        // Changing content invalidates the cache key via FNV-1a fingerprint
+        let md2 = "# Hello\n\nUpdated paragraph."
+        let third = cache.segments(cacheKey: "msg-1", markdown: md2)
+        XCTAssertEqual(cache.misses, 2)
+        XCTAssertEqual(cache.hits, 1)
+        XCTAssertNotEqual(first, third)
+    }
+
+    func testAutoScrollTrackerDisengagesOnScrollUpStaysPinnedOnStreamGrowthAndReengages() {
+        var tracker = AutoScrollTracker()
+        XCTAssertTrue(tracker.isPinnedToBottom)
+
+        // Starting near the bottom stays pinned
+        tracker.update(distanceFromBottom: 12, contentHeight: 1000, viewportOriginY: 488)
+        XCTAssertTrue(tracker.isPinnedToBottom)
+        XCTAssertTrue(tracker.didReceiveNewContent())
+
+        // Content grows during streaming before scrollTo executes -> must stay pinned
+        tracker.update(distanceFromBottom: 90, contentHeight: 1120, viewportOriginY: 488)
+        XCTAssertTrue(tracker.isPinnedToBottom)
+
+        // User scrolls upward (viewportOriginY decreases) -> immediately disengage
+        tracker.update(distanceFromBottom: 180, contentHeight: 1120, viewportOriginY: 398)
+        XCTAssertFalse(tracker.isPinnedToBottom)
+        XCTAssertFalse(tracker.didReceiveNewContent())
+        XCTAssertTrue(tracker.hasUnreadWhileUnpinned)
+
+        // Returning within 48pt of the bottom re-engages and clears unread indicator
+        tracker.update(distanceFromBottom: 32, contentHeight: 1120, viewportOriginY: 546)
+        XCTAssertTrue(tracker.isPinnedToBottom)
+        XCTAssertFalse(tracker.hasUnreadWhileUnpinned)
+        XCTAssertTrue(tracker.didReceiveNewContent())
+
+        // Explicit jumpToBottom also re-engages
+        tracker.update(distanceFromBottom: 240, contentHeight: 1120, viewportOriginY: 338)
+        XCTAssertFalse(tracker.isPinnedToBottom)
+        _ = tracker.didReceiveNewContent()
+        tracker.jumpToBottom()
+        XCTAssertTrue(tracker.isPinnedToBottom)
+        XCTAssertFalse(tracker.hasUnreadWhileUnpinned)
+    }
+
+    func testSelectControlUpdatesSelectionWithoutAutoSubmittingUntilActionTriggered() {
+        let options = ["24×1024", "60×768", "1024×1024"]
+        var state = SelectControlState(options: options, initialValue: "24×1024", action: "ask_followup")
+
+        XCTAssertEqual(state.selectedOption, "24×1024")
+        XCTAssertTrue(state.submittedValues.isEmpty)
+
+        // Changing selection only updates local state; never auto-submits.
+        state.select("60×768")
+        XCTAssertEqual(state.selectedOption, "60×768")
+        XCTAssertTrue(state.submittedValues.isEmpty)
+
+        state.select("1024×1024")
+        XCTAssertEqual(state.selectedOption, "1024×1024")
+        XCTAssertTrue(state.submittedValues.isEmpty)
+
+        // Explicit action trigger submits the currently selected option once.
+        let submission = state.submit()
+        XCTAssertEqual(submission?.action, "ask_followup")
+        XCTAssertEqual(submission?.value, "1024×1024")
+        XCTAssertEqual(state.submittedValues, ["1024×1024"])
+    }
+
+    @MainActor
+    func testQueuedPromptsLifecycleAndNoAutoDispatchAfterCancel() async {
+        let state = AppState()
+        let sid = "queue-test-session"
+        state.activeSession = SessionItem(
+            id: sid,
+            cwd: "/tmp",
+            workspaceRoot: "/tmp",
+            title: "Queue Test",
+            model: nil,
+            provider: nil,
+            updatedAt: "2026-12-30T00:00:00Z"
+        )
+        var dispatched: [String] = []
+        state.queuedDispatchInterceptorForTesting = { item in
+            dispatched.append(item.text)
+        }
+
+        // Start active streaming turn.
+        state.beginTurnLocallyForTesting(sessionID: sid)
+        XCTAssertTrue(state.isStreaming)
+
+        // Typing & submitting while streaming visibly enqueues instead of dropping.
+        state.draftPrompt = "First queued follow-up"
+        state.submitChatDraftFromUI()
+        XCTAssertEqual(state.draftPrompt, "")
+        XCTAssertEqual(state.queuedPrompts.count, 1)
+        XCTAssertEqual(state.visibleQueuedPrompts.first?.text, "First queued follow-up")
+
+        // Visual ask_followup control also queues cleanly while streaming.
+        await state.handleVisualInteraction(blockID: "ctrl-1", action: "ask_followup", value: "Control follow-up", blockRevision: 1)
+        XCTAssertEqual(state.queuedPrompts.count, 2)
+        XCTAssertEqual(state.queuedPrompts[1].source, "control")
+
+        // Removing an item updates the visible queue.
+        let firstID = state.queuedPrompts[0].id
+        state.removeQueuedPrompt(id: firstID)
+        XCTAssertEqual(state.queuedPrompts.map(\.text), ["Control follow-up"])
+
+        // Move to composer restores text and removes from queue, then re-enqueue.
+        let controlID = state.queuedPrompts[0].id
+        state.moveQueuedPromptToComposer(id: controlID)
+        XCTAssertTrue(state.queuedPrompts.isEmpty)
+        XCTAssertEqual(state.draftPrompt, "Control follow-up")
+        state.submitChatDraftFromUI()
+        XCTAssertEqual(state.queuedPrompts.count, 1)
+
+        // Normal completion pops and auto-dispatches the next queued prompt.
+        state.processNotification([
+            "type": "turn_completed",
+            "session_id": sid,
+            "cancelled": false,
+        ])
+        XCTAssertTrue(state.queuedPrompts.isEmpty)
+        XCTAssertEqual(dispatched, ["Control follow-up"])
+
+        // Queue again, then cancel manually -> must NOT auto-dispatch.
+        state.beginTurnLocallyForTesting(sessionID: sid)
+        state.draftPrompt = "Do not auto-fire"
+        state.submitChatDraftFromUI()
+        XCTAssertEqual(state.queuedPrompts.count, 1)
+
+        await state.cancelActiveTurn()
+        XCTAssertEqual(state.queuedPrompts.map(\.text), ["Do not auto-fire"])
+        XCTAssertEqual(dispatched, ["Control follow-up"])
+
+        // Even if delayed turn_completed arrives (cancelled: false or true), suppressed after manual cancel.
+        state.processNotification([
+            "type": "turn_completed",
+            "session_id": sid,
+            "cancelled": true,
+        ])
+        XCTAssertEqual(state.queuedPrompts.map(\.text), ["Do not auto-fire"])
+        XCTAssertEqual(dispatched, ["Control follow-up"])
+    }
+
+    @MainActor
+    func testHorizontalPassThroughScrollViewPinsLeadingEdgeAtZeroForWideContent() {
+        let wideContent = HStack(spacing: 12) {
+            ForEach(0..<8, id: \.self) { idx in
+                Text("Column \(idx): 24×1024")
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(minWidth: 140, maxWidth: 180, alignment: .leading)
+            }
+        }
+        .padding(.horizontal, 14)
+
+        let sv = PassThroughNSScrollView(rootView: wideContent)
+        sv.frame = NSRect(x: 0, y: 0, width: 420, height: 80)
+        sv.layoutSubtreeIfNeeded()
+
+        XCTAssertGreaterThan(sv.hostedDocumentFrame.width, 900, "Expected natural width of all 8 columns without clipping")
+        XCTAssertEqual(sv.hostedDocumentFrame.origin.x, 0, accuracy: 0.5)
+        XCTAssertEqual(sv.hostedDocumentFrame.origin.y, 0, accuracy: 0.5)
+        XCTAssertEqual(sv.containerDocumentFrame.origin.x, 0, accuracy: 0.5)
+        XCTAssertEqual(sv.contentView.bounds.origin.x, 0, accuracy: 0.5)
+    }
+
+    func testSelectControlClampsMismatchedInitialValueWithoutAutoFiring() {
+        let block = VisualBlock.decode(from: [
+            "protocol_version": "1.0",
+            "id": "ctrl_mismatch",
+            "component": "control",
+            "props": [
+                "control_type": "select",
+                "label": "Explore Next",
+                "action": "ask_followup",
+                "value": "not-in-options-list",
+                "options": ["Option A", "Option B", "Option C"],
+            ],
+        ])
+        guard case .success(let valid) = VisualBlockValidator.validate(block),
+              case .control(let ctrlType, _, let action, let payload, let opts, _, _, _, _) = valid.kind else {
+            return XCTFail("Expected valid select control")
+        }
+        XCTAssertEqual(ctrlType, "select")
+        XCTAssertEqual(action, "ask_followup")
+        XCTAssertEqual(payload, "Option A")
+
+        // Initializing with mismatched value clamps cleanly and records zero submissions.
+        var state = SelectControlState(options: opts, initialValue: "not-in-options-list", action: action)
+        XCTAssertEqual(state.selectedOption, "Option A")
+        XCTAssertTrue(state.submittedValues.isEmpty)
+        state.select("Option C")
+        XCTAssertEqual(state.selectedOption, "Option C")
+        XCTAssertTrue(state.submittedValues.isEmpty)
+    }
+
+    @MainActor
+    func testTurnStartedClearsStaleAbortedThoughtAndTimerState() {
+        let state = AppState()
+        let sid = "timer-reset-session"
+        state.activeSession = SessionItem(
+            id: sid,
+            cwd: "/tmp",
+            workspaceRoot: "/tmp",
+            title: "Timer Test",
+            model: nil,
+            provider: nil,
+            updatedAt: "2026-12-30T00:00:00Z"
+        )
+        state.beginTurnLocallyForTesting(sessionID: sid)
+        state.processNotification([
+            "kind": "thought_start",
+            "session_id": sid,
+            "turn_id": "t1",
+            "thought_id": "stale-thought",
+        ])
+        state.processNotification([
+            "kind": "error",
+            "session_id": sid,
+            "message": "Operation \"12345678-1234-1234-1234-1234567890ab\" aborted",
+        ])
+        XCTAssertEqual(state.liveTimeline.count, 1)
+        if case .thought(let th) = state.liveTimeline[0] {
+            XCTAssertFalse(th.isStreaming)
+            XCTAssertNil(th.startedAt)
+        } else {
+            XCTFail("Expected finalized thought entry after abort")
+        }
+
+        // Next turn starts cleanly with empty timeline and zero carryover timer.
+        state.processNotification([
+            "kind": "turn_started",
+            "session_id": sid,
+            "turn_id": "t2",
+        ])
+        XCTAssertTrue(state.liveTimeline.isEmpty)
+        XCTAssertNil(state.lastErrorMessage)
+    }
+
+    // MARK: - Computer Use / Wingman Hardening Verification Suite
+
+    func testLiveScreenStreamDualHashFrameDedupeAndRedactionInvalidation() {
+        let width = 64
+        let height = 64
+        let bytesPerRow = width * 4
+        let bufferA = [UInt8](repeating: 40, count: height * bytesPerRow)
+        var bufferB = bufferA
+
+        let fpA1 = bufferA.withUnsafeBytes { raw in
+            LiveScreenStreamEngine.computeFrameFingerprint(
+                base: raw.baseAddress!,
+                width: width,
+                height: height,
+                bytesPerRow: bytesPerRow,
+                gridSize: 32,
+                shiftBits: 0
+            )
+        }
+        let fpA2 = bufferA.withUnsafeBytes { raw in
+            LiveScreenStreamEngine.computeFrameFingerprint(
+                base: raw.baseAddress!,
+                width: width,
+                height: height,
+                bytesPerRow: bytesPerRow,
+                gridSize: 32,
+                shiftBits: 0
+            )
+        }
+        XCTAssertNotEqual(fpA1, 0)
+        XCTAssertEqual(fpA1, fpA2)
+
+        // Mutate a sampled 2x2 block (center) so it hits the sparse grid and confirm fingerprint changes.
+        for dy in 0..<2 {
+            for dx in 0..<2 {
+                let offset = (height / 2 + dy) * bytesPerRow + (width / 2 + dx) * 4
+                bufferB[offset] = 220
+                bufferB[offset + 1] = 180
+                bufferB[offset + 2] = 90
+            }
+        }
+        let fpB = bufferB.withUnsafeBytes { raw in
+            LiveScreenStreamEngine.computeFrameFingerprint(
+                base: raw.baseAddress!,
+                width: width,
+                height: height,
+                bytesPerRow: bytesPerRow,
+                gridSize: 32,
+                shiftBits: 0
+            )
+        }
+        XCTAssertNotEqual(fpA1, fpB)
+
+        let rects = [CGRect(x: 10, y: 10, width: 40, height: 20)]
+        XCTAssertTrue(
+            LiveScreenStreamEngine.shouldReuseEncodedFrame(
+                exactFingerprint: fpA2,
+                lastEncodedExactFingerprint: fpA1,
+                hasCachedFrame: true,
+                redactionRects: rects,
+                lastEncodedRedactionRects: rects,
+                timeSinceLastEncodeSec: 0.5
+            )
+        )
+        // Changed content must re-encode.
+        XCTAssertFalse(
+            LiveScreenStreamEngine.shouldReuseEncodedFrame(
+                exactFingerprint: fpB,
+                lastEncodedExactFingerprint: fpA1,
+                hasCachedFrame: true,
+                redactionRects: rects,
+                lastEncodedRedactionRects: rects,
+                timeSinceLastEncodeSec: 0.5
+            )
+        )
+        // Changed redaction rects must re-encode even with identical frame bytes.
+        XCTAssertFalse(
+            LiveScreenStreamEngine.shouldReuseEncodedFrame(
+                exactFingerprint: fpA2,
+                lastEncodedExactFingerprint: fpA1,
+                hasCachedFrame: true,
+                redactionRects: [],
+                lastEncodedRedactionRects: rects,
+                timeSinceLastEncodeSec: 0.5
+            )
+        )
+        // Expired cache must re-encode.
+        XCTAssertFalse(
+            LiveScreenStreamEngine.shouldReuseEncodedFrame(
+                exactFingerprint: fpA2,
+                lastEncodedExactFingerprint: fpA1,
+                hasCachedFrame: true,
+                redactionRects: rects,
+                lastEncodedRedactionRects: rects,
+                timeSinceLastEncodeSec: 5.0
+            )
+        )
+    }
+
+    func testAdaptiveSettlePolicyEarlyReturnAndMaxCapAndCancellation() {
+        var policy = AdaptiveSettlePolicy.State(
+            minSettleMs: 35,
+            pollIntervalMs: 20,
+            stableAfterChangeMs: 25,
+            maxSettleMs: 200
+        )
+
+        // Before minSettleMs, always wait.
+        XCTAssertEqual(policy.step(elapsedMs: 15, contentChangedSinceLastPoll: true), .waitMore(nextPollMs: 20))
+        // Immediately after change (< stableAfterChangeMs), keep waiting.
+        XCTAssertEqual(policy.step(elapsedMs: 35, contentChangedSinceLastPoll: false), .waitMore(nextPollMs: 20))
+        // Early return once stable for >= 25ms well before 200ms cap.
+        XCTAssertEqual(policy.step(elapsedMs: 42, contentChangedSinceLastPoll: false), .settled(didObserveChange: true))
+
+        // No change hits maxSettleMs cap cleanly.
+        var capPolicy = AdaptiveSettlePolicy.State(minSettleMs: 35, pollIntervalMs: 20, stableAfterChangeMs: 25, maxSettleMs: 200)
+        XCTAssertEqual(capPolicy.step(elapsedMs: 190, contentChangedSinceLastPoll: false), .waitMore(nextPollMs: 10))
+        XCTAssertEqual(capPolicy.step(elapsedMs: 200, contentChangedSinceLastPoll: false), .ceilingReached(didObserveChange: false))
+
+        // Cancellation interrupts immediately at any elapsed time.
+        XCTAssertEqual(capPolicy.step(elapsedMs: 10, contentChangedSinceLastPoll: false, isCancelled: true), .cancelled)
+    }
+
+    func testWingmanBatchExecutionMidBatchCancelAndDeferSafety() async {
+        var cancelled = false
+        var executedIndices: [Int] = []
+        var releasedMouseCount = 0
+
+        let steps: [[String: Any]] = [
+            ["action": "click", "x": 100, "y": 100],
+            ["action": "click", "x": 200, "y": 200],
+            ["action": "click", "x": 300, "y": 300],
+        ]
+
+        let result = await WingmanDesktopExecutor.executeBatchSteps(
+            steps: steps,
+            stopOnError: true,
+            isCancelled: { cancelled },
+            runStep: { idx, _ in
+                defer { releasedMouseCount += 1 }
+                executedIndices.append(idx)
+                if idx == 0 {
+                    cancelled = true
+                }
+                return ["ok": true, "exec_ms": 12]
+            }
+        )
+
+        XCTAssertFalse(result.ok)
+        XCTAssertEqual(result.errorKind, "cancelled")
+        XCTAssertEqual(result.executedCount, 1)
+        XCTAssertEqual(result.totalExecMs, 12)
+        XCTAssertEqual(executedIndices, [0])
+        XCTAssertEqual(releasedMouseCount, 1)
+
+        // permission_denied fast-fails even when stopOnError is false.
+        let permResult = await WingmanDesktopExecutor.executeBatchSteps(
+            steps: steps,
+            stopOnError: false,
+            runStep: { idx, _ in
+                if idx == 0 {
+                    return ["ok": false, "error_kind": "permission_denied", "exec_ms": 5]
+                }
+                XCTFail("Should have fast-failed after permission_denied")
+                return ["ok": true, "exec_ms": 1]
+            }
+        )
+        XCTAssertFalse(permResult.ok)
+        XCTAssertEqual(permResult.errorKind, "permission_denied")
+        XCTAssertEqual(permResult.executedCount, 1)
+    }
+
+    @MainActor
+    func testWingmanMotionPhysicsAndOverlayDisplayLinkStopsOnSettle() {
+        let shortDur = WingmanMotionPhysics.glideDuration(distance: 24, speedHint: 1.0)
+        let longDur = WingmanMotionPhysics.glideDuration(distance: 900, speedHint: 1.0)
+        XCTAssertGreaterThan(longDur, shortDur)
+        XCTAssertEqual(WingmanMotionPhysics.easeGlide(0), 0, accuracy: 0.0001)
+        XCTAssertEqual(WingmanMotionPhysics.easeGlide(1), 1, accuracy: 0.0001)
+        XCTAssertLessThanOrEqual(
+            abs(WingmanMotionPhysics.bankingTiltDegrees(vx: 5000, vy: 0, progress: 0.5)),
+            WingmanMotionPhysics.maxTiltDegrees + 0.001
+        )
+        XCTAssertEqual(WingmanMotionPhysics.bankingTiltDegrees(vx: 5000, vy: 0, progress: 1.0), 0, accuracy: 0.001)
+
+        let engine = DesktopOverlayEngine()
+        engine.startCursorMotionDriverForTesting(duration: 0.05)
+        XCTAssertTrue(engine.isCursorMotionDriverActiveForTesting)
+
+        // Calling tickCursor when panel isn't visible (or after settle) must invalidate and nil out drivers.
+        engine.tickCursorForTesting()
+        XCTAssertFalse(engine.isCursorMotionDriverActiveForTesting)
+
+        // Explicit stop path also leaves driver inactive.
+        engine.startCursorMotionDriverForTesting(duration: 0.5)
+        XCTAssertTrue(engine.isCursorMotionDriverActiveForTesting)
+        engine.stopCursorMotionDriverForTesting()
+        XCTAssertFalse(engine.isCursorMotionDriverActiveForTesting)
+    }
+
+    @MainActor
+    func testWingmanLatencySnapshotAndCanonicalErrorKindMapping() {
+        let suiteName = "in.himavarasagar.soteria.tests.wingman.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let state = AppState(defaults: defaults)
+        state.recordWingmanTelemetryForTesting([
+            "capture_ms": 18,
+            "model_ms": 220,
+            "exec_ms": 14,
+            "settle_ms": 42,
+            "batched_count": 2,
+            "frame_reused": false,
+            "target_app": "Chrome",
+        ], recordSample: true)
+        state.recordWingmanTelemetryForTesting([
+            "capture_ms": 4,
+            "model_ms": 180,
+            "exec_ms": 10,
+            "settle_ms": 36,
+            "frame_reused": true,
+            "target_app": "Chrome",
+        ], recordSample: true)
+
+        XCTAssertEqual(state.wingmanLatency.sampleCount, 2)
+        XCTAssertEqual(state.wingmanLatency.totalFrames, 2)
+        XCTAssertEqual(state.wingmanLatency.reusedFrames, 1)
+        XCTAssertEqual(state.wingmanLatency.frameReuseRate, 0.5, accuracy: 0.001)
+        XCTAssertEqual(state.wingmanLatency.lastCaptureMs, 4)
+        XCTAssertEqual(state.wingmanLatency.lastBatchedCount, 2)
+        XCTAssertEqual(state.wingmanLatency.lastTargetApp, "Chrome")
+        XCTAssertEqual(state.wingmanLatency.avgStepMs, (294 + 230) / 2)
+
+        // Canonical error_kind mappings.
+        let cancelled = AppState.resolveWingmanErrorMessage(rawMessage: "Operation cancelled", errorKind: "cancelled", stuckLoop: false)
+        XCTAssertTrue(cancelled.isCancelled)
+        XCTAssertFalse(cancelled.shouldShowOnScreen)
+
+        let timeout = AppState.resolveWingmanErrorMessage(rawMessage: "Operation cancelled", errorKind: "timeout", stuckLoop: false)
+        XCTAssertEqual(timeout.displayMessage, "Action timed out before completing.")
+        XCTAssertTrue(timeout.shouldShowOnScreen)
+
+        let stuck = AppState.resolveWingmanErrorMessage(rawMessage: "", errorKind: "stuck_loop", stuckLoop: true)
+        XCTAssertTrue(stuck.displayMessage.lowercased().contains("repeating"))
+        XCTAssertTrue(stuck.shouldShowOnScreen)
+
+        let perm = AppState.resolveWingmanErrorMessage(rawMessage: "", errorKind: "permission_denied", stuckLoop: false)
+        XCTAssertTrue(perm.displayMessage.lowercased().contains("permission"))
+        XCTAssertTrue(perm.shouldShowOnScreen)
+    }
+
+    @MainActor
+    func testVoiceDictationSingleFlushGuardAndAudioLevelThrottle() {
+        let voice = VoiceDictationManager()
+        // Blank and filler utterances never claim a flush.
+        XCTAssertFalse(voice.claimSingleUtteranceFlushForTesting(transcript: "um", isFinal: true))
+        XCTAssertFalse(voice.claimSingleUtteranceFlushForTesting(transcript: "open chrome", isFinal: false))
+
+        // First finalized real utterance claims flush; second attempt is blocked.
+        XCTAssertTrue(voice.claimSingleUtteranceFlushForTesting(transcript: "open chrome", isFinal: true))
+        XCTAssertFalse(voice.claimSingleUtteranceFlushForTesting(transcript: "open chrome", isFinal: true))
+
+        // Reset allows the next utterance.
+        voice.resetUtteranceFlushForTesting()
+        XCTAssertTrue(voice.claimSingleUtteranceFlushForTesting(transcript: "scroll down", isFinal: true))
+
+        // Audio-level deadzone & ~30Hz throttle.
+        XCTAssertFalse(VoiceDictationManager.shouldDispatchAudioLevel(lastLevel: 0.2, newLevel: 0.205, elapsed: 1.0))
+        XCTAssertFalse(VoiceDictationManager.shouldDispatchAudioLevel(lastLevel: 0.2, newLevel: 0.5, elapsed: 0.01))
+        XCTAssertTrue(VoiceDictationManager.shouldDispatchAudioLevel(lastLevel: 0.2, newLevel: 0.5, elapsed: 0.04))
+        // Clean decay back to zero always publishes immediately.
+        XCTAssertTrue(VoiceDictationManager.shouldDispatchAudioLevel(lastLevel: 0.05, newLevel: 0.0, elapsed: 0.0))
     }
 }

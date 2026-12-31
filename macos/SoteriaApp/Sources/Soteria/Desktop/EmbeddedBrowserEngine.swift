@@ -285,7 +285,7 @@ public final class EmbeddedBrowserEngine: NSObject, ObservableObject, WKNavigati
 
             if let ddgURL = URL(string: ddgURLString) {
                 do {
-                    try await loadAndSettle(url: ddgURL, timeoutSeconds: 15, quietMs: 350, maxSettleMs: 2000)
+                    try await loadAndSettle(url: ddgURL, timeoutSeconds: 9, quietMs: 350, maxSettleMs: 1500)
                     let ddgStatus = lastMainFrameHTTPStatus ?? 200
                     let ddgSnap = await extractDuckDuckGoResults(maxResults: clampedMax)
                     let isBlockedStatus = ddgStatus == 202 || ddgStatus == 429 || ddgStatus == 403
@@ -320,7 +320,7 @@ public final class EmbeddedBrowserEngine: NSObject, ObservableObject, WKNavigati
             guard let braveURL = URL(string: braveURLString) else {
                 throw EmbeddedBrowserError.invalidURL(braveURLString)
             }
-            try await loadAndSettle(url: braveURL, timeoutSeconds: 15, quietMs: 400, maxSettleMs: 2500)
+            try await loadAndSettle(url: braveURL, timeoutSeconds: 9, quietMs: 350, maxSettleMs: 1500)
             let braveStatus = lastMainFrameHTTPStatus ?? 200
             let braveSnap = await extractBraveResults(maxResults: clampedMax)
             let braveChallenge = Self.detectChallenge(

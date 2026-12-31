@@ -271,6 +271,9 @@ fn parse_unified_diff(raw: &str, max_lines: usize) -> (BTreeMap<String, Vec<Diff
     (by_file, truncated)
 }
 
+/// Shared size limit so `workspace.list` and `workspace.diff` always agree on untracked files.
+const MAX_UNTRACKED_TEXT_BYTES: u64 = 256 * 1024;
+
 /// Fast working-tree diff line count summary used in project sidebars/headers.
 pub fn compute_workspace_summary(workspace_root: &Path) -> WorkspaceDiffSummary {
     let Some(repo) = resolve_repo_root(workspace_root) else {
@@ -295,7 +298,7 @@ pub fn compute_workspace_summary(workspace_root: &Path) -> WorkspaceDiffSummary 
             changed_files += 1;
             let full = repo.join(trimmed);
             if let Ok(meta) = std::fs::metadata(&full)
-                && meta.len() <= 256 * 1024
+                && meta.len() <= MAX_UNTRACKED_TEXT_BYTES
                 && let Ok(text) = std::fs::read_to_string(&full)
             {
                 added += text.lines().count();
@@ -414,7 +417,7 @@ pub fn compute_workspace_diff(
             let mut added = 0usize;
             let mut hunks = Vec::new();
             if let Ok(meta) = std::fs::metadata(&full)
-                && meta.len() <= 128 * 1024
+                && meta.len() <= MAX_UNTRACKED_TEXT_BYTES
                 && let Ok(text) = std::fs::read_to_string(&full)
             {
                 let lines: Vec<DiffLine> = text
@@ -515,6 +518,35 @@ mod tests {
         assert_eq!(report.untracked_count, 1);
         assert_eq!(report.files.len(), 2);
         assert!(!report.files[0].hunks.is_empty());
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn summary_and_diff_agree_on_large_untracked_files() {
+        let id = &uuid::Uuid::new_v4().to_string()[..8];
+        let dir = PathBuf::from(format!("/tmp/soteria-diff-large-{id}"));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        run_git(&dir, &["init", "-b", "main"]);
+        run_git(&dir, &["config", "user.email", "test@soteria.local"]);
+        run_git(&dir, &["config", "user.name", "Soteria Test"]);
+        std::fs::write(dir.join("seed.rs"), "fn main() {}\n").unwrap();
+        run_git(&dir, &["add", "seed.rs"]);
+        run_git(&dir, &["commit", "-m", "init"]);
+
+        // 140 KB untracked file (previously included by summary 256 KB cap but skipped by diff 128 KB cap)
+        let line = "let sample_value = 1234567890;\n";
+        let large_text = line.repeat(4_800);
+        assert!(large_text.len() > 128 * 1024 && large_text.len() <= 256 * 1024);
+        std::fs::write(dir.join("large_generated.rs"), &large_text).unwrap();
+
+        let summary = compute_workspace_summary(&dir);
+        let report = compute_workspace_diff(&dir, DiffScope::Uncommitted, 3000);
+        assert_eq!(summary.added, 4_800);
+        assert_eq!(report.total_added, summary.added);
+        assert_eq!(report.total_removed, summary.removed);
+        assert_eq!(report.file_count, summary.changed_files);
 
         std::fs::remove_dir_all(&dir).unwrap();
     }

@@ -1108,10 +1108,13 @@ impl Controller {
                 let (mut sw, mut sh) = soteria_agent_s::probe_host_computer_use()
                     .logical_screen_size
                     .unwrap_or((1440, 900));
+                let mut capture_ms: Option<u64> = None;
                 if args["vision"] == true {
+                    let cap_started = Instant::now();
                     let (jpg, w, h) = tokio::task::spawn_blocking(capture_fullscreen_jpeg_base64)
                         .await
                         .map_err(|e| e.to_string())??;
+                    capture_ms = Some(cap_started.elapsed().as_millis() as u64);
                     sw = w;
                     sh = h;
                     self.shot = Some(Shot {
@@ -1127,7 +1130,7 @@ impl Controller {
                         "pid": f.pid
                     })
                 });
-                let out = json!({
+                let mut out = json!({
                     "target": "desktop",
                     "operation": "observe",
                     "view_id": self.id,
@@ -1143,6 +1146,9 @@ impl Controller {
                         "label": "Watching screen"
                     }
                 });
+                if let Some(ms) = capture_ms {
+                    out["capture_ms"] = json!(ms);
+                }
                 return Ok(out.to_string());
             }
             if app != self.target || args["url"].is_string() {
@@ -1343,28 +1349,36 @@ impl Controller {
             } else {
                 preview.ensure_active(cancel, self.epoch)?;
                 self.pending_outcome = true;
+                let exec_started = Instant::now();
                 surface
                     .dispatch(request, preview, cancel, self.epoch)
                     .await?;
+                result["exec_ms"] = (exec_started.elapsed().as_millis() as u64).into();
                 if !overlay_meta.is_null() {
                     result["overlay"] = overlay_meta;
                 }
                 // Never replay a mutation. Report the actual postcondition separately.
                 let before = state;
+                let settle_started = Instant::now();
                 let (settle_budget_ms, poll_ms) = if self.in_process_wingman {
-                    (220, 40)
+                    (200, 22)
                 } else {
-                    (650, 90)
+                    (650, 80)
                 };
-                let limit = Instant::now() + Duration::from_millis(settle_budget_ms);
+                let limit = settle_started + Duration::from_millis(settle_budget_ms);
                 loop {
                     preview.ensure_active(cancel, epoch)?;
                     state = surface.view().await?;
                     if state != before || Instant::now() >= limit {
                         break;
                     }
-                    surface.wait(poll_ms).await?;
+                    tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => return Err("ComputerUse stopped".into()),
+                        r = surface.wait(poll_ms) => { r?; }
+                    }
                 }
+                result["settle_ms"] = (settle_started.elapsed().as_millis() as u64).into();
                 result["dispatched"] = true.into();
                 result["changed"] = (state != before).into();
                 result["verified"] = match (op, el_uid.as_deref()) {
@@ -1413,7 +1427,9 @@ impl Controller {
         }
         if args["vision"] == true {
             preview.ensure_active(cancel, epoch)?;
+            let cap_started = Instant::now();
             let shot = preview.capture().await?;
+            result["capture_ms"] = (cap_started.elapsed().as_millis() as u64).into();
             let after = surface.view().await?;
             if after != state {
                 return Err("View changed during image capture. Observe again.".into());

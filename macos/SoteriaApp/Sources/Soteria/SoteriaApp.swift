@@ -4,11 +4,74 @@ import SwiftUI
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
     weak var state: AppState?
+    var reopenMainWindow: (() -> Void)?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.regular)
         Self.applyBundledOrFallbackAppIcon()
+        Self.ensureStandardEditMenu()
+        DispatchQueue.main.async {
+            Self.ensureStandardEditMenu()
+        }
         NSApp.activate(ignoringOtherApps: true)
+    }
+
+    /// Ensures the standard macOS Edit menu (`Undo`, `Redo`, `Cut`, `Copy`, `Paste`, `Delete`,
+    /// `Select All`) exists and routes to the active first responder (`target: nil`) so
+    /// `⌘C`, `⌘V`, `⌘X`, and `⌘A` always work inside `TextField` / `SecureField` inputs in
+    /// Settings, sheets, and modals even when launched via a custom SwiftPM `@main` launcher.
+    @MainActor
+    static func ensureStandardEditMenu(in menuBar: NSMenu? = nil) {
+        guard let mainMenu = menuBar ?? NSApp.mainMenu else {
+            let newMenu = NSMenu()
+            let appItem = NSMenuItem()
+            appItem.submenu = NSMenu(title: "Soteria")
+            newMenu.addItem(appItem)
+            if menuBar == nil {
+                NSApp.mainMenu = newMenu
+            }
+            ensureStandardEditMenu(in: newMenu)
+            return
+        }
+
+        let editMenu: NSMenu
+        if let existingItem = mainMenu.items.first(where: { $0.title == "Edit" }),
+           let existingSub = existingItem.submenu {
+            editMenu = existingSub
+        } else {
+            let editItem = NSMenuItem(title: "Edit", action: nil, keyEquivalent: "")
+            let sub = NSMenu(title: "Edit")
+            editItem.submenu = sub
+            let insertIndex = min(1, mainMenu.items.count)
+            mainMenu.insertItem(editItem, at: insertIndex)
+            editMenu = sub
+        }
+
+        let requiredItems: [(title: String, action: Selector, key: String, mods: NSEvent.ModifierFlags)] = [
+            ("Undo", Selector(("undo:")), "z", .command),
+            ("Redo", Selector(("redo:")), "Z", [.command, .shift]),
+            ("Cut", #selector(NSText.cut(_:)), "x", .command),
+            ("Copy", #selector(NSText.copy(_:)), "c", .command),
+            ("Paste", #selector(NSText.paste(_:)), "v", .command),
+            ("Delete", #selector(NSText.delete(_:)), "", []),
+            ("Select All", #selector(NSText.selectAll(_:)), "a", .command),
+        ]
+
+        var addedSeparator = false
+        for req in requiredItems {
+            let alreadyPresent = editMenu.items.contains { $0.action == req.action }
+            if alreadyPresent { continue }
+            if req.action == #selector(NSText.cut(_:)) && !addedSeparator && !editMenu.items.isEmpty {
+                editMenu.addItem(.separator())
+                addedSeparator = true
+            }
+            let item = NSMenuItem(title: req.title, action: req.action, keyEquivalent: req.key)
+            item.target = nil
+            if !req.mods.isEmpty {
+                item.keyEquivalentModifierMask = req.mods
+            }
+            editMenu.addItem(item)
+        }
     }
 
     static func applyBundledOrFallbackAppIcon() {
@@ -39,6 +102,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
         false
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        let existingMain = sender.windows.filter { win in
+            !(win is NSPanel)
+                && win.canBecomeMain
+                && win.styleMask.contains(.titled)
+                && win.level == .normal
+                && (state?.overlay.isOverlayWindow(win) != true)
+        }
+        if let first = existingMain.first, flag {
+            if first.isMiniaturized {
+                first.deminiaturize(nil)
+            }
+            first.makeKeyAndOrderFront(nil)
+            sender.activate(ignoringOtherApps: true)
+            return false
+        }
+        reopenMainWindow?()
+        sender.activate(ignoringOtherApps: true)
+        return true
     }
 
     @MainActor
@@ -80,6 +164,8 @@ enum SoteriaLauncher {
         "--settings-providers",
         "--settings-computer-use",
         "--settings-usage",
+        "--preview-dark",
+        "--preview-light",
     ]
 
     private static func isSystemLaunchArgument(_ arg: String) -> Bool {
@@ -132,21 +218,55 @@ enum SoteriaLauncher {
 
 struct SoteriaApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate
+    @Environment(\.openWindow) private var openWindow
     @StateObject private var state = AppState()
 
+    @MainActor
+    private func registerMainWindowReopener() {
+        let open = openWindow
+        let reopen: () -> Void = {
+            open(id: "main")
+            NSApp.activate(ignoringOtherApps: true)
+        }
+        delegate.reopenMainWindow = reopen
+        state.onReopenMainWindow = reopen
+    }
+
+    private var effectiveColorScheme: ColorScheme? {
+        if CommandLine.arguments.contains("--preview-dark") {
+            return .dark
+        }
+        if CommandLine.arguments.contains("--preview-light") {
+            return .light
+        }
+        return state.appearance.colorScheme
+    }
+
     var body: some Scene {
-        WindowGroup("Soteria") {
+        WindowGroup("Soteria", id: "main") {
             ContentView()
                 .environmentObject(state)
-                .preferredColorScheme(state.appearance.colorScheme)
+                .environment(\.soteriaThemePreset, state.themePreset)
+                .preferredColorScheme(effectiveColorScheme)
+                .onAppear {
+                    delegate.state = state
+                    registerMainWindowReopener()
+                    if let scheme = effectiveColorScheme {
+                        NSApp.appearance = NSAppearance(named: scheme == .dark ? .darkAqua : .aqua)
+                    } else {
+                        state.appearance.applyToApplication()
+                    }
+                }
                 .task {
                     delegate.state = state
+                    registerMainWindowReopener()
                     await state.bootstrap()
                 }
         }
         .windowStyle(.hiddenTitleBar)
         .defaultSize(width: 1180, height: 760)
         .commands {
+            TextEditingCommands()
             CommandGroup(replacing: .newItem) {
                 Button("New Project Folder Chat...") {
                     Task { await state.createProjectChatViaFolderPicker() }
@@ -183,8 +303,8 @@ struct SoteriaApp: App {
                 .keyboardShortcut(".", modifiers: .command)
                 .disabled(!state.isStreaming)
 
-                Button("Inspect Runtime Status") {
-                    state.showRuntimeStatusSheet = true
+                Button("Copy Diagnostics") {
+                    state.copyDiagnosticsReport()
                 }
                 .keyboardShortcut("i", modifiers: [.command, .shift])
 
@@ -211,15 +331,18 @@ struct SoteriaApp: App {
             }
             Divider()
             Button("Show Soteria") {
+                registerMainWindowReopener()
                 state.showMainWindow()
             }
             Button("New Quick Chat") {
-                NSApp.activate(ignoringOtherApps: true)
+                registerMainWindowReopener()
+                state.showMainWindow()
                 Task { await state.createStandaloneChat() }
             }
-            Button("Runtime Status...") {
-                NSApp.activate(ignoringOtherApps: true)
-                state.showRuntimeStatusSheet = true
+            Button("Computer Use Settings...") {
+                registerMainWindowReopener()
+                state.showMainWindow()
+                state.openSettings(tab: .computerUse)
             }
             Button("Install 'soteria' Command in PATH...") {
                 NSApp.activate(ignoringOtherApps: true)
@@ -239,8 +362,28 @@ struct SoteriaApp: App {
                 NSApp.terminate(nil)
             }
         } label: {
-            Image(nsImage: SoteriaBrandMark.menuBarTemplateImage())
-                .accessibilityLabel("Soteria")
+            SoteriaMenuBarLabel(state: state, delegate: delegate)
         }
+    }
+}
+
+private struct SoteriaMenuBarLabel: View {
+    @Environment(\.openWindow) private var openWindow
+    let state: AppState
+    let delegate: AppDelegate
+
+    var body: some View {
+        Image(nsImage: SoteriaBrandMark.menuBarTemplateImage())
+            .accessibilityLabel("Soteria")
+            .onAppear {
+                delegate.state = state
+                let open = openWindow
+                let reopen: () -> Void = {
+                    open(id: "main")
+                    NSApp.activate(ignoringOtherApps: true)
+                }
+                delegate.reopenMainWindow = reopen
+                state.onReopenMainWindow = reopen
+            }
     }
 }

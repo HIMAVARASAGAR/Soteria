@@ -212,6 +212,48 @@ pub fn build_macos_seatbelt_profile_with_denies(
             "(deny file-read* file-write* (subpath \"{escaped}\"))\n"
         ));
     }
+    // In Seatbelt, later rules win. When a standalone session's dedicated `scratch` directory
+    // lives inside `~/.soteria` (which is denied above to protect config/DB/keys), re-allow
+    // metadata traversal on the ancestor directories and full read/write ONLY on `scratch`
+    // itself so `getcwd()` succeeds without exposing sibling credentials.
+    if let Some(dir) = writable_dir {
+        let abs = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+        let is_soteria_scratch = abs.file_name().and_then(|n| n.to_str()) == Some("scratch")
+            && abs
+                .parent()
+                .and_then(|p| p.file_name())
+                .and_then(|n| n.to_str())
+                == Some(".soteria");
+        if is_soteria_scratch {
+            for denied in denied_read_paths {
+                if abs.starts_with(denied) && abs != *denied {
+                    let mut cursor = abs.parent();
+                    while let Some(ancestor) = cursor {
+                        let esc_anc = ancestor
+                            .display()
+                            .to_string()
+                            .replace('\\', "\\\\")
+                            .replace('"', "\\\"");
+                        profile.push_str(&format!(
+                            "(allow file-read-metadata (literal \"{esc_anc}\"))\n"
+                        ));
+                        if ancestor == denied {
+                            break;
+                        }
+                        cursor = ancestor.parent();
+                    }
+                    let esc_scratch = abs
+                        .display()
+                        .to_string()
+                        .replace('\\', "\\\\")
+                        .replace('"', "\\\"");
+                    profile.push_str(&format!(
+                        "(allow file-read* file-write* (subpath \"{esc_scratch}\"))\n"
+                    ));
+                }
+            }
+        }
+    }
     if allow_network {
         profile.push_str("(allow network*)\n");
     } else {

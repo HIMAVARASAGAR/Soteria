@@ -4,6 +4,8 @@ import SwiftUI
 struct ChangesSidebarView: View {
     @EnvironmentObject var state: AppState
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    var embeddedInInspector: Bool = false
+    @Namespace private var diffScopeNamespace
     @State private var expandedFiles: Set<String> = []
     @State private var filterText: String = ""
     @State private var copiedDiff = false
@@ -17,68 +19,88 @@ struct ChangesSidebarView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            // Flush edge-to-edge top bar aligned with center pane (44pt height)
-            HStack(spacing: 8) {
-                Image(systemName: "doc.text.magnifyingglass")
-                    .font(.system(size: 12))
-                    .foregroundStyle(SoteriaTheme.textSecondary)
-                Text("Code changes")
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(SoteriaTheme.textPrimary)
-
-                if let branch = state.workspaceDiff?.branch {
-                    Text(branch)
-                        .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+            if !embeddedInInspector {
+                // Flush edge-to-edge top bar aligned with center pane (44pt height)
+                HStack(spacing: 8) {
+                    Image(systemName: "doc.text.magnifyingglass")
+                        .font(.system(size: 12))
                         .foregroundStyle(SoteriaTheme.textSecondary)
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 2)
-                        .background(SoteriaTheme.chipFill, in: Capsule())
-                        .lineLimit(1)
-                }
+                    Text("Code changes")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(SoteriaTheme.textPrimary)
 
-                Spacer()
-
-                Button {
-                    Task { await state.refreshWorkspaceDiff() }
-                } label: {
-                    Image(systemName: "arrow.clockwise")
-                        .font(.system(size: 11.5, weight: .medium))
-                }
-                .buttonStyle(SoteriaIconButtonStyle(size: 26, cornerRadius: 7))
-                .help("Refresh project diff")
-
-                Button {
-                    withAnimation(SoteriaTheme.motion(SoteriaTheme.motionStructural, reduceMotion: reduceMotion)) {
-                        state.showChangesDrawer = false
+                    if let branch = state.workspaceDiff?.branch {
+                        Text(branch)
+                            .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                            .foregroundStyle(SoteriaTheme.textSecondary)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 2)
+                            .background(SoteriaTheme.chipFill, in: Capsule())
+                            .lineLimit(1)
                     }
-                } label: {
-                    Image(systemName: "xmark")
-                        .font(.system(size: 10.5, weight: .semibold))
-                }
-                .buttonStyle(SoteriaIconButtonStyle(size: 26, cornerRadius: 7, tint: SoteriaTheme.textTertiary))
-                .help("Hide Changes (⌘⇧D)")
-            }
-            .padding(.horizontal, 14)
-            .frame(height: 44)
 
-            Rectangle()
-                .fill(SoteriaTheme.hairlineBorder)
-                .frame(height: 1)
+                    Spacer()
+
+                    Button {
+                        Task { await state.refreshWorkspaceDiff() }
+                    } label: {
+                        Image(systemName: "arrow.clockwise")
+                            .font(.system(size: 11.5, weight: .medium))
+                    }
+                    .buttonStyle(SoteriaIconButtonStyle(size: 26, cornerRadius: 7))
+                    .help("Refresh project diff")
+
+                    Button {
+                        withAnimation(SoteriaMotion.resolve(SoteriaMotion.gentle, reduceMotion: reduceMotion)) {
+                            state.showChangesDrawer = false
+                        }
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 10.5, weight: .semibold))
+                    }
+                    .buttonStyle(SoteriaIconButtonStyle(size: 26, cornerRadius: 7, tint: SoteriaTheme.textTertiary))
+                    .help("Hide Changes (⌘⇧D)")
+                }
+                .padding(.horizontal, 14)
+                .frame(height: 44)
+
+                Rectangle()
+                    .fill(SoteriaTheme.hairlineBorder)
+                    .frame(height: 1)
+            }
 
             // Codex-style scope toggle: Uncommitted vs Branch
             HStack(spacing: 4) {
-                DiffScopePill(title: "Uncommitted", active: state.diffScope == "uncommitted") {
+                DiffScopePill(
+                    title: "Uncommitted",
+                    active: state.diffScope == "uncommitted",
+                    namespace: diffScopeNamespace
+                ) {
+                    guard state.diffScope != "uncommitted" else { return }
+                    SoteriaHaptics.alignment()
+                    withAnimation(SoteriaMotion.resolve(SoteriaMotion.snappy, reduceMotion: reduceMotion)) {
+                        state.diffScope = "uncommitted"
+                    }
                     Task { await state.refreshWorkspaceDiff(scope: "uncommitted") }
                 }
-                DiffScopePill(title: "Branch", active: state.diffScope == "branch") {
+                DiffScopePill(
+                    title: "Branch",
+                    active: state.diffScope == "branch",
+                    namespace: diffScopeNamespace
+                ) {
+                    guard state.diffScope != "branch" else { return }
+                    SoteriaHaptics.alignment()
+                    withAnimation(SoteriaMotion.resolve(SoteriaMotion.snappy, reduceMotion: reduceMotion)) {
+                        state.diffScope = "branch"
+                    }
                     Task { await state.refreshWorkspaceDiff(scope: "branch") }
                 }
             }
-            .padding(3)
+            .padding(4)
             .background(SoteriaTheme.well, in: Capsule())
-            .padding(.horizontal, 14)
-            .padding(.top, 10)
-            .padding(.bottom, 10)
+            .padding(.horizontal, 12)
+            .padding(.top, 12)
+            .padding(.bottom, 12)
 
             // Project Summary card (+lines added / -lines removed / files changed)
             if let diff = state.workspaceDiff {
@@ -116,6 +138,7 @@ struct ChangesSidebarView: View {
                         if !diff.files.isEmpty {
                             HStack(spacing: 8) {
                                 Button {
+                                    SoteriaHaptics.alignment()
                                     copyUnifiedPatch(diff)
                                 } label: {
                                     HStack(spacing: 4) {
@@ -129,9 +152,10 @@ struct ChangesSidebarView: View {
                                     .padding(.vertical, 5)
                                     .background(SoteriaTheme.chipFill, in: Capsule())
                                 }
-                                .buttonStyle(.plain)
+                                .buttonStyle(TactileButtonStyle(cornerRadius: 999, hoverFill: SoteriaTheme.hoverWash, pressedScale: 0.97))
 
                                 Button {
+                                    SoteriaHaptics.alignment()
                                     state.draftPrompt = "Review the current \(state.diffScope) changes in this project and highlight bugs or missing tests."
                                     Task { await state.sendDraft() }
                                 } label: {
@@ -146,14 +170,18 @@ struct ChangesSidebarView: View {
                                     .padding(.vertical, 5)
                                     .background(SoteriaTheme.tealWash, in: Capsule())
                                 }
-                                .buttonStyle(.plain)
+                                .buttonStyle(TactileButtonStyle(cornerRadius: 999, hoverFill: SoteriaTheme.hoverWash, pressedScale: 0.97))
                             }
                         }
                     }
                     .padding(12)
                     .background(SoteriaTheme.well, in: RoundedRectangle(cornerRadius: SoteriaTheme.radiusWell, style: .continuous))
-                    .padding(.horizontal, 14)
-                    .padding(.bottom, 10)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: SoteriaTheme.radiusWell, style: .continuous)
+                            .strokeBorder(SoteriaTheme.hairlineBorder, lineWidth: 1)
+                    )
+                    .padding(.horizontal, 12)
+                    .padding(.bottom, 12)
 
                     if diff.files.count > 4 {
                         HStack(spacing: 6) {
@@ -251,34 +279,54 @@ struct ChangesSidebarView: View {
 }
 
 struct DiffStatBadge: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let added: Int
     let removed: Int
+    var compact: Bool = false
+
+    private func formattedCount(_ count: Int) -> String {
+        guard compact, count >= 1000 else {
+            return String(count)
+        }
+        let thousands = Double(count) / 1000.0
+        let formatted = String(format: "%.1f", thousands)
+        let trimmed = formatted.hasSuffix(".0") ? String(formatted.dropLast(2)) : formatted
+        return "\(trimmed)k"
+    }
 
     var body: some View {
-        HStack(spacing: 6) {
+        HStack(spacing: compact ? 4 : 6) {
             if added > 0 || removed == 0 {
-                Text("+\(added)")
-                    .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
+                Text("+\(formattedCount(added))")
+                    .font(.system(size: compact ? 11 : 11.5, weight: .semibold, design: .monospaced))
                     .foregroundStyle(SoteriaTheme.diffAddInk)
+                    .contentTransition(.numericText())
+                    .lineLimit(1)
                     .padding(.horizontal, 6)
                     .padding(.vertical, 2)
                     .background(SoteriaTheme.diffAddBg, in: Capsule())
             }
             if removed > 0 || added == 0 {
-                Text("-\(removed)")
-                    .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
+                Text("-\(formattedCount(removed))")
+                    .font(.system(size: compact ? 11 : 11.5, weight: .semibold, design: .monospaced))
                     .foregroundStyle(SoteriaTheme.diffDelInk)
+                    .contentTransition(.numericText())
+                    .lineLimit(1)
                     .padding(.horizontal, 6)
                     .padding(.vertical, 2)
                     .background(SoteriaTheme.diffDelBg, in: Capsule())
             }
         }
+        .fixedSize(horizontal: true, vertical: false)
+        .animation(SoteriaMotion.resolve(SoteriaMotion.snappy, reduceMotion: reduceMotion), value: added)
+        .animation(SoteriaMotion.resolve(SoteriaMotion.snappy, reduceMotion: reduceMotion), value: removed)
     }
 }
 
 private struct DiffScopePill: View {
     let title: String
     let active: Bool
+    let namespace: Namespace.ID
     let action: () -> Void
 
     var body: some View {
@@ -288,9 +336,25 @@ private struct DiffScopePill: View {
                 .foregroundStyle(active ? SoteriaTheme.textPrimary : SoteriaTheme.textSecondary)
                 .frame(maxWidth: .infinity)
                 .padding(.vertical, 5)
-                .background(active ? SoteriaTheme.floating : Color.clear, in: Capsule())
+                .background {
+                    if active {
+                        Capsule()
+                            .fill(SoteriaTheme.floating)
+                            .overlay(
+                                Capsule()
+                                    .strokeBorder(SoteriaTheme.hairlineBorder, lineWidth: 1)
+                            )
+                            .matchedGeometryEffect(id: "diffScopeActiveCapsule", in: namespace)
+                    }
+                }
         }
-        .buttonStyle(.plain)
+        .buttonStyle(
+            TactileButtonStyle(
+                cornerRadius: 999,
+                hoverFill: active ? nil : SoteriaTheme.hoverWash,
+                pressedScale: 0.97
+            )
+        )
     }
 }
 
@@ -360,18 +424,23 @@ private struct DiffFileCard: View {
                         .help("Reveal in Finder")
                     }
 
-                    HStack(spacing: 5) {
+                    HStack(spacing: 4) {
                         if file.added > 0 {
                             Text("+\(file.added)")
                                 .font(.system(size: 11, weight: .semibold, design: .monospaced))
                                 .foregroundStyle(SoteriaTheme.diffAddInk)
+                                .contentTransition(.numericText())
+                                .lineLimit(1)
                         }
                         if file.removed > 0 {
                             Text("-\(file.removed)")
                                 .font(.system(size: 11, weight: .semibold, design: .monospaced))
                                 .foregroundStyle(SoteriaTheme.diffDelInk)
+                                .contentTransition(.numericText())
+                                .lineLimit(1)
                         }
                     }
+                    .fixedSize(horizontal: true, vertical: false)
                 }
                 .padding(.horizontal, 10)
                 .padding(.vertical, 8)

@@ -402,7 +402,11 @@ struct ComposerPasteMonitor: NSViewRepresentable {
             guard monitor == nil else { return }
             monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
                 guard let self, self.isFocused else { return event }
-                guard let hostWindow = self.hostView?.window, hostWindow.isKeyWindow else {
+                guard let hostWindow = self.hostView?.window,
+                      hostWindow.isKeyWindow,
+                      hostWindow.attachedSheet == nil,
+                      event.window == hostWindow
+                else {
                     return event
                 }
                 let mods = event.modifierFlags.intersection(.deviceIndependentFlagsMask)

@@ -16,17 +16,19 @@ struct EmbeddedWebViewRepresentable: NSViewRepresentable {
 
 struct BrowserDrawerView: View {
     @EnvironmentObject var state: AppState
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @ObservedObject var engine: EmbeddedBrowserEngine
+    var embeddedInInspector: Bool = false
     @State private var urlDraft: String = ""
     @State private var isEditingURL: Bool = false
-    @State private var pulseActive: Bool = false
 
     var body: some View {
         VStack(spacing: 0) {
             // Top bar: navigation, URL field, clear cookies, agent pulse, close
-            HStack(spacing: 6) {
-                HStack(spacing: 2) {
+            HStack(spacing: 8) {
+                HStack(spacing: 4) {
                     Button {
+                        SoteriaHaptics.alignment()
                         engine.goBack()
                     } label: {
                         Image(systemName: "chevron.left")
@@ -35,11 +37,12 @@ struct BrowserDrawerView: View {
                             .frame(width: 24, height: 24)
                             .contentShape(Rectangle())
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(TactileButtonStyle(cornerRadius: 8, hoverFill: SoteriaTheme.hoverWash, pressedScale: 0.94))
                     .disabled(!engine.canGoBack)
                     .help("Back")
 
                     Button {
+                        SoteriaHaptics.alignment()
                         engine.goForward()
                     } label: {
                         Image(systemName: "chevron.right")
@@ -48,11 +51,12 @@ struct BrowserDrawerView: View {
                             .frame(width: 24, height: 24)
                             .contentShape(Rectangle())
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(TactileButtonStyle(cornerRadius: 8, hoverFill: SoteriaTheme.hoverWash, pressedScale: 0.94))
                     .disabled(!engine.canGoForward)
                     .help("Forward")
 
                     Button {
+                        SoteriaHaptics.alignment()
                         engine.reloadOrStop()
                     } label: {
                         Image(systemName: engine.isLoading ? "xmark" : "arrow.clockwise")
@@ -61,20 +65,18 @@ struct BrowserDrawerView: View {
                             .frame(width: 24, height: 24)
                             .contentShape(Rectangle())
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(TactileButtonStyle(cornerRadius: 8, hoverFill: SoteriaTheme.hoverWash, pressedScale: 0.94))
                     .help(engine.isLoading ? "Stop loading" : "Reload")
                 }
 
                 // URL bar
-                HStack(spacing: 6) {
+                HStack(spacing: 8) {
                     if engine.isAgentBrowsing {
-                        Circle()
-                            .fill(SoteriaTheme.teal)
-                            .frame(width: 6.5, height: 6.5)
-                            .opacity(pulseActive ? 1.0 : 0.3)
-                            .animation(.easeInOut(duration: 0.75).repeatForever(autoreverses: true), value: pulseActive)
-                            .onAppear { pulseActive = true }
-                            .onDisappear { pulseActive = false }
+                        Image(systemName: "circle.fill")
+                            .font(.system(size: 6.5))
+                            .foregroundStyle(SoteriaTheme.teal)
+                            .symbolEffect(.pulse, options: .repeating, isActive: !reduceMotion)
+                            .frame(width: 12, height: 12)
                     } else {
                         Image(systemName: "globe")
                             .font(.system(size: 10.5))
@@ -90,8 +92,8 @@ struct BrowserDrawerView: View {
                     .font(.system(size: 11.5, design: .monospaced))
                     .foregroundStyle(SoteriaTheme.textPrimary)
                 }
-                .padding(.horizontal, 9)
-                .padding(.vertical, 5)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 4)
                 .background(SoteriaTheme.floating, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                 .overlay(
                     RoundedRectangle(cornerRadius: 8, style: .continuous)
@@ -102,6 +104,7 @@ struct BrowserDrawerView: View {
                 )
 
                 Button {
+                    SoteriaHaptics.alignment()
                     Task {
                         await engine.clearSession()
                         state.showToast("Cleared browser cookies & session")
@@ -110,28 +113,34 @@ struct BrowserDrawerView: View {
                     Text("Clear cookies")
                         .font(.system(size: 11, weight: .medium))
                         .foregroundStyle(SoteriaTheme.textSecondary)
-                        .padding(.horizontal, 7)
+                        .padding(.horizontal, 8)
                         .padding(.vertical, 4)
-                        .background(SoteriaTheme.chipFill, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                        .background(SoteriaTheme.chipFill, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .strokeBorder(SoteriaTheme.hairlineBorder, lineWidth: 1)
+                        )
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(TactileButtonStyle(cornerRadius: 8, hoverFill: SoteriaTheme.hoverWash, pressedScale: 0.96))
                 .help("Clear embedded browser cookies and website data")
 
-                Button {
-                    withAnimation(SoteriaTheme.motionStructural) {
-                        state.showBrowserDrawer = false
+                if !embeddedInInspector {
+                    Button {
+                        withAnimation(SoteriaMotion.resolve(SoteriaMotion.gentle, reduceMotion: reduceMotion)) {
+                            state.showBrowserDrawer = false
+                        }
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(SoteriaTheme.textTertiary)
+                            .frame(width: 24, height: 24)
+                            .contentShape(Rectangle())
                     }
-                } label: {
-                    Image(systemName: "xmark")
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(SoteriaTheme.textTertiary)
-                        .frame(width: 24, height: 24)
-                        .contentShape(Rectangle())
+                    .buttonStyle(TactileButtonStyle(cornerRadius: 8, hoverFill: SoteriaTheme.hoverWash, pressedScale: 0.94))
+                    .help("Close Browser Drawer")
                 }
-                .buttonStyle(.plain)
-                .help("Close Browser Drawer")
             }
-            .padding(.horizontal, 10)
+            .padding(.horizontal, 12)
             .frame(height: 44)
             .background(SoteriaTheme.sidebar)
 
@@ -183,8 +192,12 @@ struct BrowserDrawerView: View {
                     .foregroundStyle(SoteriaTheme.amber)
                     .padding(.horizontal, 8)
                     .padding(.vertical, 4)
-                    .background(SoteriaTheme.floating, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
-                    .buttonStyle(.plain)
+                    .background(SoteriaTheme.floating, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .strokeBorder(SoteriaTheme.hairlineBorder, lineWidth: 1)
+                    )
+                    .buttonStyle(TactileButtonStyle(cornerRadius: 8, hoverFill: SoteriaTheme.hoverWash, pressedScale: 0.96))
                 }
                 .padding(.horizontal, 12)
                 .padding(.vertical, 8)
@@ -244,19 +257,19 @@ struct BrowserDrawerView: View {
 
 struct BrowserToolbarToggleButton: View {
     @EnvironmentObject var state: AppState
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @ObservedObject var engine: EmbeddedBrowserEngine
-    @State private var pulse: Bool = false
 
     var body: some View {
         Button {
-            withAnimation(SoteriaTheme.motionStructural) {
+            withAnimation(SoteriaMotion.resolve(SoteriaMotion.gentle, reduceMotion: reduceMotion)) {
                 state.showBrowserDrawer.toggle()
                 if state.showBrowserDrawer {
                     state.showChangesDrawer = false
                 }
             }
         } label: {
-            HStack(spacing: 5) {
+            HStack(spacing: 4) {
                 ZStack(alignment: .topTrailing) {
                     Image(systemName: "globe")
                         .font(.system(size: 12.5))
@@ -266,18 +279,15 @@ struct BrowserToolbarToggleButton: View {
                                 : (engine.challengeRequired ? SoteriaTheme.amber : SoteriaTheme.textSecondary)
                         )
                     if engine.isAgentBrowsing {
-                        Circle()
-                            .fill(SoteriaTheme.teal)
-                            .frame(width: 5.5, height: 5.5)
+                        Image(systemName: "circle.fill")
+                            .font(.system(size: 5.5))
+                            .foregroundStyle(SoteriaTheme.teal)
+                            .symbolEffect(.pulse, options: .repeating, isActive: !reduceMotion)
                             .offset(x: 3, y: -2)
-                            .opacity(pulse ? 1.0 : 0.25)
-                            .animation(.easeInOut(duration: 0.7).repeatForever(autoreverses: true), value: pulse)
-                            .onAppear { pulse = true }
-                            .onDisappear { pulse = false }
                     } else if engine.challengeRequired {
-                        Circle()
-                            .fill(SoteriaTheme.amber)
-                            .frame(width: 5.5, height: 5.5)
+                        Image(systemName: "circle.fill")
+                            .font(.system(size: 5.5))
+                            .foregroundStyle(SoteriaTheme.amber)
                             .offset(x: 3, y: -2)
                     }
                 }
@@ -295,16 +305,17 @@ struct BrowserToolbarToggleButton: View {
                 state.showBrowserDrawer
                     ? SoteriaTheme.tealWash
                     : (engine.challengeRequired ? SoteriaTheme.amberWash : Color.clear),
-                in: RoundedRectangle(cornerRadius: 7, style: .continuous)
+                in: RoundedRectangle(cornerRadius: 8, style: .continuous)
             )
         }
-        .buttonStyle(.plain)
+        .buttonStyle(TactileButtonStyle(cornerRadius: 8, hoverFill: SoteriaTheme.hoverWash, pressedScale: 0.96))
         .help("Toggle Embedded Browser")
     }
 }
 
 struct BrowserChallengePromptBanner: View {
     @EnvironmentObject var state: AppState
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @ObservedObject var engine: EmbeddedBrowserEngine
 
     var body: some View {
@@ -325,23 +336,23 @@ struct BrowserChallengePromptBanner: View {
                 }
                 Spacer()
                 Button("Open Browser") {
-                    withAnimation(SoteriaTheme.motionStructural) {
+                    withAnimation(SoteriaMotion.resolve(SoteriaMotion.gentle, reduceMotion: reduceMotion)) {
                         state.showChangesDrawer = false
                         state.showBrowserDrawer = true
                     }
                 }
                 .font(.system(size: 12, weight: .medium))
                 .foregroundStyle(SoteriaTheme.amber)
-                .padding(.horizontal, 10)
-                .padding(.vertical, 5)
-                .background(SoteriaTheme.floating, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                .padding(.horizontal, 12)
+                .padding(.vertical, 4)
+                .background(SoteriaTheme.floating, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                 .overlay(
-                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
                         .strokeBorder(SoteriaTheme.hairlineBorder, lineWidth: 1)
                 )
-                .buttonStyle(.plain)
+                .buttonStyle(TactileButtonStyle(cornerRadius: 8, hoverFill: SoteriaTheme.hoverWash, pressedScale: 0.96))
             }
-            .padding(.horizontal, 14)
+            .padding(.horizontal, 12)
             .padding(.vertical, 10)
             .background(SoteriaTheme.amberWash, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
             .overlay(

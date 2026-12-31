@@ -4,12 +4,15 @@ import CoreGraphics
 import CoreMedia
 import CoreVideo
 import Foundation
+import ImageIO
 import ScreenCaptureKit
+import UniformTypeIdentifiers
 
-/// Continuous, change-gated ~12 FPS macOS desktop frame buffer using `ScreenCaptureKit` (`SCStream`).
-/// Encodes 1:1 logical-point JPEG (`0.72` quality) frames + pre-extracted frontmost AX controls
-/// with automatic sensitive-window redaction (1Password, Bitwarden, Keychain, Passwords, SecurityAgent)
-/// and on-demand force-encode post-action frame synchronization.
+/// Continuous, change-gated up to ~30 FPS macOS desktop frame buffer using `ScreenCaptureKit` (`SCStream`).
+/// Encodes zero-copy 1:1 logical-point JPEG (`0.72` quality) frames + pre-extracted frontmost AX controls
+/// with dual-hash frame dedupe (zero wasted re-encoding of identical frames), automatic live
+/// sensitive-window redaction (1Password, Bitwarden, Keychain, Passwords, SecurityAgent),
+/// and adaptive post-action frame synchronization.
 @MainActor
 public final class LiveScreenStreamEngine: NSObject, ObservableObject {
     @Published public private(set) var isStreaming: Bool = false
@@ -21,10 +24,31 @@ public final class LiveScreenStreamEngine: NSObject, ObservableObject {
     @Published public private(set) var activeDisplayID: CGDirectDisplayID = CGMainDisplayID()
     @Published public private(set) var activeDisplayBounds: CGRect = CGDisplayBounds(CGMainDisplayID())
     @Published public private(set) var frameSequence: UInt64 = 0
+    @Published public private(set) var contentChangeSequence: UInt64 = 0
     @Published public private(set) var latestFrameFingerprint: UInt64 = 0
-    @Published public var shieldSensitiveWindows: Bool = true
+    @Published public private(set) var latestFrameReused: Bool = false
+    @Published public var shieldSensitiveWindows: Bool = true {
+        didSet {
+            shieldState.set(shieldSensitiveWindows)
+        }
+    }
     public private(set) var lastClickNormalized: (nx: Int, ny: Int)?
 
+    /// Age of the latest cached frame in milliseconds, or `nil` if no frame has been captured yet.
+    public var latestFrameAgeMs: Int? {
+        guard let ts = latestCapturedAt else { return nil }
+        return max(0, Int((Date().timeIntervalSince(ts) * 1000.0).rounded()))
+    }
+
+    private final class AtomicBoolBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var value: Bool
+        init(_ initial: Bool) { self.value = initial }
+        func get() -> Bool { lock.withLock { value } }
+        func set(_ newValue: Bool) { lock.withLock { value = newValue } }
+    }
+
+    private let shieldState = AtomicBoolBox(true)
     private var stream: SCStream?
     private var streamOutput: FrameSampleHandler?
     private var overlayRegistryListenerToken: UUID?
@@ -389,7 +413,8 @@ public final class LiveScreenStreamEngine: NSObject, ObservableObject {
     /// window stays 100% visible, inspectable, and controllable.
     public nonisolated static func snapshotVisibleWindows(
         includeAXControls: Bool = false,
-        excludedOverlayWindowIDs: Set<CGWindowID> = WingmanOverlayWindowRegistry.shared.excludedWindowIDs()
+        excludedOverlayWindowIDs: Set<CGWindowID> = WingmanOverlayWindowRegistry.shared.excludedWindowIDs(),
+        displayBounds: CGRect? = nil
     ) -> (
         windows: [VisibleWindowSnapshot],
         summary: String,
@@ -477,9 +502,17 @@ public final class LiveScreenStreamEngine: NSObject, ObservableObject {
             return "Desktop"
         }()
 
-        let mainBounds = CGDisplayBounds(CGMainDisplayID())
+        let resolvedDisplayBounds: CGRect = {
+            if let displayBounds, displayBounds.width > 0, displayBounds.height > 0 {
+                return displayBounds
+            }
+            if let first = snapshots.first {
+                return CoordinateConverter.displayBounds(containing: CGPoint(x: first.boundsQuartz.midX, y: first.boundsQuartz.midY))
+            }
+            return CoordinateConverter.activeDisplayBounds()
+        }()
         var lines: [String] = []
-        lines.append("Display logical size: \(Int(mainBounds.width))x\(Int(mainBounds.height)) (1:1 image pixels = logical Quartz coordinates)")
+        lines.append("Display logical size: \(Int(resolvedDisplayBounds.width))x\(Int(resolvedDisplayBounds.height)) (1:1 image pixels = logical Quartz coordinates)")
         lines.append("Active target app: \(effectiveFrontName)")
         if !seenApps.isEmpty {
             lines.append("Visible apps: \(seenApps.prefix(8).joined(separator: ", "))")
@@ -511,9 +544,77 @@ public final class LiveScreenStreamEngine: NSObject, ObservableObject {
     }
 
     public func refreshDesktopMetadataNow(includeAXControls: Bool = false) {
-        let snap = Self.snapshotVisibleWindows(includeAXControls: includeAXControls)
-        latestDesktopSummary = snap.summary
-        redactedWindowCount = snap.sensitiveRects.count
+        let snap = Self.snapshotVisibleWindows(
+            includeAXControls: includeAXControls,
+            displayBounds: activeDisplayBounds
+        )
+        if latestDesktopSummary != snap.summary {
+            latestDesktopSummary = snap.summary
+        }
+        if redactedWindowCount != snap.sensitiveRects.count {
+            redactedWindowCount = snap.sensitiveRects.count
+        }
+    }
+
+    // MARK: - Pure Frame Dedupe Helpers (Unit-Testable)
+
+    /// Fast sparse FNV-1a BGRA frame fingerprint.
+    /// Use `gridSize: 16, shiftBits: 4` for coarse idle change-gating, or
+    /// `gridSize: 32, shiftBits: 0` for sharp post-action frame-reuse verification.
+    public nonisolated static func computeFrameFingerprint(
+        base: UnsafeRawPointer,
+        width: Int,
+        height: Int,
+        bytesPerRow: Int,
+        gridSize: Int = 16,
+        shiftBits: Int = 4
+    ) -> UInt64 {
+        guard width > 0, height > 0, bytesPerRow >= width * 4 else { return 0 }
+        let ptr = base.assumingMemoryBound(to: UInt8.self)
+        let samples = max(4, min(64, gridSize))
+        let shift = max(0, min(7, shiftBits))
+        var hash: UInt64 = 1469598103934665603
+        let stepX = max(1, width / samples)
+        let stepY = max(1, height / samples)
+        var y = stepY / 2
+        while y < height {
+            let row = y * bytesPerRow
+            var x = stepX / 2
+            while x < width {
+                let offset = row + x * 4
+                let b = UInt64(ptr[offset] >> shift)
+                let g = UInt64(ptr[offset + 1] >> shift)
+                let r = UInt64(ptr[offset + 2] >> shift)
+                let packed = (r << 16) | (g << 8) | b
+                hash ^= packed
+                hash &*= 1099511628211
+                x += stepX
+            }
+            y += stepY
+        }
+        return hash
+    }
+
+    /// Returns `true` when an identical encoded JPEG frame can be safely reused without
+    /// allocating a `CGImage`/`CGContext` or re-running JPEG compression.
+    public nonisolated static func shouldReuseEncodedFrame(
+        exactFingerprint: UInt64,
+        lastEncodedExactFingerprint: UInt64,
+        hasCachedFrame: Bool,
+        redactionRects: [CGRect],
+        lastEncodedRedactionRects: [CGRect],
+        timeSinceLastEncodeSec: TimeInterval,
+        maxCacheAgeSec: TimeInterval = 4.0
+    ) -> Bool {
+        guard hasCachedFrame,
+              exactFingerprint != 0,
+              exactFingerprint == lastEncodedExactFingerprint,
+              redactionRects == lastEncodedRedactionRects,
+              timeSinceLastEncodeSec >= 0,
+              timeSinceLastEncodeSec < maxCacheAgeSec else {
+            return false
+        }
+        return true
     }
 
     // MARK: - Lifecycle
@@ -524,7 +625,8 @@ public final class LiveScreenStreamEngine: NSObject, ObservableObject {
         guard !isStreaming else { return }
         guard CGPreflightScreenCaptureAccess() else { return }
 
-        let shieldFlag = shieldSensitiveWindows
+        shieldState.set(shieldSensitiveWindows)
+        let liveShieldBox = shieldState
         Task { [weak self] in
             guard let self else { return }
             do {
@@ -554,7 +656,9 @@ public final class LiveScreenStreamEngine: NSObject, ObservableObject {
                 let coordScale = Double(canonicalBounds.width) / Double(streamSize.width)
                 config.width = streamSize.width
                 config.height = streamSize.height
-                config.minimumFrameInterval = CMTime(value: 1, timescale: 12) // ~12 FPS (~83ms) for crisp post-action sync
+                // 30 FPS change-gated capture: near-zero idle CPU (unchanged frames are skipped before JPEG encode),
+                // while post-action adaptive settle detects visual updates in ~33ms instead of ~83ms!
+                config.minimumFrameInterval = CMTime(value: 1, timescale: 30)
                 config.queueDepth = 2
                 config.pixelFormat = kCVPixelFormatType_32BGRA
                 // Always show the real macOS cursor so the VLM literally sees where the cursor sits.
@@ -569,18 +673,25 @@ public final class LiveScreenStreamEngine: NSObject, ObservableObject {
                 let displayFrame = canonicalBounds
                 let handler = FrameSampleHandler(
                     displayFrameQuartz: displayFrame,
-                    shieldProvider: { [weak self] in
-                        let _ = self
-                        return shieldFlag
-                    },
-                    onFrameEncoded: { [weak self] base64, summary, redactedCount, fp in
+                    shieldProvider: { liveShieldBox.get() },
+                    onFrameEncoded: { [weak self] base64, summary, redactedCount, fp, contentChanged, reused in
                         Task { @MainActor [weak self] in
                             guard let self else { return }
-                            self.latestFrameJPEGBase64 = base64
+                            if let base64 {
+                                self.latestFrameJPEGBase64 = base64
+                            }
                             self.latestCapturedAt = Date()
-                            self.latestDesktopSummary = summary
-                            self.redactedWindowCount = redactedCount
+                            if self.latestDesktopSummary != summary {
+                                self.latestDesktopSummary = summary
+                            }
+                            if self.redactedWindowCount != redactedCount {
+                                self.redactedWindowCount = redactedCount
+                            }
                             self.latestFrameFingerprint = fp
+                            self.latestFrameReused = reused
+                            if contentChanged {
+                                self.contentChangeSequence &+= 1
+                            }
                             self.frameSequence &+= 1
                         }
                     }
@@ -657,6 +768,9 @@ public final class LiveScreenStreamEngine: NSObject, ObservableObject {
         latestDesktopSummary = ""
         redactedWindowCount = 0
         frameSequence = 0
+        contentChangeSequence = 0
+        latestFrameFingerprint = 0
+        latestFrameReused = false
         if let existing {
             Task {
                 try? await existing.stopCapture()
@@ -679,6 +793,15 @@ public final class LiveScreenStreamEngine: NSObject, ObservableObject {
     /// Instant, zero-blocking grab of the latest already-captured frame from the live stream
     /// plus compact cursor/last-click feedback in canonical `0..1000` coordinates.
     public func instantCachedTurnContext(maxAgeSeconds: TimeInterval = 5.0) -> (jpegBase64: String?, summary: String) {
+        let meta = instantCachedTurnContextWithMeta(maxAgeSeconds: maxAgeSeconds)
+        return (meta.jpegBase64, meta.summary)
+    }
+
+    /// Zero-wait cached frame grab with age and frame-reuse metadata for telemetry.
+    public func instantCachedTurnContextWithMeta(
+        maxAgeSeconds: TimeInterval = 5.0
+    ) -> (jpegBase64: String?, summary: String, ageMs: Int?, frameReused: Bool) {
+        let ageMs = latestFrameAgeMs
         let freshFrame: String? = {
             guard let b64 = latestFrameJPEGBase64,
                   let ts = latestCapturedAt,
@@ -687,7 +810,7 @@ public final class LiveScreenStreamEngine: NSObject, ObservableObject {
             }
             return b64
         }()
-        return (freshFrame, appendCursorFeedbackHeader(to: latestDesktopSummary))
+        return (freshFrame, appendCursorFeedbackHeader(to: latestDesktopSummary), ageMs, latestFrameReused)
     }
 
     /// Returns a fresh Turn-0 JPEG snapshot + compact cursor feedback for instant 1-step execution.
@@ -702,6 +825,97 @@ public final class LiveScreenStreamEngine: NSObject, ObservableObject {
             return b64
         }()
         return (freshFrame, appendCursorFeedbackHeader(to: latestDesktopSummary))
+    }
+
+    /// Adaptive post-action settle & capture: polls `contentChangeSequence` every ~20ms from
+    /// `minSettleMs` (35ms) up to `maxSettleMs` (200ms). Snappy native clicks return in ~40–65ms
+    /// while Chromium/Electron transitions settle cleanly before the next frame is returned.
+    /// Reuses the cached encoded JPEG (zero re-encode overhead) if the screen is byte-sampled identical.
+    public func captureAdaptiveTurnContext(
+        minSettleMs: Int = ClickPhysics.adaptiveSettleMinMs,
+        pollIntervalMs: Int = ClickPhysics.adaptiveSettlePollMs,
+        stableAfterChangeMs: Int = ClickPhysics.adaptiveSettleStableMs,
+        maxSettleMs: Int = ClickPhysics.adaptiveSettleMaxMs,
+        isCancelled: () -> Bool = { false }
+    ) async -> (jpegBase64: String?, summary: String, settleMs: Int, captureMs: Int, frameReused: Bool) {
+        let settleStart = ContinuousClock.now
+        let baselineContentSeq = contentChangeSequence
+        let baselineFrameSeq = frameSequence
+        var lastSeenContentSeq = baselineContentSeq
+
+        var policy = AdaptiveSettlePolicy.State(
+            minSettleMs: minSettleMs,
+            pollIntervalMs: pollIntervalMs,
+            stableAfterChangeMs: stableAfterChangeMs,
+            maxSettleMs: maxSettleMs
+        )
+
+        var observedChange = false
+        var settledAtMs = 0
+
+        if isStreaming, let output = streamOutput {
+            while true {
+                let elapsedMs = Self.elapsedMs(since: settleStart)
+                let currentContentSeq = contentChangeSequence
+                let changedNow = currentContentSeq != lastSeenContentSeq
+                lastSeenContentSeq = currentContentSeq
+                if changedNow { observedChange = true }
+
+                let decision = policy.step(
+                    elapsedMs: elapsedMs,
+                    contentChangedSinceLastPoll: changedNow,
+                    isCancelled: isCancelled()
+                )
+                switch decision {
+                case .waitMore(let nextPollMs):
+                    // Ask the handler to inspect/publish the very next frame once past minSettleMs
+                    // so unchanged screens confirm promptly without waiting for the 4s heartbeat.
+                    if elapsedMs >= minSettleMs && frameSequence == baselineFrameSeq {
+                        output.requestImmediateEncode()
+                    }
+                    try? await Task.sleep(for: .milliseconds(max(1, nextPollMs)))
+                    continue
+                case .settled(let didChange):
+                    observedChange = didChange
+                    settledAtMs = Self.elapsedMs(since: settleStart)
+                case .ceilingReached(let didChange):
+                    observedChange = didChange
+                    settledAtMs = Self.elapsedMs(since: settleStart)
+                case .cancelled:
+                    let ctx = instantCachedTurnContextWithMeta(maxAgeSeconds: 30.0)
+                    let totalMs = Self.elapsedMs(since: settleStart)
+                    return (ctx.jpegBase64, ctx.summary, totalMs, 0, true)
+                }
+                break
+            }
+
+            // If ceiling reached and no new sample was even inspected yet, trigger one quick check.
+            if !observedChange && frameSequence == baselineFrameSeq && !isCancelled() {
+                output.requestImmediateEncode()
+                let graceDeadline = ContinuousClock.now + .milliseconds(45)
+                while frameSequence == baselineFrameSeq && ContinuousClock.now < graceDeadline && !isCancelled() {
+                    try? await Task.sleep(for: .milliseconds(12))
+                }
+                if contentChangeSequence != baselineContentSeq {
+                    observedChange = true
+                }
+            }
+        } else if minSettleMs > 0 {
+            try? await Task.sleep(for: .milliseconds(min(60, minSettleMs)))
+            settledAtMs = Self.elapsedMs(since: settleStart)
+        }
+
+        let captureStart = ContinuousClock.now
+        let ctx = currentTurnContext(maxAgeSeconds: 30.0)
+        let captureMs = Self.elapsedMs(since: captureStart)
+        let reused = !observedChange && (latestFrameReused || frameSequence == baselineFrameSeq) && ctx.jpegBase64 != nil
+        return (ctx.jpegBase64, ctx.summary, settledAtMs, captureMs, reused)
+    }
+
+    private nonisolated static func elapsedMs(since start: ContinuousClock.Instant) -> Int {
+        let d = start.duration(to: ContinuousClock.now)
+        let ms = Double(d.components.seconds) * 1000.0 + Double(d.components.attoseconds) / 1_000_000_000_000_000.0
+        return max(0, Int(ms.rounded()))
     }
 
     /// Waits briefly for target UI changes to settle, forces at least one fresh `SCStream` frame encode
@@ -731,6 +945,8 @@ public final class LiveScreenStreamEngine: NSObject, ObservableObject {
         latestFrameJPEGBase64 = jpegBase64
         latestCapturedAt = Date()
         latestDesktopSummary = summary
+        latestFrameReused = false
+        contentChangeSequence &+= 1
         frameSequence &+= 1
     }
 
@@ -762,9 +978,13 @@ public final class LiveScreenStreamEngine: NSObject, ObservableObject {
 private final class FrameSampleHandler: NSObject, SCStreamOutput, SCStreamDelegate {
     private let displayFrameQuartz: CGRect
     private let shieldProvider: @Sendable () -> Bool
-    private let onFrameEncoded: @Sendable (String, String, Int, UInt64) -> Void
+    /// Parameters: `(jpegBase64OrNilIfReused, summary, redactedCount, coarseFingerprint, contentChanged, frameReused)`
+    private let onFrameEncoded: @Sendable (String?, String, Int, UInt64, Bool, Bool) -> Void
 
-    private var lastFingerprint: UInt64 = 0
+    private var lastCoarseFingerprint: UInt64 = 0
+    private var lastEncodedExactFingerprint: UInt64 = 0
+    private var lastEncodedRedactRects: [CGRect] = []
+    private var hasEncodedFrame: Bool = false
     private var lastEncodeTime: TimeInterval = 0
     private let forceLock = NSLock()
     private var forceNextEncode: Bool = false
@@ -786,7 +1006,7 @@ private final class FrameSampleHandler: NSObject, SCStreamOutput, SCStreamDelega
     init(
         displayFrameQuartz: CGRect,
         shieldProvider: @escaping @Sendable () -> Bool,
-        onFrameEncoded: @escaping @Sendable (String, String, Int, UInt64) -> Void
+        onFrameEncoded: @escaping @Sendable (String?, String, Int, UInt64, Bool, Bool) -> Void
     ) {
         self.displayFrameQuartz = displayFrameQuartz
         self.shieldProvider = shieldProvider
@@ -816,26 +1036,55 @@ private final class FrameSampleHandler: NSObject, SCStreamOutput, SCStreamDelega
             return
         }
 
-        // Fast 16x16 sparse pixel fingerprint so unchanged static frames don't re-encode JPEGs,
-        // unless an explicit post-action force-encode was requested (catching subtle caret/typing updates).
+        // Fast dual-hash change gate:
+        // 1. 16x16 coarse 4-bit fingerprint skips static idle frames at near-zero CPU cost.
+        // 2. 32x32 full 8-bit exact fingerprint avoids redundant JPEG re-encodes even on forced checks.
         let forceEncode = consumeImmediateEncodeRequest()
-        let fp = Self.computeFingerprint(
+        let coarseFP = LiveScreenStreamEngine.computeFrameFingerprint(
             base: baseAddress,
             width: width,
             height: height,
-            bytesPerRow: bytesPerRow
+            bytesPerRow: bytesPerRow,
+            gridSize: 16,
+            shiftBits: 4
         )
         let now = ProcessInfo.processInfo.systemUptime
-        if !forceEncode && fp == lastFingerprint && (now - lastEncodeTime) < 4.0 {
+        let elapsedSinceEncode = now - lastEncodeTime
+        if !forceEncode && hasEncodedFrame && coarseFP == lastCoarseFingerprint && elapsedSinceEncode < 4.0 {
             return
         }
-        lastFingerprint = fp
-        lastEncodeTime = now
 
-        let winSnap = LiveScreenStreamEngine.snapshotVisibleWindows(includeAXControls: false)
+        let exactFP = LiveScreenStreamEngine.computeFrameFingerprint(
+            base: baseAddress,
+            width: width,
+            height: height,
+            bytesPerRow: bytesPerRow,
+            gridSize: 32,
+            shiftBits: 0
+        )
+
+        let winSnap = LiveScreenStreamEngine.snapshotVisibleWindows(
+            includeAXControls: false,
+            displayBounds: displayFrameQuartz
+        )
         let shouldShield = shieldProvider()
         let redactRects = shouldShield ? winSnap.sensitiveRects : []
 
+        if LiveScreenStreamEngine.shouldReuseEncodedFrame(
+            exactFingerprint: exactFP,
+            lastEncodedExactFingerprint: lastEncodedExactFingerprint,
+            hasCachedFrame: hasEncodedFrame,
+            redactionRects: redactRects,
+            lastEncodedRedactionRects: lastEncodedRedactRects,
+            timeSinceLastEncodeSec: elapsedSinceEncode,
+            maxCacheAgeSec: 4.0
+        ) {
+            lastCoarseFingerprint = coarseFP
+            onFrameEncoded(nil, winSnap.summary, redactRects.count, coarseFP, false, true)
+            return
+        }
+
+        let contentChanged = !hasEncodedFrame || exactFP != lastEncodedExactFingerprint || redactRects != lastEncodedRedactRects
         guard let jpegBase64 = Self.encodeBGRAFrameToJPEGBase64(
             baseAddress: baseAddress,
             width: width,
@@ -847,36 +1096,12 @@ private final class FrameSampleHandler: NSObject, SCStreamOutput, SCStreamDelega
             return
         }
 
-        onFrameEncoded(jpegBase64, winSnap.summary, redactRects.count, fp)
-    }
-
-    private static func computeFingerprint(
-        base: UnsafeMutableRawPointer,
-        width: Int,
-        height: Int,
-        bytesPerRow: Int
-    ) -> UInt64 {
-        let ptr = base.assumingMemoryBound(to: UInt8.self)
-        var hash: UInt64 = 1469598103934665603
-        let stepX = max(1, width / 16)
-        let stepY = max(1, height / 16)
-        var y = stepY / 2
-        while y < height {
-            let row = y * bytesPerRow
-            var x = stepX / 2
-            while x < width {
-                let offset = row + x * 4
-                let b = UInt64(ptr[offset] >> 4)
-                let g = UInt64(ptr[offset + 1] >> 4)
-                let r = UInt64(ptr[offset + 2] >> 4)
-                let packed = (r << 8) | (g << 4) | b
-                hash ^= packed
-                hash &*= 1099511628211
-                x += stepX
-            }
-            y += stepY
-        }
-        return hash
+        lastCoarseFingerprint = coarseFP
+        lastEncodedExactFingerprint = exactFP
+        lastEncodedRedactRects = redactRects
+        hasEncodedFrame = true
+        lastEncodeTime = now
+        onFrameEncoded(jpegBase64, winSnap.summary, redactRects.count, coarseFP, contentChanged, false)
     }
 
     private static func encodeBGRAFrameToJPEGBase64(
@@ -890,18 +1115,6 @@ private final class FrameSampleHandler: NSObject, SCStreamOutput, SCStreamDelega
         let colorSpace = CGColorSpaceCreateDeviceRGB()
         let bitmapInfo = CGBitmapInfo.byteOrder32Little.rawValue
             | CGImageAlphaInfo.premultipliedFirst.rawValue
-
-        guard let ctx = CGContext(
-            data: nil,
-            width: width,
-            height: height,
-            bitsPerComponent: 8,
-            bytesPerRow: width * 4,
-            space: colorSpace,
-            bitmapInfo: bitmapInfo
-        ) else {
-            return nil
-        }
 
         guard let provider = CGDataProvider(
             dataInfo: nil,
@@ -925,11 +1138,27 @@ private final class FrameSampleHandler: NSObject, SCStreamOutput, SCStreamDelega
             return nil
         }
 
-        let canvasRect = CGRect(x: 0, y: 0, width: width, height: height)
-        ctx.draw(srcImage, in: canvasRect)
+        let outCG: CGImage
+        if redactionRectsQuartz.isEmpty || displayFrameQuartz.width <= 0 || displayFrameQuartz.height <= 0 {
+            // Zero-copy fast path: skip the ~4MB BGRA CGContext allocation & memcpy when no windows need masking.
+            outCG = srcImage
+        } else {
+            guard let ctx = CGContext(
+                data: nil,
+                width: width,
+                height: height,
+                bitsPerComponent: 8,
+                bytesPerRow: width * 4,
+                space: colorSpace,
+                bitmapInfo: bitmapInfo
+            ) else {
+                return nil
+            }
 
-        // Mask out sensitive password manager / credential windows in CGContext bottom-left coordinates.
-        if !redactionRectsQuartz.isEmpty && displayFrameQuartz.width > 0 && displayFrameQuartz.height > 0 {
+            let canvasRect = CGRect(x: 0, y: 0, width: width, height: height)
+            ctx.draw(srcImage, in: canvasRect)
+
+            // Mask out sensitive password manager / credential windows in CGContext bottom-left coordinates.
             let scaleX = CGFloat(width) / displayFrameQuartz.width
             let scaleY = CGFloat(height) / displayFrameQuartz.height
             ctx.setFillColor(CGColor(red: 0.07, green: 0.08, blue: 0.11, alpha: 1.0))
@@ -950,16 +1179,28 @@ private final class FrameSampleHandler: NSObject, SCStreamOutput, SCStreamDelega
                     ctx.stroke(maskRect)
                 }
             }
+
+            guard let masked = ctx.makeImage() else { return nil }
+            outCG = masked
         }
 
-        guard let outCG = ctx.makeImage() else { return nil }
-        let rep = NSBitmapImageRep(cgImage: outCG)
-        guard let jpegData = rep.representation(
-            using: .jpeg,
-            properties: [.compressionFactor: NSNumber(value: 0.72)]
+        // Direct ImageIO JPEG encode (faster and lower allocation overhead than NSBitmapImageRep).
+        let mutableData = NSMutableData()
+        guard let dest = CGImageDestinationCreateWithData(
+            mutableData,
+            UTType.jpeg.identifier as CFString,
+            1,
+            nil
         ) else {
             return nil
         }
-        return jpegData.base64EncodedString()
+        let options: [CFString: Any] = [
+            kCGImageDestinationLossyCompressionQuality: 0.72
+        ]
+        CGImageDestinationAddImage(dest, outCG, options as CFDictionary)
+        guard CGImageDestinationFinalize(dest) else {
+            return nil
+        }
+        return (mutableData as Data).base64EncodedString()
     }
 }

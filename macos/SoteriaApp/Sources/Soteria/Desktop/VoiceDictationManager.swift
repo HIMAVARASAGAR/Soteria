@@ -8,6 +8,8 @@ private final class ActiveAudioCaptureBox: @unchecked Sendable {
     private let lock = NSLock()
     private var request: SFSpeechAudioBufferRecognitionRequest?
     private var speakingTTS: Bool = false
+    private var lastPublishedLevel: CGFloat = 0
+    private var lastPublishUptime: TimeInterval = 0
 
     func setRequest(_ newRequest: SFSpeechAudioBufferRecognitionRequest?) {
         lock.lock()
@@ -21,6 +23,13 @@ private final class ActiveAudioCaptureBox: @unchecked Sendable {
         lock.unlock()
     }
 
+    func resetMetering() {
+        lock.lock()
+        lastPublishedLevel = 0
+        lastPublishUptime = 0
+        lock.unlock()
+    }
+
     func appendIfAllowed(_ buffer: AVAudioPCMBuffer, rms: Float) {
         lock.lock()
         let req = request
@@ -31,6 +40,28 @@ private final class ActiveAudioCaptureBox: @unchecked Sendable {
             return
         }
         req.append(buffer)
+    }
+
+    /// Computes a smoothed meter level and returns it ONLY when changed noticeably (or decaying to 0)
+    /// at <= ~30Hz, avoiding idle MainActor/SwiftUI redraws during silence.
+    func nextLevelToPublish(rms: Float, now: TimeInterval) -> CGFloat? {
+        let normalized = CGFloat(min(1.0, max(0.0, rms * 14.0)))
+        lock.lock()
+        let previous = lastPublishedLevel
+        let smoothed = previous * 0.55 + normalized * 0.45
+        let clamped = smoothed < 0.004 ? 0 : smoothed
+        let elapsed = now - lastPublishUptime
+        let shouldPublish = VoiceDictationManager.shouldDispatchAudioLevel(
+            lastLevel: previous,
+            newLevel: clamped,
+            elapsed: elapsed
+        )
+        if shouldPublish {
+            lastPublishedLevel = clamped
+            lastPublishUptime = now
+        }
+        lock.unlock()
+        return shouldPublish ? clamped : nil
     }
 }
 
@@ -52,6 +83,8 @@ public final class VoiceDictationManager: ObservableObject {
     private var latestTranscript: String = ""
     private var silenceTimer: Timer?
     private var rolloverGeneration: UInt64 = 0
+    private var submittedCurrentUtterance: Bool = false
+    private var configChangeObserver: NSObjectProtocol?
 
     private var activeSilenceSeconds: TimeInterval?
     private var activeOnUpdate: ((String) -> Void)?
@@ -118,6 +151,48 @@ public final class VoiceDictationManager: ObservableObject {
             return min(defaultSeconds, 0.28)
         }
         return defaultSeconds
+    }
+
+    /// Single-flush gate helper preventing duplicate submissions when `isFinal` races the silence timer.
+    public nonisolated static func shouldFlushFinalizedUtterance(
+        isFinal: Bool,
+        alreadySubmitted: Bool,
+        transcript: String
+    ) -> Bool {
+        guard isFinal, !alreadySubmitted else { return false }
+        let trimmed = transcript.trimmingCharacters(in: .whitespacesAndNewlines)
+        return !trimmed.isEmpty && !isBackchannelFiller(trimmed)
+    }
+
+    /// Test hook exercising the instance `submittedCurrentUtterance` single-flush guard.
+    public func claimSingleUtteranceFlushForTesting(transcript: String, isFinal: Bool) -> Bool {
+        guard Self.shouldFlushFinalizedUtterance(
+            isFinal: isFinal,
+            alreadySubmitted: submittedCurrentUtterance,
+            transcript: transcript
+        ) else { return false }
+        submittedCurrentUtterance = true
+        return true
+    }
+
+    public func resetUtteranceFlushForTesting() {
+        submittedCurrentUtterance = false
+    }
+
+    /// Suppresses redundant MainActor meter updates during silence while keeping speech reactive
+    /// at ~30Hz and guaranteeing clean decay back to zero.
+    public nonisolated static func shouldDispatchAudioLevel(
+        lastLevel: CGFloat,
+        newLevel: CGFloat,
+        elapsed: TimeInterval
+    ) -> Bool {
+        if newLevel == 0 && lastLevel > 0 {
+            return true
+        }
+        if abs(newLevel - lastLevel) < 0.015 {
+            return false
+        }
+        return elapsed >= 0.032
     }
 
     public func toggle(
@@ -275,9 +350,29 @@ public final class VoiceDictationManager: ObservableObject {
         let inputNode = audioEngine.inputNode
         let format = inputNode.outputFormat(forBus: 0)
         guard format.sampleRate > 0 && format.channelCount > 0 else {
+            audioEngine.reset()
             stop(onStateChange: onStateChange)
             errorMessage = "No active audio input device detected. Check your macOS Sound input settings."
             return
+        }
+
+        if let observer = configChangeObserver {
+            NotificationCenter.default.removeObserver(observer)
+            configChangeObserver = nil
+        }
+        configChangeObserver = NotificationCenter.default.addObserver(
+            forName: .AVAudioEngineConfigurationChange,
+            object: audioEngine,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self, self.isListening else { return }
+                if self.isContinuousSession, let recognizer = self.speechRecognizer, recognizer.isAvailable {
+                    self.rolloverContinuousRecognition()
+                } else {
+                    self.stop(onStateChange: self.activeOnStateChange)
+                }
+            }
         }
 
         startRecognitionTask(recognizer: recognizer)
@@ -302,10 +397,12 @@ public final class VoiceDictationManager: ObservableObject {
             }
             box.appendIfAllowed(buffer, rms: rms)
 
-            let normalized = CGFloat(min(1.0, max(0.0, rms * 14.0)))
-            Task { @MainActor [weak self] in
-                guard let self, self.isListening else { return }
-                self.audioLevel = self.audioLevel * 0.55 + normalized * 0.45
+            let now = ProcessInfo.processInfo.systemUptime
+            if let nextLevel = box.nextLevelToPublish(rms: rms, now: now) {
+                Task { @MainActor [weak self] in
+                    guard let self, self.isListening else { return }
+                    self.audioLevel = nextLevel
+                }
             }
         }
 
@@ -315,6 +412,7 @@ public final class VoiceDictationManager: ObservableObject {
             isListening = true
             onStateChange?(true)
         } catch {
+            audioEngine.reset()
             stop(onStateChange: onStateChange)
             NSLog("Soteria VoiceDictationManager AVAudioEngine start error (mic authorized): %@", error.localizedDescription)
             errorMessage = "Audio capture failed to start: \(error.localizedDescription)"
@@ -327,6 +425,7 @@ public final class VoiceDictationManager: ObservableObject {
     private func startRecognitionTask(recognizer: SFSpeechRecognizer) {
         rolloverGeneration &+= 1
         let generation = rolloverGeneration
+        submittedCurrentUtterance = false
 
         recognitionRequest?.endAudio()
         recognitionTask?.cancel()
@@ -352,7 +451,8 @@ public final class VoiceDictationManager: ObservableObject {
                     let trimmedSpoken = spoken.trimmingCharacters(in: .whitespacesAndNewlines)
                     if let silenceSeconds = self.activeSilenceSeconds,
                        let onAutoSubmit = self.activeOnAutoSubmit,
-                       !trimmedSpoken.isEmpty {
+                       !trimmedSpoken.isEmpty,
+                       !self.submittedCurrentUtterance {
                         let endpointDelay = Self.silenceEndpointDuration(
                             for: trimmedSpoken,
                             defaultSeconds: silenceSeconds
@@ -365,6 +465,20 @@ public final class VoiceDictationManager: ObservableObject {
                 }
                 if error != nil || result?.isFinal == true {
                     if self.isContinuousSession, self.audioEngine.isRunning {
+                        // Flush a finalized non-filler utterance once if the silence timer had not yet fired.
+                        if Self.shouldFlushFinalizedUtterance(
+                            isFinal: result?.isFinal == true,
+                            alreadySubmitted: self.submittedCurrentUtterance,
+                            transcript: self.latestTranscript
+                        ), let onAutoSubmit = self.activeOnAutoSubmit {
+                            let finalPrompt = self.latestTranscript.trimmingCharacters(in: .whitespacesAndNewlines)
+                            self.submittedCurrentUtterance = true
+                            self.silenceTimer?.invalidate()
+                            self.silenceTimer = nil
+                            self.baseDraft = ""
+                            self.latestTranscript = ""
+                            onAutoSubmit(finalPrompt)
+                        }
                         // Roll over only the recognition task (e.g. Apple's ~60s task limit)
                         // without tearing down AVAudioEngine or pausing the live listener.
                         self.rolloverContinuousRecognition()
@@ -385,7 +499,7 @@ public final class VoiceDictationManager: ObservableObject {
             return
         }
         Task { @MainActor [weak self] in
-            try? await Task.sleep(nanoseconds: 80_000_000)
+            try? await Task.sleep(nanoseconds: 40_000_000)
             guard let self, self.isContinuousSession, self.isListening, self.audioEngine.isRunning else { return }
             self.startRecognitionTask(recognizer: recognizer)
         }
@@ -398,7 +512,8 @@ public final class VoiceDictationManager: ObservableObject {
         silenceTimer?.invalidate()
         silenceTimer = Timer.scheduledTimer(withTimeInterval: seconds, repeats: false) { [weak self] _ in
             Task { @MainActor [weak self] in
-                guard let self, self.isListening else { return }
+                guard let self, self.isListening, !self.submittedCurrentUtterance else { return }
+                self.submittedCurrentUtterance = true
                 let finalPrompt = self.latestTranscript.trimmingCharacters(in: .whitespacesAndNewlines)
                 if self.isContinuousSession {
                     // Stay hot! Roll over the recognition request cleanly without stopping AVAudioEngine.
@@ -422,10 +537,16 @@ public final class VoiceDictationManager: ObservableObject {
 
     public func stop(onStateChange: ((Bool) -> Void)? = nil) {
         rolloverGeneration &+= 1
+        submittedCurrentUtterance = false
         silenceTimer?.invalidate()
         silenceTimer = nil
+        if let observer = configChangeObserver {
+            NotificationCenter.default.removeObserver(observer)
+            configChangeObserver = nil
+        }
         isContinuousSession = false
         activeBox.setRequest(nil)
+        activeBox.resetMetering()
         if audioEngine.isRunning {
             audioEngine.stop()
         }

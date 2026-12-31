@@ -228,6 +228,7 @@ impl ToolRegistry {
                 Box::new(BashTool),
                 Box::new(WebSearchTool::new()),
                 Box::new(WebFetchTool::new()),
+                Box::new(crate::image_gen::GenerateImageTool::new()),
             ],
         }
     }
@@ -1065,6 +1066,15 @@ fn format_bash_output(code: i32, stdout: &str, stderr: &str, seatbelt_confined: 
     out
 }
 
+pub fn resolve_safe_cwd(workspace_root: &Path) -> PathBuf {
+    if let Ok(canon) = std::fs::canonicalize(workspace_root)
+        && canon.is_dir()
+    {
+        return canon;
+    }
+    std::fs::canonicalize("/tmp").unwrap_or_else(|_| PathBuf::from("/tmp"))
+}
+
 pub struct BashTool;
 
 #[async_trait]
@@ -1102,8 +1112,9 @@ impl RuntimeTool for BashTool {
         if let Some(reason) = soteria_security::approval::host_shell_denial(command) {
             return err_res(reason.into(), "Denied by policy".into());
         }
+        let safe_cwd = resolve_safe_cwd(workspace_root);
         let mut cmd = match sandboxed_command_async(
-            workspace_root,
+            &safe_cwd,
             "/bin/sh",
             &["-c", command],
             soteria_security::sandbox::WorkspaceAccess::Writable,
@@ -1113,7 +1124,8 @@ impl RuntimeTool for BashTool {
         };
         cmd.env_clear()
             .envs(soteria_security::child_env::child_environment())
-            .current_dir(workspace_root);
+            .current_dir(&safe_cwd)
+            .env("PWD", &safe_cwd);
         cmd.kill_on_drop(true);
 
         cmd.stdin(std::process::Stdio::null())
@@ -1776,5 +1788,73 @@ mod batch_regression {
         );
 
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn bash_in_soteria_scratch_avoids_getcwd_eperm_and_blocks_parent_secrets() {
+        let base = std::env::temp_dir().join(format!("soteria-sb-{}", uuid::Uuid::new_v4()));
+        let dot_soteria = base.join(".soteria");
+        let scratch = dot_soteria.join("scratch");
+        let secret = dot_soteria.join("secret.txt");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&scratch).unwrap();
+        std::fs::write(&secret, "TOP_SECRET_VALUE").unwrap();
+
+        let safe_cwd = resolve_safe_cwd(&scratch);
+        let profile = soteria_security::sandbox::build_macos_seatbelt_profile_with_denies(
+            Some(&safe_cwd),
+            false,
+            &[std::fs::canonicalize(&dot_soteria).unwrap()],
+        );
+        let mut cmd = std::process::Command::new("/usr/bin/sandbox-exec");
+        cmd.arg("-p")
+            .arg(&profile)
+            .arg("/bin/sh")
+            .arg("-c")
+            .arg("pwd")
+            .env_clear()
+            .envs(soteria_security::child_env::child_environment())
+            .current_dir(&safe_cwd)
+            .env("PWD", &safe_cwd);
+        let ok_out = cmd.output().unwrap();
+        let ok_err = String::from_utf8_lossy(&ok_out.stderr);
+        let ok_stdout = String::from_utf8_lossy(&ok_out.stdout);
+        assert!(ok_out.status.success(), "stderr: {ok_err}");
+        assert!(
+            !ok_err.contains("getcwd") && !ok_err.contains("Operation not permitted"),
+            "unexpected getcwd stderr: {ok_err}"
+        );
+        assert!(
+            ok_stdout.trim().ends_with(".soteria/scratch"),
+            "stdout: {ok_stdout}"
+        );
+
+        // Sibling credential file in .soteria must remain strictly unreadable.
+        let mut deny_cmd = std::process::Command::new("/usr/bin/sandbox-exec");
+        deny_cmd
+            .arg("-p")
+            .arg(&profile)
+            .arg("/bin/sh")
+            .arg("-c")
+            .arg(format!("cat {}", secret.display()))
+            .env_clear()
+            .envs(soteria_security::child_env::child_environment())
+            .current_dir(&safe_cwd)
+            .env("PWD", &safe_cwd);
+        let deny_out = deny_cmd.output().unwrap();
+        assert!(
+            !deny_out.status.success(),
+            "sibling secret must stay denied"
+        );
+        assert!(!String::from_utf8_lossy(&deny_out.stdout).contains("TOP_SECRET_VALUE"));
+
+        // Nonexistent workspace falls back safely to canonical /tmp.
+        let missing = base.join("missing-dir");
+        let fallback = resolve_safe_cwd(&missing);
+        assert!(fallback.is_dir());
+        assert!(fallback.ends_with("tmp"));
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

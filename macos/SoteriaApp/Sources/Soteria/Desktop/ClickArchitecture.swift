@@ -117,7 +117,28 @@ public enum ClickPhysics {
     public static let interClickGapMs: Int = 25
     public static let postClickSettleMinMs: Int = 150
     public static let postClickSettleMaxMs: Int = 250
+    public static let adaptiveSettleMinMs: Int = 35
+    public static let adaptiveSettlePollMs: Int = 20
+    public static let adaptiveSettleStableMs: Int = 25
+    public static let adaptiveSettleMaxMs: Int = 200
     public static let pollSliceMs: Int = 10
+
+    /// Purposeful velocity hint for `DesktopOverlayEngine.moveFloatingCursor`:
+    /// snappy/precise (`~0.85–1.0`) on short adjustments, faster (`~1.25–1.65`) on long cross-screen jumps.
+    public static func recommendedSpeedHint(distancePt: CGFloat) -> CGFloat {
+        guard distancePt.isFinite, distancePt > 0 else { return 1.0 }
+        if distancePt <= 60 { return 0.90 }
+        if distancePt >= 700 { return 1.65 }
+        let t = (distancePt - 60.0) / (700.0 - 60.0)
+        return 0.90 + t * (1.65 - 0.90)
+    }
+
+    /// Distance-aware glide duration (ms) aligned with Skydive-class purposeful pointer physics.
+    public static func recommendedGlideDurationMs(distancePt: CGFloat) -> Int {
+        guard distancePt.isFinite, distancePt > glideSkipDistancePt else { return 0 }
+        let scaled = 38.0 + Double(distancePt) * 0.085
+        return max(40, min(115, Int(scaled.rounded())))
+    }
 
     public enum MouseButton: Equatable, Sendable {
         case left
@@ -409,9 +430,10 @@ public enum AXElementSnapper {
     }
 
     /// Probes `(x, y)` (and a 4-point ±12pt ring if the direct hit is non-interactive) via the
-    /// system-wide AX tree and returns the snapped element center or the untouched raw point.
-    public static func snapPointIfInteractive(_ pt: CGPoint) -> CGPoint {
-        guard AXIsProcessTrusted() else { return pt }
+    /// system-wide AX tree and returns the snapped element center plus its bounding rect (for
+    /// subtle target-box overlay confirmation), or the untouched raw point with `nil` rect.
+    public static func snapPointAndFrameIfInteractive(_ pt: CGPoint) -> (point: CGPoint, targetRect: CGRect?) {
+        guard AXIsProcessTrusted() else { return (pt, nil) }
         let systemWide = AXUIElementCreateSystemWide()
         AXUIElementSetMessagingTimeout(systemWide, 0.2)
 
@@ -439,11 +461,11 @@ public enum AXElementSnapper {
                 if interactiveRoles.contains(role), let frame = extractFrame(from: elem) {
                     let snapped = resolveSnapTarget(rawPoint: pt, role: role, frame: frame)
                     if snapped != pt {
-                        return snapped
+                        return (snapped, frame)
                     }
                     // Already matched a compact interactive element at this center or within bounds
                     if frame.width <= maxSnapWidth && frame.height <= maxSnapHeight {
-                        return snapped
+                        return (snapped, frame)
                     }
                 }
                 var parentRef: CFTypeRef?
@@ -455,7 +477,13 @@ public enum AXElementSnapper {
                 }
             }
         }
-        return pt
+        return (pt, nil)
+    }
+
+    /// Probes `(x, y)` (and a 4-point ±12pt ring if the direct hit is non-interactive) via the
+    /// system-wide AX tree and returns the snapped element center or the untouched raw point.
+    public static func snapPointIfInteractive(_ pt: CGPoint) -> CGPoint {
+        snapPointAndFrameIfInteractive(pt).point
     }
 
     private static func extractFrame(from elem: AXUIElement) -> CGRect? {
@@ -519,6 +547,65 @@ public enum OverlayClickGuard {
         guard !excludedIDs.isEmpty else { return [] }
         return NSApp.windows.filter { win in
             win.windowNumber > 0 && excludedIDs.contains(CGWindowID(win.windowNumber))
+        }
+    }
+}
+
+/// Pure adaptive post-action settle policy: returns fast (`~40–65ms`) for snappy native UI
+/// updates while letting Chromium/Electron animations finish cleanly up to `maxSettleMs`.
+public enum AdaptiveSettlePolicy {
+    public enum Decision: Equatable, Sendable {
+        case waitMore(nextPollMs: Int)
+        case settled(didObserveChange: Bool)
+        case ceilingReached(didObserveChange: Bool)
+        case cancelled
+    }
+
+    public struct State: Equatable, Sendable {
+        public let minSettleMs: Int
+        public let pollIntervalMs: Int
+        public let stableAfterChangeMs: Int
+        public let maxSettleMs: Int
+        public var sawChange: Bool
+        public var lastChangeElapsedMs: Int
+
+        public init(
+            minSettleMs: Int = ClickPhysics.adaptiveSettleMinMs,
+            pollIntervalMs: Int = ClickPhysics.adaptiveSettlePollMs,
+            stableAfterChangeMs: Int = ClickPhysics.adaptiveSettleStableMs,
+            maxSettleMs: Int = ClickPhysics.adaptiveSettleMaxMs
+        ) {
+            self.minSettleMs = max(0, minSettleMs)
+            self.pollIntervalMs = max(10, min(50, pollIntervalMs))
+            self.stableAfterChangeMs = max(0, stableAfterChangeMs)
+            self.maxSettleMs = max(self.minSettleMs, min(600, maxSettleMs))
+            self.sawChange = false
+            self.lastChangeElapsedMs = 0
+        }
+
+        public mutating func step(
+            elapsedMs: Int,
+            contentChangedSinceLastPoll: Bool,
+            isCancelled: Bool = false
+        ) -> Decision {
+            if isCancelled {
+                return .cancelled
+            }
+            if contentChangedSinceLastPoll {
+                sawChange = true
+                lastChangeElapsedMs = elapsedMs
+            }
+            if elapsedMs >= maxSettleMs {
+                return .ceilingReached(didObserveChange: sawChange)
+            }
+            if elapsedMs < minSettleMs {
+                return .waitMore(nextPollMs: min(pollIntervalMs, minSettleMs - elapsedMs))
+            }
+            if sawChange && (elapsedMs - lastChangeElapsedMs) >= stableAfterChangeMs {
+                return .settled(didObserveChange: true)
+            }
+            let remaining = maxSettleMs - elapsedMs
+            return .waitMore(nextPollMs: min(pollIntervalMs, remaining))
         }
     }
 }
