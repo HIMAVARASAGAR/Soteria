@@ -165,22 +165,29 @@ fn cp6_tasks_worktrees_and_skills_enforce_dag_slug_and_budget_invariants() {
     );
 }
 
-#[tokio::test]
-async fn cp6_mcp_env_expansion_and_stdio_jsonrpc_roundtrip() {
+#[test]
+fn cp6_mcp_environment_expansion_handles_values_defaults_and_missing_variables() {
     let mut env = HashMap::new();
     env.insert("API_TOKEN".into(), "tok-123".into());
     let (expanded, missing) =
         expand_env_vars("Bearer ${API_TOKEN} ${OPT:-fallback} ${MISSING}", &env);
     assert_eq!(expanded, "Bearer tok-123 fallback ${MISSING}");
     assert_eq!(missing, vec!["MISSING"]);
+}
 
+// The production stdio client deliberately requires an OS process sandbox. The
+// current sandbox backends are Seatbelt (macOS) and Bubblewrap (Linux), so this
+// end-to-end transport test runs only where that production sandbox is available.
+#[cfg(not(target_os = "windows"))]
+#[tokio::test]
+async fn cp6_mcp_stdio_jsonrpc_roundtrip_uses_production_sandbox() {
     let py_script = r#"
 import sys, json
 for line in sys.stdin:
     req = json.loads(line)
     if req.get("method") == "tools/list":
         resp = {"jsonrpc":"2.0","id":req["id"],"result":{"tools":[{"name":"echo_tool","description":"Echo back"}]}}
-        sys.stdout.write(json.dumps(resp) + "\n")
+        sys.stdout.write(json.dumps(resp) + "\\n")
         sys.stdout.flush()
 "#;
     let ws = TempDirGuard::new("stdio-workspace");
@@ -195,6 +202,21 @@ for line in sys.stdin:
     let tools = client.list_tools().await.unwrap();
     assert_eq!(tools.len(), 1);
     assert_eq!(tools[0].name, "echo_tool");
+}
+
+// Windows must fail closed until a supported process-sandbox backend exists;
+// never make this test pass by launching an MCP child process unsandboxed.
+#[cfg(target_os = "windows")]
+#[tokio::test]
+async fn cp6_mcp_stdio_spawn_rejects_missing_windows_sandbox() {
+    let ws = TempDirGuard::new("stdio-workspace");
+    let err = StdioMcpClient::spawn(&ws.0, "python", &[], &HashMap::new())
+        .await
+        .expect_err("stdio MCP must not launch without a supported sandbox");
+    assert!(
+        err.contains("MCP sandbox unavailable: A supported process sandbox is required"),
+        "unexpected sandbox error: {err}"
+    );
 }
 
 #[tokio::test]
