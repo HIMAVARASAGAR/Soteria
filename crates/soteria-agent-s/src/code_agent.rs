@@ -138,6 +138,10 @@ impl CodeAgent {
                 completion_reason = Some("DONE".into());
                 break;
             }
+            if upper == "PARTIAL" {
+                completion_reason = Some("PARTIAL".into());
+                break;
+            }
             if upper == "FAIL" {
                 completion_reason = Some("FAIL".into());
                 break;
@@ -206,12 +210,12 @@ impl CodeAgent {
         for step in history {
             ctx.push_str(&format!("\nStep {}:\n", step.step));
             if !step.thoughts.is_empty() {
-                ctx.push_str(&format!("Thoughts: {}\n", step.thoughts));
+                ctx.push_str(&format!("Step summary: {}\n", step.thoughts));
             }
-            ctx.push_str(&format!("Code: {}\n", step.action));
+            ctx.push_str(&format!("Action: {}\n", step.action));
         }
         let prompt = format!(
-            "{ctx}\n\nProvide a factual summary under 150 words covering code logic, outputs/results, and progression."
+            "{ctx}\n\nProvide a factual summary under 150 words covering: what was executed, what changed, what succeeded, what failed, what remains incomplete, and verification performed or needed."
         );
         call_llm_once(
             provider,

@@ -18,27 +18,29 @@ static CODE_BLOCK_RE: LazyLock<Regex> =
 static AGENT_FN_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"agent\.\w+\(.*\)").unwrap());
 
 pub fn split_thinking_response(full_response: &str) -> (String, String) {
-    let has_thoughts =
-        full_response.contains("<thoughts>") && full_response.contains("</thoughts>");
-    let has_answer = full_response.contains("<answer>") && full_response.contains("</answer>");
-    if !has_thoughts || !has_answer {
-        return (full_response.to_string(), String::new());
+    let extract_tag = |tag: &str| -> Option<String> {
+        let open = format!("<{tag}>");
+        let close = format!("</{tag}>");
+        if !full_response.contains(&open) || !full_response.contains(&close) {
+            return None;
+        }
+        full_response
+            .rsplit(&open)
+            .next()
+            .and_then(|s| s.split(&close).next())
+            .map(|s| s.trim().to_string())
+    };
+    let answer = match extract_tag("answer") {
+        Some(a) => a,
+        None => return (full_response.to_string(), String::new()),
+    };
+    let detail = extract_tag("evidence")
+        .or_else(|| extract_tag("summary"))
+        .or_else(|| extract_tag("thoughts"));
+    match detail {
+        Some(d) => (answer, d),
+        None => (full_response.to_string(), String::new()),
     }
-    let thoughts = full_response
-        .rsplit("<thoughts>")
-        .next()
-        .and_then(|s| s.split("</thoughts>").next())
-        .map(str::trim)
-        .unwrap_or("")
-        .to_string();
-    let answer = full_response
-        .rsplit("<answer>")
-        .next()
-        .and_then(|s| s.split("</answer>").next())
-        .map(str::trim)
-        .unwrap_or("")
-        .to_string();
-    (answer, thoughts)
 }
 
 pub fn parse_code_from_string(input: &str) -> String {
@@ -85,6 +87,17 @@ pub fn thoughts_answer_tag_check(response: &str) -> Result<(), &'static str> {
     if thoughts.is_empty() {
         Err(
             "Incorrect response: The response must contain both <thoughts>...</thoughts> and <answer>...</answer> tags.",
+        )
+    } else {
+        Ok(())
+    }
+}
+
+pub fn evidence_answer_tag_check(response: &str) -> Result<(), &'static str> {
+    let (_answer, detail) = split_thinking_response(response);
+    if detail.is_empty() {
+        Err(
+            "Incorrect response: The response must contain <evidence>...</evidence> (or <summary>...</summary>) and <answer>...</answer> tags.",
         )
     } else {
         Ok(())
@@ -313,5 +326,20 @@ mod tests {
         assert_eq!(thoughts, "step 1");
         assert!(thoughts_answer_tag_check(tagged).is_ok());
         assert!(integer_answer_check(tagged).is_ok());
+        assert!(evidence_answer_tag_check(tagged).is_ok());
+
+        let evidenced = "<evidence>Transition: expected_state_transition</evidence>\n<answer>Opened menu</answer>";
+        let (ans, ev) = split_thinking_response(evidenced);
+        assert_eq!(ans, "Opened menu");
+        assert_eq!(ev, "Transition: expected_state_transition");
+        assert!(evidence_answer_tag_check(evidenced).is_ok());
+
+        let summarized = "<summary>Checked CSV schema</summary>\n<answer>DONE</answer>";
+        let (ans, sum) = split_thinking_response(summarized);
+        assert_eq!(ans, "DONE");
+        assert_eq!(sum, "Checked CSV schema");
+        assert!(evidence_answer_tag_check(summarized).is_ok());
+
+        assert!(evidence_answer_tag_check("<answer>DONE</answer>").is_err());
     }
 }

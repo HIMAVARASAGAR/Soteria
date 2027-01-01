@@ -342,8 +342,8 @@ public final class WingmanOverlayWindowRegistry: @unchecked Sendable {
     @MainActor
     @discardableResult
     public func register(window: NSWindow?) -> Bool {
-        guard let window, window.windowNumber > 0 else { return false }
-        return register(windowID: CGWindowID(window.windowNumber))
+        guard let window, let id = OverlayClickGuard.safeCGWindowID(from: window.windowNumber) else { return false }
+        return register(windowID: id)
     }
 
     @discardableResult
@@ -361,8 +361,8 @@ public final class WingmanOverlayWindowRegistry: @unchecked Sendable {
     @MainActor
     @discardableResult
     public func unregister(window: NSWindow?) -> Bool {
-        guard let window, window.windowNumber > 0 else { return false }
-        return unregister(windowID: CGWindowID(window.windowNumber))
+        guard let window, let id = OverlayClickGuard.safeCGWindowID(from: window.windowNumber) else { return false }
+        return unregister(windowID: id)
     }
 
     public func replaceAll(with ids: Set<CGWindowID>) {
@@ -1633,6 +1633,7 @@ public final class DesktopOverlayEngine: ObservableObject {
     private var keystrokePanel: NSPanel?
     private var keystrokeHideTask: Task<Void, Never>?
     private var replyPanel: NSPanel?
+    private var replyHostingController: NSHostingController<AnyView>?
     private var replyAutoDismissTask: Task<Void, Never>?
     private static let replyPanelShadowInset: CGFloat = 26.0
     private var savedWingmanOrigin: NSPoint?
@@ -1805,8 +1806,8 @@ public final class DesktopOverlayEngine: ObservableObject {
         ]
         var ids = Set<CGWindowID>()
         for panel in panels {
-            if let num = panel?.windowNumber, num > 0 {
-                ids.insert(CGWindowID(num))
+            if let num = panel?.windowNumber, let id = OverlayClickGuard.safeCGWindowID(from: num) {
+                ids.insert(id)
             }
         }
         WingmanOverlayWindowRegistry.shared.replaceAll(with: ids)
@@ -2199,39 +2200,51 @@ public final class DesktopOverlayEngine: ObservableObject {
         }
 
         let inset = Self.replyPanelShadowInset
-        let card = WingmanOnScreenReplyCard(
-            text: cleaned,
-            activeAction: nil,
-            isStreaming: isStreaming,
-            isError: isError,
-            onCopy: {
-                NSPasteboard.general.clearContents()
-                NSPasteboard.general.setString(cleaned, forType: .string)
-            },
-            onDismiss: { [weak self] in
-                self?.dismissOnScreenReply()
-                self?.onDismissReply?()
-            }
+        let card = AnyView(
+            WingmanOnScreenReplyCard(
+                text: cleaned,
+                activeAction: nil,
+                isStreaming: isStreaming,
+                isError: isError,
+                onCopy: {
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(cleaned, forType: .string)
+                },
+                onDismiss: { [weak self] in
+                    self?.dismissOnScreenReply()
+                    self?.onDismissReply?()
+                }
+            )
+            .padding(inset)
+            .preferredColorScheme(colorScheme ?? .light)
         )
-        .padding(inset)
-        .preferredColorScheme(.light)
-
-        let controller = NSHostingController(rootView: card)
-        controller.sizingOptions = []
-        let hosting = controller.view
-        hosting.wantsLayer = true
-        hosting.layer?.backgroundColor = CGColor.clear
         let preferredWidth = WingmanOnScreenReplyCard.preferredBubbleWidth(
             for: cleaned,
             activeAction: nil
         ) + inset * 2.0
+
+        // Reuse the existing NSHostingController during streaming so token deltas update
+        // smoothly in place without AppKit content-view teardown flicker.
+        let controller: NSHostingController<AnyView>
+        if let existing = replyHostingController {
+            existing.rootView = card
+            controller = existing
+        } else {
+            let created = NSHostingController(rootView: card)
+            created.sizingOptions = []
+            created.view.wantsLayer = true
+            created.view.layer?.backgroundColor = CGColor.clear
+            created.view.autoresizingMask = [.width, .height]
+            replyHostingController = created
+            controller = created
+        }
+
+        let hosting = controller.view
         let measured = controller.sizeThatFits(in: CGSize(width: preferredWidth, height: 420))
         let size = NSSize(
             width: max(preferredWidth, ceil(measured.width)),
             height: max(44 + inset * 2.0, ceil(measured.height))
         )
-        hosting.frame = NSRect(origin: .zero, size: size)
-        hosting.autoresizingMask = [.width, .height]
 
         let panel = replyPanel ?? {
             let p = NonActivatingOverlayPanel(
@@ -2247,12 +2260,15 @@ public final class DesktopOverlayEngine: ObservableObject {
             p.hidesOnDeactivate = false
             p.level = .floating
             p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+            p.contentView = hosting
             replyPanel = p
             return p
         }()
 
+        if panel.contentView !== hosting {
+            panel.contentView = hosting
+        }
         panel.alphaValue = 1.0
-        panel.contentView = hosting
         let origin = computeReplyOrigin(for: size, anchorTargetQuartzRect: anchorTargetQuartzRect)
         let panelFrame = NSRect(origin: origin, size: size)
         panel.setFrame(panelFrame, display: true)
@@ -2264,16 +2280,8 @@ public final class DesktopOverlayEngine: ObservableObject {
             bubbleFrame: panelFrame.insetBy(dx: inset, dy: inset),
             targetQuartzRect: anchorTargetQuartzRect
         )
-
-        if !isStreaming && !isError {
-            let expectedFlow = activeWingmanFlowID
-            replyAutoDismissTask = Task { @MainActor [weak self] in
-                try? await Task.sleep(for: .seconds(8.5))
-                guard !Task.isCancelled, let self else { return }
-                guard self.wingmanSessionActive, self.activeWingmanFlowID == expectedFlow else { return }
-                self.dismissOnScreenReply()
-            }
-        }
+        // Reply stays persistently visible until the user sends/speaks the next prompt,
+        // clicks dismiss, or closes Wingman (matching Sky-style persistent overlay UX).
     }
 
     public func dismissOnScreenReply() {
@@ -2284,6 +2292,7 @@ public final class DesktopOverlayEngine: ObservableObject {
             panel.orderOut(nil)
             panel.contentView = nil
         }
+        replyHostingController = nil
         isOnScreenReplyVisible = false
         currentOnScreenReplyText = ""
         currentReplyAnchorTargetRect = nil

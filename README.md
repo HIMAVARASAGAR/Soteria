@@ -4,9 +4,9 @@
 
 # S O T E R I A
 
-**Agentic coding, native macOS desktop control, and deterministic security — in one unified Rust + SwiftUI workspace.**
+**Agentic coding, native desktop control, and deterministic security — in one unified Rust + SwiftUI + Tauri workspace.**
 
-A provider-independent Rust core paired with a native macOS SwiftUI desktop app (`Soteria.app`), a floating desktop coworker (**Wingman**), and a fast Ratatui terminal interface — built with explicit execution boundaries.
+A provider-independent Rust core paired with a native macOS SwiftUI desktop app (`Soteria.app`), an in-progress Windows Tauri v2 desktop app (`windows/`), a floating desktop coworker (**Wingman**), and a fast Ratatui terminal interface — built with explicit execution boundaries.
 
 <br>
 
@@ -100,12 +100,12 @@ Multi-project sidebar with live `+added / -removed` git diff counters, quick wor
 
 **Wingman** is Soteria's standalone macOS desktop coworker. Press `^Space` (or click the cloud icon in the sidebar) to switch into a lightweight desktop overlay that stays completely separate from your coding chat history:
 
-- **Frosted Liquid-Glass HUD & Voice Mode** — A compact, translucent `"Control computer"` pill at top-center with a single-icon circular voice orb (`NSVisualEffectView` + native `Speech` / `AVAudioEngine` dictation).
-- **12 FPS Native Perception** — Streams the active desktop via `ScreenCaptureKit` with a live window inventory and Privacy Shield support.
-- **Instant `point_at` Reflex** — Ask *"where is the Export button?"* and Wingman glides its sleek bare pointer cursor straight to the control and replies in a floating on-screen bubble — no round-trip post-action screenshot delay.
-- **3-Tier Fuzzy macOS App Resolver** — `open_app` resolves targets across running apps (unminimizing and activating windows), installed `.app` bundles (`/Applications`, `/System/Applications`, `~/Applications`), and Spotlight (`mdfind`), returning honest errors with closest candidates when an app isn't installed.
-- **Hybrid AX + HID Control** — Combines macOS Accessibility actions with Quartz HID events so interactions work reliably across native Cocoa apps, Electron apps, WebViews, and browsers.
-- **Zero Ghost Panels** — Deterministic teardown cancels all timers, animations, and overlay `NSPanel` windows synchronously on exit.
+- **Smooth In-Place Streaming & Persistent Replies** — Streams token deltas directly into a reused `NSHostingController` on macOS (zero teardown flicker) and keeps replies persistently visible until you send/speak the next prompt, click dismiss (`×`), or close Wingman.
+- **Sky-Style Adaptive Placement** — Compact non-activating floating pill defaults to top-center (or anchors near the targeted control), supports drag-and-snap without stealing focus, and stays out of your active workspace.
+- **Hardened Always-On Voice & Side-Conversation Gating** — Continuous hands-free listening with adaptive noise-floor VAD, pre-roll buffering, Whisper ambient-hallucination filtering, and addressed-to-Wingman gating (`is_likely_addressed_to_wingman`) so casual room chatter does not interrupt an active task.
+- **OS-Native Intelligence & Diagnostics** — Includes `inspect_system_health` (CPU/RAM/pressure/disk/battery/crash reports), `list_installed_apps`, `focus_app`, `quit_app`, `read_os_context`, and guarded macOS-only `run_os_script` (`osascript`/Shortcuts) alongside direct visual-motor control and dynamic macOS/Windows prompt parity.
+- **12 FPS Native Perception & Unified Click Physics** — Streams via `ScreenCaptureKit` with window-ID-only exclusion and occlusion-aware redaction, paired with shared `ClickPhysics` timing and `DisplayCoordinateMapper` coordinates.
+- **Zero Ghost Panels & Animated Dock Tile** — Deterministic teardown cancels timers and overlay `NSPanel` windows synchronously; the macOS Dock tile smoothly animates the flat `</>` mark across lifecycle transitions.
 
 ---
 
@@ -115,7 +115,10 @@ Soteria's coding runtime (`crates/soteria-runtime`) is engineered for reliabilit
 
 - **Balanced `Bash` Output Truncation & Exit Codes** — Retains **1/3 head + 2/3 tail** per stream (preserving bottom compiler diagnostics and test failures), always appends `Exit code: <code>`, and adds a concise macOS Seatbelt sandbox hint on `EPERM` / `EROFS` failures so models don't loop blindly.
 - **`Edit` Uniqueness Guard & Nearest-Line Hints** — Refuses ambiguous edits when `replace_all: false` matches multiple locations (reporting exact matching line numbers) and provides compact nearest-line file snippets when a target block isn't found.
-- **Tool-Pair-Safe Context Compaction** — Compaction never splits an `Assistant` message containing `tool_calls` from its corresponding `Tool` results, carries forward prior `[Compacted ...]` summary anchors across re-compactions, and preserves richer user prompt excerpts.
+- **Shared Agent Foundation & Unified Prompt Architecture** — Centralizes instruction hierarchy, untrusted-data boundaries, execution discipline, completion semantics, and safety rules in `crates/soteria-core/src/agent_foundation.rs` (`compose_prompt` deduplication + compact lean-turn budget). All four Wingman operating modes (`Guide`, `DryRun`, `Drive`, `SecondCursor`) are reachable and memory/skill-aware.
+- **Strict Output Validation** — `ComparativeJudge` validates `<evidence>`/`<answer>` tags and integer bounds (`1..=trajectory_count`), `parse_ocr_word_id` rejects `"NONE"`/out-of-range OCR IDs instead of falling back to element `0`, and `AgentS3` parses structured reflection `Status:` fields (`PROGRESSING`/`STALLED`/`FAILED`/`BLOCKED`/`CONTRADICTED`/`COMPLETE`).
+- **Per-Thread Agent Edit Tracking** — Tracks agent-authored `+added / -removed` line diffs per thread in SQLite (`thread_agent_changes`) separately from raw repository `git diff` totals.
+- **Tool-Pair-Safe, Error-Preserving Compaction** — Compaction never splits an `Assistant` message containing `tool_calls` from its corresponding `Tool` results, carries forward prior `[Compacted ...]` summary anchors across re-compactions, and preserves first-line tool error snippets.
 - **Failure-#2 Loop Guard & Recoverable Policy Denials** — Steers models away from repeating failing tool calls on the second failure and returns structured, recoverable error payloads when policy denies an action.
 - **Structured Thought Normalization** — Unifies native Gemini thought parts, OpenAI/NIM `reasoning_content` deltas, and inline `<think>...</think>` blocks into timed `thought_start` / `thought_delta` / `thought_end` events.
 
@@ -137,12 +140,13 @@ The repository combines a **nine-crate Rust workspace** with a **native macOS Sw
 
 | Component | Responsibility |
 | :--- | :--- |
-| [`macos/SoteriaApp`](macos/SoteriaApp) | Native SwiftUI desktop workspace, collapsible response tree, Wingman HUD, `ScreenCaptureKit` stream, hybrid AX/HID executor, and embedded WebKit browser |
+| [`macos/SoteriaApp`](macos/SoteriaApp) | Native SwiftUI desktop workspace, collapsible response tree, Wingman HUD/Control Deck, animated Dock tile, `ScreenCaptureKit` stream, hybrid AX/HID executor, and embedded WebKit browser |
+| [`windows/`](windows) | Tauri v2 + React/TypeScript Windows desktop client (Named Pipes IPC, Wingman HUD, WASAPI/Whisper voice pipeline); `.msi`/`.exe` installers built via [`.github/workflows/windows-build.yml`](.github/workflows/windows-build.yml) |
 | [`soteria-cli`](crates/soteria-cli) | Native binary, local UDS daemon (`soteria daemon`), startup configuration, and workbench command dispatch |
 | [`soteria-tui`](crates/soteria-tui) | Ratatui terminal conversation interface, composer, themes, management views, and overlays |
 | [`soteria-runtime`](crates/soteria-runtime) | Coding sessions, standalone `WingmanFlowEngine`, hardened tool dispatch, compaction, loop guard, task DAGs, and MCP |
 | [`soteria-providers`](crates/soteria-providers) | Provider adapters (Anthropic, OpenAI-compatible, Gemini, local), model discovery, thought streaming, and capability resolution |
-| [`soteria-core`](crates/soteria-core) | Shared runtime events (`TimelineEntry`, thought/tool notifications), types, redaction, and interface contracts |
+| [`soteria-core`](crates/soteria-core) | Shared agent prompt foundation (`agent_foundation`), runtime events (`TimelineEntry`, thought/tool notifications), types, redaction, and interface contracts |
 | [`soteria-security`](crates/soteria-security) | Workspace trust, approval policy, Seatbelt sandbox configuration, and scope checks |
 | [`soteria-storage`](crates/soteria-storage) | SQLite-backed sessions, preferences, and local persistence |
 | [`soteria-workbench`](crates/soteria-workbench) | Deterministic security inspection, scanning, findings, evidence, and reporting |
@@ -222,7 +226,7 @@ shasum -a 256 -c SHA256SUMS
 ./bin/soteria --version
 ```
 
-> Verified on **macOS 27.2.1 arm64**. Earlier macOS versions, Intel Macs, Linux, and Windows are unverified. Release archives carry an ad hoc signature without Apple notarization, so Gatekeeper may prompt on first launch.
+> Verified on **macOS 27.2.1 arm64**. Windows support (`windows/` Tauri v2 + `windows_native.rs` + Named Pipes) includes a verified frontend build and GitHub Actions workflow ([`windows-build.yml`](.github/workflows/windows-build.yml)) for `.msi`/`.exe` installers; native Windows execution remains pending CI/hardware testing. Earlier macOS versions, Intel Macs, and Linux are unverified. Release archives carry an ad hoc signature without Apple notarization, so Gatekeeper may prompt on first launch.
 
 ### 3. Build the CLI / TUI from Source
 

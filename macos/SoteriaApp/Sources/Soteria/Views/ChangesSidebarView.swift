@@ -11,7 +11,7 @@ struct ChangesSidebarView: View {
     @State private var copiedDiff = false
 
     private var filteredFiles: [DiffFileItem] {
-        let all = state.workspaceDiff?.files ?? []
+        let all = state.displayedDiffReport?.files ?? []
         let query = filterText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !query.isEmpty else { return all }
         return all.filter { $0.path.lowercased().contains(query) }
@@ -29,7 +29,7 @@ struct ChangesSidebarView: View {
                         .font(.system(size: 13, weight: .semibold))
                         .foregroundStyle(SoteriaTheme.textPrimary)
 
-                    if let branch = state.workspaceDiff?.branch {
+                    if let branch = state.displayedDiffReport?.branch {
                         Text(branch)
                             .font(.system(size: 10.5, weight: .medium, design: .monospaced))
                             .foregroundStyle(SoteriaTheme.textSecondary)
@@ -69,8 +69,20 @@ struct ChangesSidebarView: View {
                     .frame(height: 1)
             }
 
-            // Codex-style scope toggle: Uncommitted vs Branch
+            // Scope toggle: Agent | Uncommitted | Branch
             HStack(spacing: 4) {
+                DiffScopePill(
+                    title: "Agent",
+                    active: state.diffScope == "agent",
+                    namespace: diffScopeNamespace
+                ) {
+                    guard state.diffScope != "agent" else { return }
+                    SoteriaHaptics.alignment()
+                    withAnimation(SoteriaMotion.resolve(SoteriaMotion.snappy, reduceMotion: reduceMotion)) {
+                        state.diffScope = "agent"
+                    }
+                    Task { await state.refreshWorkspaceDiff(scope: "agent") }
+                }
                 DiffScopePill(
                     title: "Uncommitted",
                     active: state.diffScope == "uncommitted",
@@ -102,9 +114,9 @@ struct ChangesSidebarView: View {
             .padding(.top, 12)
             .padding(.bottom, 12)
 
-            // Project Summary card (+lines added / -lines removed / files changed)
-            if let diff = state.workspaceDiff {
-                if !diff.isGit {
+            // Summary card (+lines added / -lines removed / files changed)
+            if let diff = state.displayedDiffReport {
+                if state.diffScope != "agent" && !diff.isGit {
                     VStack(alignment: .leading, spacing: 6) {
                         Text("Not a Git repository")
                             .font(.system(size: 13, weight: .medium))
@@ -201,10 +213,10 @@ struct ChangesSidebarView: View {
 
                     if diff.files.isEmpty {
                         VStack(spacing: 6) {
-                            Image(systemName: "checkmark.circle")
+                            Image(systemName: state.diffScope == "agent" ? "sparkles" : "checkmark.circle")
                                 .font(.system(size: 20))
-                                .foregroundStyle(SoteriaTheme.success)
-                            Text("Working tree is clean")
+                                .foregroundStyle(state.diffScope == "agent" ? SoteriaTheme.textTertiary : SoteriaTheme.success)
+                            Text(state.diffScope == "agent" ? "No agent edits in this thread yet" : "Working tree is clean")
                                 .font(.system(size: 13, weight: .medium))
                                 .foregroundStyle(SoteriaTheme.textSecondary)
                         }
@@ -215,7 +227,7 @@ struct ChangesSidebarView: View {
                             VStack(spacing: 8) {
                                 ForEach(filteredFiles) { file in
                                     DiffFileCard(
-                                        root: state.workspaceDiff?.root ?? "",
+                                        root: diff.root,
                                         file: file,
                                         isExpanded: expandedFiles.contains(file.path)
                                     ) {
@@ -232,7 +244,7 @@ struct ChangesSidebarView: View {
                             .padding(.horizontal, 12)
                             .padding(.bottom, 14)
                         }
-                        .onChange(of: state.workspaceDiff?.files.first?.path) { _, firstPath in
+                        .onChange(of: state.displayedDiffReport?.files.first?.path) { _, firstPath in
                             if expandedFiles.isEmpty, let firstPath {
                                 expandedFiles.insert(firstPath)
                             }

@@ -31,6 +31,7 @@ use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
+#[cfg(unix)]
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{Mutex, mpsc, oneshot, watch};
 
@@ -483,6 +484,20 @@ async fn handle_request(
         "workspace.list" => {
             let _ = state.storage.purge_wingman_ephemeral_session();
             let limit = req.params["limit"].as_u64().unwrap_or(100) as usize;
+            let agent_summaries = state
+                .storage
+                .all_thread_agent_diff_summaries()
+                .unwrap_or_default();
+            let attach_agent_stats = |rec: &soteria_storage::SessionRecord| {
+                let mut val = serde_json::to_value(rec).unwrap_or(Value::Null);
+                let ag = agent_summaries.get(&rec.id).cloned().unwrap_or_default();
+                if let Some(obj) = val.as_object_mut() {
+                    obj.insert("agentAdded".into(), json!(ag.added));
+                    obj.insert("agentRemoved".into(), json!(ag.removed));
+                    obj.insert("agentFiles".into(), json!(ag.changed_files));
+                }
+                val
+            };
             let projects = match state.storage.list_project_groups(limit) {
                 Ok(groups) => groups
                     .into_iter()
@@ -490,6 +505,21 @@ async fn handle_request(
                         let root_path = Path::new(&g.root);
                         let branch = git_branch_for(root_path);
                         let diff_summary = compute_workspace_summary(root_path);
+                        let mut agent_added = 0usize;
+                        let mut agent_removed = 0usize;
+                        let mut agent_files = 0usize;
+                        let sessions_json: Vec<Value> = g
+                            .sessions
+                            .iter()
+                            .map(|s| {
+                                if let Some(ag) = agent_summaries.get(&s.id) {
+                                    agent_added += ag.added;
+                                    agent_removed += ag.removed;
+                                    agent_files += ag.changed_files;
+                                }
+                                attach_agent_stats(s)
+                            })
+                            .collect();
                         json!({
                             "root": g.root,
                             "name": g.name,
@@ -497,14 +527,17 @@ async fn handle_request(
                             "diff_added": diff_summary.added,
                             "diff_removed": diff_summary.removed,
                             "diff_files": diff_summary.changed_files,
-                            "sessions": g.sessions,
+                            "agent_added": agent_added,
+                            "agent_removed": agent_removed,
+                            "agent_files": agent_files,
+                            "sessions": sessions_json,
                         })
                     })
                     .collect::<Vec<_>>(),
                 Err(e) => return RpcResponse::err(id, ERR_INTERNAL, e.to_string()),
             };
             let chats = match state.storage.list_standalone_sessions(limit) {
-                Ok(c) => c,
+                Ok(c) => c.iter().map(attach_agent_stats).collect::<Vec<_>>(),
                 Err(e) => return RpcResponse::err(id, ERR_INTERNAL, e.to_string()),
             };
             RpcResponse::ok(id, json!({ "projects": projects, "chats": chats }))
@@ -1442,6 +1475,33 @@ async fn handle_request(
                 )
             }
         }
+        "wingman.stt_status" => {
+            let local_endpoint = req.params["local_endpoint"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let status =
+                soteria_runtime::wingman::probe_wingman_stt_status(&state.storage, local_endpoint)
+                    .await;
+            RpcResponse::ok(id, serde_json::to_value(status).unwrap_or_default())
+        }
+        "wingman.transcribe" => {
+            let transcribe_req: soteria_runtime::wingman::WingmanTranscribeRequest =
+                match serde_json::from_value(req.params.clone()) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        return RpcResponse::err(
+                            id,
+                            ERR_INVALID_PARAMS,
+                            format!("Invalid wingman.transcribe params: {e}"),
+                        );
+                    }
+                };
+            let result =
+                soteria_runtime::wingman::transcribe_wingman_audio(&state.storage, transcribe_req)
+                    .await;
+            RpcResponse::ok(id, serde_json::to_value(result).unwrap_or_default())
+        }
         "run.submit_turn" => {
             let Some(sid) = req.params["session_id"].as_str() else {
                 return RpcResponse::err(id, ERR_INVALID_PARAMS, "Missing session_id");
@@ -2227,7 +2287,66 @@ async fn handle_request(
             let _ = state.shutdown_tx.send(true);
             RpcResponse::ok(id, json!({ "ok": true }))
         }
+        "thread.agent_diff" => {
+            let sid = req.params["session_id"]
+                .as_str()
+                .or_else(|| req.params["thread_id"].as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let Some(sid) = sid else {
+                return RpcResponse::err(id, ERR_INVALID_PARAMS, "Missing session_id or thread_id");
+            };
+            let max_lines = req.params["max_lines"].as_u64().unwrap_or(3000).min(8000) as usize;
+            let ws_root = state
+                .storage
+                .session(sid)
+                .ok()
+                .flatten()
+                .and_then(|s| s.workspace_root.map(PathBuf::from));
+            let changes = match state.storage.list_thread_agent_changes(sid) {
+                Ok(c) => c,
+                Err(e) => return RpcResponse::err(id, ERR_INTERNAL, e.to_string()),
+            };
+            let report = diff::compute_thread_agent_diff(&changes, ws_root.as_deref(), max_lines);
+            RpcResponse::ok(id, serde_json::to_value(report).unwrap_or(Value::Null))
+        }
         "workspace.diff" => {
+            let scope = DiffScope::parse(req.params["scope"].as_str());
+            let max_lines = req.params["max_lines"].as_u64().unwrap_or(3000).min(8000) as usize;
+            if scope == DiffScope::Agent {
+                let sid = req.params["session_id"]
+                    .as_str()
+                    .or_else(|| req.params["thread_id"].as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let Some(sid) = sid else {
+                    return RpcResponse::err(
+                        id,
+                        ERR_INVALID_PARAMS,
+                        "Missing session_id for agent diff scope",
+                    );
+                };
+                let ws_root = req.params["workspace_root"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(PathBuf::from)
+                    .or_else(|| {
+                        state
+                            .storage
+                            .session(sid)
+                            .ok()
+                            .flatten()
+                            .and_then(|s| s.workspace_root.map(PathBuf::from))
+                    });
+                let changes = match state.storage.list_thread_agent_changes(sid) {
+                    Ok(c) => c,
+                    Err(e) => return RpcResponse::err(id, ERR_INTERNAL, e.to_string()),
+                };
+                let report =
+                    diff::compute_thread_agent_diff(&changes, ws_root.as_deref(), max_lines);
+                return RpcResponse::ok(id, serde_json::to_value(report).unwrap_or(Value::Null));
+            }
             let ws_root = req.params["workspace_root"]
                 .as_str()
                 .map(str::trim)
@@ -2246,8 +2365,6 @@ async fn handle_request(
                     "Missing workspace_root or project session_id",
                 );
             };
-            let scope = DiffScope::parse(req.params["scope"].as_str());
-            let max_lines = req.params["max_lines"].as_u64().unwrap_or(3000).min(8000) as usize;
             let report = compute_workspace_diff(&root, scope, max_lines);
             RpcResponse::ok(id, serde_json::to_value(report).unwrap_or(Value::Null))
         }
@@ -3067,14 +3184,12 @@ fn map_runtime_event(ev: &RuntimeEvent) -> RpcNotification {
     }
 }
 
-async fn serve_connection(
-    stream: UnixStream,
-    state: Arc<DaemonState>,
-    enforce_team_id: bool,
-) -> Result<()> {
-    verify_peer_connection(&stream, enforce_team_id)?;
+async fn serve_stream<S>(stream: S, state: Arc<DaemonState>) -> Result<()>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
     let conn_id = state.next_conn_id.fetch_add(1, Ordering::Relaxed);
-    let (mut reader, mut writer) = stream.into_split();
+    let (mut reader, mut writer) = tokio::io::split(stream);
     let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Value>();
     let pending_host_calls: PendingHostCalls = Arc::new(Mutex::new(HashMap::new()));
 
@@ -3142,75 +3257,138 @@ async fn serve_connection(
     Ok(())
 }
 
+#[cfg(unix)]
+async fn serve_connection(
+    stream: UnixStream,
+    state: Arc<DaemonState>,
+    enforce_team_id: bool,
+) -> Result<()> {
+    verify_peer_connection(&stream, enforce_team_id)?;
+    serve_stream(stream, state).await
+}
+
 pub async fn run_daemon(args: DaemonArgs, fallback_config_dir: Option<PathBuf>) -> Result<()> {
     let config_dir = args
         .config_dir
         .or(fallback_config_dir)
         .unwrap_or_else(resolve_config_dir);
-    let sock_path = args
-        .socket
-        .unwrap_or_else(|| config_dir.join("run").join("soteria.sock"));
-    let sock_dir = sock_path
-        .parent()
-        .context("socket path must have a parent directory")?;
-    ensure_secure_socket_dir(sock_dir)?;
-    anyhow::ensure!(
-        sock_path.as_os_str().len() < 100,
-        "Socket path `{}` exceeds macOS 104-byte Unix socket limit; pass a shorter --socket path.",
-        sock_path.display()
-    );
 
-    if sock_path.exists() {
-        let _ = std::fs::remove_file(&sock_path);
-    }
-
-    let storage = StorageDb::open_in_dir(&config_dir)
-        .with_context(|| format!("open storage DB in {}", config_dir.display()))?;
-    let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
-    let state = Arc::new(DaemonState::new(storage, shutdown_tx));
-    tokio::spawn(async {
-        let _ = soteria_providers::ensure_models_dev_cache_fresh(false).await;
-    });
-
-    let listener = UnixListener::bind(&sock_path)
-        .with_context(|| format!("bind UDS listener at {}", sock_path.display()))?;
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&sock_path, std::fs::Permissions::from_mode(0o600));
-    }
+        let sock_path = args
+            .socket
+            .unwrap_or_else(|| config_dir.join("run").join("soteria.sock"));
+        let sock_dir = sock_path
+            .parent()
+            .context("socket path must have a parent directory")?;
+        ensure_secure_socket_dir(sock_dir)?;
+        anyhow::ensure!(
+            sock_path.as_os_str().len() < 100,
+            "Socket path `{}` exceeds macOS 104-byte Unix socket limit; pass a shorter --socket path.",
+            sock_path.display()
+        );
 
-    tracing::info!("soteria-daemon listening on {}", sock_path.display());
+        if sock_path.exists() {
+            let _ = std::fs::remove_file(&sock_path);
+        }
 
-    loop {
-        tokio::select! {
-            _ = shutdown_rx.changed() => {
-                if *shutdown_rx.borrow() {
-                    break;
-                }
-            }
-            accepted = listener.accept() => {
-                match accepted {
-                    Ok((stream, _)) => {
-                        let st = Arc::clone(&state);
-                        let enforce = args.enforce_team_id;
-                        tokio::spawn(async move {
-                            if let Err(err) = serve_connection(stream, st, enforce).await {
-                                tracing::debug!("UDS client disconnected: {err:#}");
-                            }
-                        });
-                    }
-                    Err(err) => {
-                        tracing::warn!("accept failed: {err}");
+        let storage = StorageDb::open_in_dir(&config_dir)
+            .with_context(|| format!("open storage DB in {}", config_dir.display()))?;
+        let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+        let state = Arc::new(DaemonState::new(storage, shutdown_tx));
+        tokio::spawn(async {
+            let _ = soteria_providers::ensure_models_dev_cache_fresh(false).await;
+        });
+
+        let listener = UnixListener::bind(&sock_path)
+            .with_context(|| format!("bind UDS listener at {}", sock_path.display()))?;
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&sock_path, std::fs::Permissions::from_mode(0o600));
+        }
+
+        tracing::info!("soteria-daemon listening on {}", sock_path.display());
+
+        loop {
+            tokio::select! {
+                _ = shutdown_rx.changed() => {
+                    if *shutdown_rx.borrow() {
                         break;
+                    }
+                }
+                accepted = listener.accept() => {
+                    match accepted {
+                        Ok((stream, _)) => {
+                            let st = Arc::clone(&state);
+                            let enforce = args.enforce_team_id;
+                            tokio::spawn(async move {
+                                if let Err(err) = serve_connection(stream, st, enforce).await {
+                                    tracing::debug!("UDS client disconnected: {err:#}");
+                                }
+                            });
+                        }
+                        Err(err) => {
+                            tracing::warn!("accept failed: {err}");
+                            break;
+                        }
                     }
                 }
             }
         }
+        let _ = std::fs::remove_file(&sock_path);
+        Ok(())
     }
 
-    let _ = std::fs::remove_file(&sock_path);
-    Ok(())
+    #[cfg(windows)]
+    {
+        use tokio::net::windows::named_pipe::ServerOptions;
+        let pipe_name = args
+            .socket
+            .map(|p| p.display().to_string())
+            .filter(|s| s.starts_with(r"\\.\pipe\"))
+            .unwrap_or_else(ipc::default_windows_pipe_name);
+        ensure_secure_socket_dir(&config_dir.join("run"))?;
+
+        let storage = StorageDb::open_in_dir(&config_dir)
+            .with_context(|| format!("open storage DB in {}", config_dir.display()))?;
+        let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+        let state = Arc::new(DaemonState::new(storage, shutdown_tx));
+        tokio::spawn(async {
+            let _ = soteria_providers::ensure_models_dev_cache_fresh(false).await;
+        });
+
+        let mut server = ServerOptions::new()
+            .first_pipe_instance(true)
+            .reject_remote_clients(true)
+            .create(&pipe_name)
+            .with_context(|| format!("create named pipe {pipe_name}"))?;
+        tracing::info!("soteria-daemon listening on {pipe_name}");
+
+        loop {
+            tokio::select! {
+                _ = shutdown_rx.changed() => {
+                    if *shutdown_rx.borrow() {
+                        break;
+                    }
+                }
+                connected = server.connect() => {
+                    connected.with_context(|| format!("accept named pipe client on {pipe_name}"))?;
+                    let client = server;
+                    server = ServerOptions::new()
+                        .reject_remote_clients(true)
+                        .create(&pipe_name)
+                        .with_context(|| format!("recreate named pipe {pipe_name}"))?;
+                    let st = Arc::clone(&state);
+                    tokio::spawn(async move {
+                        if let Err(err) = serve_stream(client, st).await {
+                            tracing::debug!("Named pipe client disconnected: {err:#}");
+                        }
+                    });
+                }
+            }
+        }
+        return Ok(());
+    }
 }
 
 #[cfg(test)]

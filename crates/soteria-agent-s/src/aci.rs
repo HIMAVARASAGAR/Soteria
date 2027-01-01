@@ -725,6 +725,31 @@ fn parse_ocr(output: std::process::Output) -> Result<(String, Vec<OcrElement>), 
     Ok((table, elements))
 }
 
+/// Parses an OCR word ID strictly from `PHRASE_TO_WORD_COORDS_PROMPT` output,
+/// rejecting `NONE`, non-numeric responses, and out-of-range indices.
+pub fn parse_ocr_word_id(resp: &str, phrase: &str, element_count: usize) -> Result<usize, String> {
+    let trimmed = resp.trim();
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("none")
+        || trimmed.to_ascii_uppercase().starts_with("NONE")
+    {
+        return Err(format!(
+            "No reliable OCR word match found for phrase: {phrase}"
+        ));
+    }
+    let word_id = DIGIT_RE
+        .find_iter(trimmed)
+        .filter_map(|m| m.as_str().parse::<usize>().ok())
+        .last()
+        .ok_or_else(|| format!("Model returned no valid OCR word ID for phrase: {phrase}"))?;
+    if word_id >= element_count {
+        return Err(format!(
+            "OCR word_id {word_id} out of range ({element_count} elements)"
+        ));
+    }
+    Ok(word_id)
+}
+
 pub async fn ground_text_span_coords(
     gen_provider: &dyn ProviderAdapter,
     gen_model: &str,
@@ -767,11 +792,7 @@ pub async fn ground_text_span_coords(
     .await
     .map_err(|e| format!("Text span grounding failed: {e}"))?;
 
-    let word_id = DIGIT_RE
-        .find_iter(&resp)
-        .filter_map(|m| m.as_str().parse::<usize>().ok())
-        .last()
-        .unwrap_or(0);
+    let word_id = parse_ocr_word_id(&resp, phrase, elements.len())?;
     let elem = elements.get(word_id).ok_or_else(|| {
         format!(
             "OCR word_id {word_id} out of range ({} elements)",
@@ -1654,5 +1675,16 @@ agent.read_page(max_chars=1200)
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn ocr_word_id_parser_rejects_none_malformed_and_out_of_range() {
+        assert_eq!(parse_ocr_word_id("4", "Submit", 10).unwrap(), 4);
+        assert_eq!(parse_ocr_word_id("word id: 2", "Save", 5).unwrap(), 2);
+        assert!(parse_ocr_word_id("NONE", "Missing", 10).is_err());
+        assert!(parse_ocr_word_id("none - not visible", "Missing", 10).is_err());
+        assert!(parse_ocr_word_id("", "Empty", 10).is_err());
+        assert!(parse_ocr_word_id("no match", "Bad", 10).is_err());
+        assert!(parse_ocr_word_id("12", "OOB", 5).is_err());
     }
 }

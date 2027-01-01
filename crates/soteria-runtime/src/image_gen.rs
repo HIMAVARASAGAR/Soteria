@@ -1759,7 +1759,7 @@ pub fn format_image_gen_prompt_hint_with_device(
     device_summary: &str,
 ) -> String {
     let base = format!(
-        "- For image generation, call `generate_image`. Host device: {device_summary}. Choose `size`/`ratio` to match the request and choose `steps` dynamically for the model/RAM (Settings values are fallbacks). Reply with `![Generated image](<path>)`, no raw base64."
+        "- For image generation, call `generate_image`. Host device: {device_summary}. Choose `size`/`ratio` to match the request and choose `steps` dynamically for the model/RAM (Settings values are fallbacks). Verify the returned file path succeeded before replying with `![Generated image](<path>)`, no raw base64."
     );
 
     // Collect ready on-disk local models that aren't already represented by a configured LocalMlx backend.
@@ -1843,6 +1843,8 @@ pub fn format_image_gen_prompt_hint_with_device(
 
     let selection_rule = if snap.backends.is_empty() {
         "No default backend saved; pass a ready local model ID via `backend` or `model`."
+    } else if snap.active_backend_id.is_some() {
+        "If asked to switch models or try local, pick or list only the entries above — never ask the user to name generic external image models. Ready local models run via `backend` or `model` even if unsaved. Use the configured default backend when the user does not ask to choose; otherwise ask briefly which configured backend to use, then call `generate_image`."
     } else {
         "If asked to switch models or try local, pick or list only the entries above — never ask the user to name generic external image models. Ready local models run via `backend` or `model` even if unsaved. Otherwise ask briefly which configured backend to use, then call `generate_image`."
     };

@@ -68,9 +68,21 @@ impl<'a> Entry<'a> {
 
     fn excerpt(&self) -> Option<String> {
         match self {
-            Self::Result { name, failed, .. } => {
-                let status = if *failed { "error" } else { "ok" };
-                Some(format!("- Tool `{name}` ({status})"))
+            Self::Result { name, text, failed } => {
+                if *failed {
+                    let snippet = text
+                        .lines()
+                        .map(str::trim)
+                        .find(|l| !l.is_empty())
+                        .unwrap_or("unknown error");
+                    let end = snippet
+                        .char_indices()
+                        .nth(140)
+                        .map_or(snippet.len(), |(n, _)| n);
+                    Some(format!("- Tool `{name}` (error): {}", &snippet[..end]))
+                } else {
+                    Some(format!("- Tool `{name}` (ok)"))
+                }
             }
             Self::Note { role, text } => {
                 if *role == "user" {
@@ -89,10 +101,10 @@ impl<'a> Entry<'a> {
                         .map_or(collapsed.len(), |(n, _)| n);
                     Some(format!("- User: {}", &collapsed[..end]))
                 } else {
-                    let first = text.lines().next().filter(|l| !l.is_empty())?;
+                    let first = text.lines().find(|l| !l.trim().is_empty())?.trim();
                     let end = first
                         .char_indices()
-                        .nth(120)
+                        .nth(160)
                         .map_or(first.len(), |(n, _)| n);
                     Some(format!("- Assistant: {}", &first[..end]))
                 }
@@ -335,6 +347,37 @@ mod regression {
         assert!(
             content.contains("First task: inspect Cargo.toml and check edition"),
             "prior summary line was lost on re-compaction: {content}"
+        );
+    }
+
+    #[test]
+    fn compaction_preserves_tool_error_snippets() {
+        let mut msgs = vec![
+            User {
+                content: "Run cargo test".into(),
+            },
+            Tool {
+                tool_call_id: "tc_err".into(),
+                name: "Bash".into(),
+                content: "error[E0308]: mismatched types in src/main.rs:42\nmore details".into(),
+                is_error: true,
+            },
+            Assistant {
+                content: Some("Fixing type mismatch".into()),
+                tool_calls: vec![],
+            },
+            User {
+                content: "Proceed".into(),
+            },
+        ];
+        compact_conversation_history("s-err", &mut msgs, 1, None).unwrap();
+        let System { content } = &msgs[0] else {
+            panic!("expected compacted system anchor");
+        };
+        assert!(
+            content
+                .contains("Tool `Bash` (error): error[E0308]: mismatched types in src/main.rs:42"),
+            "failed tool excerpt lost error snippet: {content}"
         );
     }
 }

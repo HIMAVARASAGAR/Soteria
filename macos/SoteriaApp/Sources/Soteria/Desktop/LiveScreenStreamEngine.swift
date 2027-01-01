@@ -237,12 +237,8 @@ public final class LiveScreenStreamEngine: NSObject, ObservableObject {
         "1password",
         "bitwarden",
         "passkey",
-        "private key",
-        "secret key",
         "recovery phrase",
-        "seed phrase",
-        "api key",
-        "keychain"
+        "seed phrase"
     ]
 
     private nonisolated static let interactiveAXRoles: Set<String> = [
@@ -411,6 +407,42 @@ public final class LiveScreenStreamEngine: NSObject, ObservableObject {
     /// Snapshots visible macOS windows in Quartz coordinates, excluding ONLY registered Wingman
     /// overlay window IDs (never the entire `Soteria.app` process/PID) so Soteria's main coding
     /// window stays 100% visible, inspectable, and controllable.
+    /// Subtracts opaque windows sitting in front of `target` (in front-to-back Z-order)
+    /// so hidden or partially covered sensitive windows NEVER paint dark redaction boxes
+    /// over visible foreground apps.
+    public nonisolated static func visibleUncoveredRects(
+        target: CGRect,
+        occluders: [CGRect]
+    ) -> [CGRect] {
+        var remaining = [target]
+        for occ in occluders {
+            if remaining.isEmpty { break }
+            var next: [CGRect] = []
+            for r in remaining {
+                let hit = r.intersection(occ)
+                if hit.isNull || hit.width <= 0.5 || hit.height <= 0.5 {
+                    next.append(r)
+                    continue
+                }
+                // Split `r` around `hit` into up to 4 non-overlapping uncovered strips.
+                if hit.minY > r.minY {
+                    next.append(CGRect(x: r.minX, y: r.minY, width: r.width, height: hit.minY - r.minY))
+                }
+                if hit.maxY < r.maxY {
+                    next.append(CGRect(x: r.minX, y: hit.maxY, width: r.width, height: r.maxY - hit.maxY))
+                }
+                if hit.minX > r.minX {
+                    next.append(CGRect(x: r.minX, y: hit.minY, width: hit.minX - r.minX, height: hit.height))
+                }
+                if hit.maxX < r.maxX {
+                    next.append(CGRect(x: hit.maxX, y: hit.minY, width: r.maxX - hit.maxX, height: hit.height))
+                }
+            }
+            remaining = next.filter { $0.width > 4 && $0.height > 4 }
+        }
+        return remaining
+    }
+
     public nonisolated static func snapshotVisibleWindows(
         includeAXControls: Bool = false,
         excludedOverlayWindowIDs: Set<CGWindowID> = WingmanOverlayWindowRegistry.shared.excludedWindowIDs(),
@@ -427,6 +459,7 @@ public final class LiveScreenStreamEngine: NSObject, ObservableObject {
 
         var snapshots: [VisibleWindowSnapshot] = []
         var sensitiveRects: [CGRect] = []
+        var frontOpaqueRects: [CGRect] = []
         var seenApps: [String] = []
 
         for entry in rawList {
@@ -460,7 +493,13 @@ public final class LiveScreenStreamEngine: NSObject, ObservableObject {
             let bundleID = NSRunningApplication(processIdentifier: pid)?.bundleIdentifier
             let sensitive = isSensitiveWindow(ownerName: owner, bundleID: bundleID, windowTitle: rawTitle)
             if sensitive {
-                sensitiveRects.append(rect)
+                // Only mask portions of sensitive windows that are actually visible (not occluded
+                // behind opaque foreground windows earlier in CGWindowList's front-to-back order).
+                let visibleParts = visibleUncoveredRects(target: rect, occluders: frontOpaqueRects)
+                sensitiveRects.append(contentsOf: visibleParts)
+            }
+            if layer == 0 && alpha >= 0.95 {
+                frontOpaqueRects.append(rect)
             }
             if !seenApps.contains(owner) {
                 seenApps.append(owner)

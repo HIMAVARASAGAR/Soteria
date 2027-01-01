@@ -12,6 +12,62 @@ public enum WingmanTaskPhase: String, Equatable {
     case waitingInput = "waiting_input"
 }
 
+public enum WingmanTranscriptRole: String, Codable, Sendable {
+    case user
+    case assistant
+    case action
+    case error
+}
+
+public struct WingmanTranscriptEntry: Identifiable, Codable, Equatable, Sendable {
+    public let id: String
+    public let role: WingmanTranscriptRole
+    public let text: String
+    public let targetApp: String?
+    public let latencyMs: Int?
+    public let engine: String?
+    public let errorKind: String?
+    public let timestamp: Date
+    public let canRetry: Bool
+
+    public var isError: Bool { role == .error }
+
+    public init(
+        id: String = UUID().uuidString,
+        role: WingmanTranscriptRole,
+        text: String,
+        targetApp: String? = nil,
+        latencyMs: Int? = nil,
+        engine: String? = nil,
+        errorKind: String? = nil,
+        timestamp: Date = Date(),
+        canRetry: Bool = false
+    ) {
+        self.id = id
+        self.role = role
+        self.text = text
+        self.targetApp = targetApp
+        self.latencyMs = latencyMs
+        self.engine = engine
+        self.errorKind = errorKind
+        self.timestamp = timestamp
+        self.canRetry = canRetry
+    }
+}
+
+public struct WingmanSTTStatus: Equatable, Sendable {
+    public var appleEnhanced: Bool = true
+    public var appleOnDevice: Bool = true
+    public var cloudWhisperReady: Bool = false
+    public var cloudProvider: String? = nil
+    public var cloudDefaultModel: String? = nil
+    public var localWhisperReady: Bool = false
+    public var localWhisperBackend: String? = nil
+    public var localWhisperHint: String? = nil
+
+    public init() {}
+}
+
 public struct SessionItem: Identifiable, Hashable {
     public let id: String
     public let cwd: String
@@ -20,6 +76,33 @@ public struct SessionItem: Identifiable, Hashable {
     public let model: String?
     public let provider: String?
     public let updatedAt: String
+    public let agentAdded: Int
+    public let agentRemoved: Int
+    public let agentFiles: Int
+
+    public init(
+        id: String,
+        cwd: String,
+        workspaceRoot: String?,
+        title: String,
+        model: String?,
+        provider: String?,
+        updatedAt: String,
+        agentAdded: Int = 0,
+        agentRemoved: Int = 0,
+        agentFiles: Int = 0
+    ) {
+        self.id = id
+        self.cwd = cwd
+        self.workspaceRoot = workspaceRoot
+        self.title = title
+        self.model = model
+        self.provider = provider
+        self.updatedAt = updatedAt
+        self.agentAdded = agentAdded
+        self.agentRemoved = agentRemoved
+        self.agentFiles = agentFiles
+    }
 
     public var isStandalone: Bool {
         workspaceRoot == nil || workspaceRoot?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == true
@@ -71,7 +154,34 @@ public struct ProjectFolder: Identifiable, Hashable {
     public let diffAdded: Int
     public let diffRemoved: Int
     public let diffFiles: Int
+    public let agentAdded: Int
+    public let agentRemoved: Int
+    public let agentFiles: Int
     public let sessions: [SessionItem]
+
+    public init(
+        root: String,
+        name: String,
+        branch: String?,
+        diffAdded: Int,
+        diffRemoved: Int,
+        diffFiles: Int,
+        agentAdded: Int = 0,
+        agentRemoved: Int = 0,
+        agentFiles: Int = 0,
+        sessions: [SessionItem]
+    ) {
+        self.root = root
+        self.name = name
+        self.branch = branch
+        self.diffAdded = diffAdded
+        self.diffRemoved = diffRemoved
+        self.diffFiles = diffFiles
+        self.agentAdded = agentAdded
+        self.agentRemoved = agentRemoved
+        self.agentFiles = agentFiles
+        self.sessions = sessions
+    }
 }
 
 public struct SlashCommandItem: Identifiable, Hashable {
@@ -1496,7 +1606,34 @@ public final class AppState: ObservableObject {
     }
 
     @Published public var workspaceDiff: WorkspaceDiffReport?
+    @Published public var agentDiff: WorkspaceDiffReport?
     @Published public var diffScope: String = "uncommitted"
+
+    public static func shouldShowDiffBadge(added: Int, removed: Int) -> Bool {
+        added > 0 || removed > 0
+    }
+
+    public static func preferredDiffScope(hasAgentChanges: Bool) -> String {
+        hasAgentChanges ? "agent" : "uncommitted"
+    }
+
+    public var activeThreadAgentAdded: Int {
+        if let agentDiff { return agentDiff.totalAdded }
+        return activeSession?.agentAdded ?? 0
+    }
+
+    public var activeThreadAgentRemoved: Int {
+        if let agentDiff { return agentDiff.totalRemoved }
+        return activeSession?.agentRemoved ?? 0
+    }
+
+    public var hasActiveThreadAgentChanges: Bool {
+        Self.shouldShowDiffBadge(added: activeThreadAgentAdded, removed: activeThreadAgentRemoved)
+    }
+
+    public var displayedDiffReport: WorkspaceDiffReport? {
+        diffScope == "agent" ? agentDiff : workspaceDiff
+    }
     @Published public var isLoadingDiff: Bool = false
 
     @Published public var runningApps: [RunningWindowApp] = []
@@ -1555,6 +1692,7 @@ public final class AppState: ObservableObject {
         }
         isDictating = false
         dictationAudioLevel = 0
+        wingmanPartialTranscript = ""
         if wingmanTaskPhase == .listening {
             wingmanTaskPhase = .idle
             wingmanStatusLine = "Ready"
@@ -1591,6 +1729,128 @@ public final class AppState: ObservableObject {
             overlay.enableControlSpaceShortcut = wingmanShortcutEnabled
         }
     }
+    @Published public var wingmanInputMode: WingmanInputMode {
+        didSet {
+            defaults.set(wingmanInputMode.rawValue, forKey: "soteria.wingmanInputMode")
+            voice.inputMode = wingmanInputMode
+        }
+    }
+    @Published public var wingmanSTTEngine: WingmanSTTEngine {
+        didSet {
+            defaults.set(wingmanSTTEngine.rawValue, forKey: "soteria.wingmanSTTEngine")
+            voice.sttEngine = wingmanSTTEngine
+            wingmanSTTEngineLabel = wingmanSTTEngine.shortLabel
+        }
+    }
+    @Published public var wingmanSelectedMicID: String? {
+        didSet {
+            if let id = wingmanSelectedMicID, !id.isEmpty {
+                defaults.set(id, forKey: "soteria.wingmanSelectedMicID")
+            } else {
+                defaults.removeObject(forKey: "soteria.wingmanSelectedMicID")
+            }
+        }
+    }
+    @Published public var wingmanEndpointSilenceSeconds: TimeInterval {
+        didSet {
+            let clamped = VoiceDictationManager.clampEndpointSilence(wingmanEndpointSilenceSeconds)
+            if clamped != wingmanEndpointSilenceSeconds {
+                wingmanEndpointSilenceSeconds = clamped
+                return
+            }
+            defaults.set(clamped, forKey: "soteria.wingmanEndpointSilenceSeconds")
+            voice.setEndpointSilenceSeconds(clamped)
+        }
+    }
+    @Published public var wingmanVADSensitivity: Float {
+        didSet {
+            let clamped = min(max(wingmanVADSensitivity, 0.0), 1.0)
+            if clamped != wingmanVADSensitivity {
+                wingmanVADSensitivity = clamped
+                return
+            }
+            defaults.set(clamped, forKey: "soteria.wingmanVADSensitivity")
+            voice.vadSensitivity = clamped
+        }
+    }
+    @Published public var wingmanCustomVocabulary: String {
+        didSet {
+            defaults.set(wingmanCustomVocabulary, forKey: "soteria.wingmanCustomVocabulary")
+            syncWingmanVoiceVocabulary()
+        }
+    }
+    @Published public var wingmanTTSEnabled: Bool {
+        didSet {
+            defaults.set(wingmanTTSEnabled, forKey: "soteria.wingmanTTSEnabled")
+            speech.setMuted(!wingmanTTSEnabled)
+            if !wingmanTTSEnabled {
+                speech.stopSpeaking()
+            }
+        }
+    }
+    @Published public var wingmanTTSVoiceID: String? {
+        didSet {
+            if let id = wingmanTTSVoiceID, !id.isEmpty {
+                defaults.set(id, forKey: "soteria.wingmanTTSVoiceID")
+            } else {
+                defaults.removeObject(forKey: "soteria.wingmanTTSVoiceID")
+            }
+            speech.selectedVoiceIdentifier = wingmanTTSVoiceID
+        }
+    }
+    @Published public var wingmanTTSSpeechRate: Float {
+        didSet {
+            let clamped = min(max(wingmanTTSSpeechRate, AVSpeechUtteranceMinimumSpeechRate), AVSpeechUtteranceMaximumSpeechRate)
+            if clamped != wingmanTTSSpeechRate {
+                wingmanTTSSpeechRate = clamped
+                return
+            }
+            defaults.set(clamped, forKey: "soteria.wingmanTTSSpeechRate")
+            speech.speechRate = clamped
+        }
+    }
+    @Published public var wingmanOverlayVisible: Bool {
+        didSet {
+            defaults.set(wingmanOverlayVisible, forKey: "soteria.wingmanOverlayVisible")
+            if !wingmanOverlayVisible {
+                overlay.deactivatePersistentSecondCursor()
+                overlay.dismissOnScreenReply()
+            }
+        }
+    }
+    @Published public var wingmanShowControlDeck: Bool {
+        didSet {
+            defaults.set(wingmanShowControlDeck, forKey: "soteria.wingmanShowControlDeck")
+        }
+    }
+    @Published public var wingmanShowTranscriptDrawer: Bool {
+        didSet {
+            defaults.set(wingmanShowTranscriptDrawer, forKey: "soteria.wingmanShowTranscriptDrawer")
+        }
+    }
+    @Published public var wingmanTargetDisplayID: UInt32 {
+        didSet {
+            defaults.set(Int(wingmanTargetDisplayID), forKey: "soteria.wingmanTargetDisplayID")
+        }
+    }
+    @Published public var wingmanSTTEndpointURL: String {
+        didSet {
+            defaults.set(wingmanSTTEndpointURL, forKey: "soteria.wingmanSTTEndpointURL")
+        }
+    }
+    @Published public var wingmanSTTModel: String {
+        didSet {
+            defaults.set(wingmanSTTModel, forKey: "soteria.wingmanSTTModel")
+        }
+    }
+    @Published public var wingmanSTTStatus: WingmanSTTStatus = .init()
+    @Published public var wingmanPartialTranscript: String = ""
+    @Published public var wingmanTranscriptHistory: [WingmanTranscriptEntry] = []
+    @Published public var isWingmanMuted: Bool = false
+    @Published public var wingmanSTTEngineLabel: String = "Enhanced"
+    @Published public var wingmanIsTestingMic: Bool = false
+    @Published public var wingmanMicTestResult: String = ""
+    @Published public var wingmanMicTestLatencyMs: Int? = nil
 
     @Published public private(set) var activeWingmanFlowID: String = ""
     private var activeWingmanInstruction: String = ""
@@ -1733,6 +1993,61 @@ public final class AppState: ObservableObject {
         } else {
             self.wingmanShortcutEnabled = defaults.bool(forKey: "soteria.wingmanShortcutEnabled")
         }
+        if let rawMode = defaults.string(forKey: "soteria.wingmanInputMode"),
+           let parsedMode = WingmanInputMode(rawValue: rawMode) {
+            self.wingmanInputMode = parsedMode
+        } else {
+            self.wingmanInputMode = .handsFree
+        }
+        if let rawEngine = defaults.string(forKey: "soteria.wingmanSTTEngine"),
+           let parsedEngine = WingmanSTTEngine(rawValue: rawEngine) {
+            self.wingmanSTTEngine = parsedEngine
+        } else {
+            self.wingmanSTTEngine = .appleEnhanced
+        }
+        self.wingmanSelectedMicID = defaults.string(forKey: "soteria.wingmanSelectedMicID")
+        if defaults.object(forKey: "soteria.wingmanEndpointSilenceSeconds") == nil {
+            self.wingmanEndpointSilenceSeconds = VoiceDictationManager.defaultEndpointSilenceSeconds
+        } else {
+            let stored = defaults.double(forKey: "soteria.wingmanEndpointSilenceSeconds")
+            if !defaults.bool(forKey: "soteria.wingmanEndpointSilenceMigratedV3") && stored < 1.85 {
+                self.wingmanEndpointSilenceSeconds = VoiceDictationManager.defaultEndpointSilenceSeconds
+                defaults.set(VoiceDictationManager.defaultEndpointSilenceSeconds, forKey: "soteria.wingmanEndpointSilenceSeconds")
+            } else {
+                self.wingmanEndpointSilenceSeconds = VoiceDictationManager.clampEndpointSilence(stored)
+            }
+        }
+        defaults.set(true, forKey: "soteria.wingmanEndpointSilenceMigratedV3")
+        if defaults.object(forKey: "soteria.wingmanVADSensitivity") == nil {
+            self.wingmanVADSensitivity = 0.55
+        } else {
+            self.wingmanVADSensitivity = min(max(defaults.float(forKey: "soteria.wingmanVADSensitivity"), 0.0), 1.0)
+        }
+        self.wingmanCustomVocabulary = defaults.string(forKey: "soteria.wingmanCustomVocabulary") ?? ""
+        if defaults.object(forKey: "soteria.wingmanTTSEnabled") == nil {
+            self.wingmanTTSEnabled = false
+        } else {
+            self.wingmanTTSEnabled = defaults.bool(forKey: "soteria.wingmanTTSEnabled")
+        }
+        self.wingmanTTSVoiceID = defaults.string(forKey: "soteria.wingmanTTSVoiceID")
+        if defaults.object(forKey: "soteria.wingmanTTSSpeechRate") == nil {
+            self.wingmanTTSSpeechRate = AVSpeechUtteranceDefaultSpeechRate
+        } else {
+            self.wingmanTTSSpeechRate = min(
+                max(defaults.float(forKey: "soteria.wingmanTTSSpeechRate"), AVSpeechUtteranceMinimumSpeechRate),
+                AVSpeechUtteranceMaximumSpeechRate
+            )
+        }
+        if defaults.object(forKey: "soteria.wingmanOverlayVisible") == nil {
+            self.wingmanOverlayVisible = true
+        } else {
+            self.wingmanOverlayVisible = defaults.bool(forKey: "soteria.wingmanOverlayVisible")
+        }
+        self.wingmanShowControlDeck = defaults.bool(forKey: "soteria.wingmanShowControlDeck")
+        self.wingmanShowTranscriptDrawer = defaults.bool(forKey: "soteria.wingmanShowTranscriptDrawer")
+        self.wingmanTargetDisplayID = UInt32(max(0, defaults.integer(forKey: "soteria.wingmanTargetDisplayID")))
+        self.wingmanSTTEndpointURL = defaults.string(forKey: "soteria.wingmanSTTEndpointURL") ?? ""
+        self.wingmanSTTModel = defaults.string(forKey: "soteria.wingmanSTTModel") ?? ""
         if let rawRecords = defaults.data(forKey: "soteria.wingmanWorkRecords"),
            let decodedRecords = try? JSONDecoder().decode([WingmanWorkRecord].self, from: rawRecords) {
             self.wingmanWorkRecords = decodedRecords
@@ -1741,6 +2056,69 @@ public final class AppState: ObservableObject {
         }
         screenStream.shieldSensitiveWindows = initialShield
         overlay.enableControlSpaceShortcut = self.wingmanShortcutEnabled
+
+        voice.inputMode = self.wingmanInputMode
+        voice.sttEngine = self.wingmanSTTEngine
+        voice.selectedMicrophoneID = self.wingmanSelectedMicID
+        voice.setEndpointSilenceSeconds(self.wingmanEndpointSilenceSeconds)
+        voice.vadSensitivity = self.wingmanVADSensitivity
+        self.wingmanSTTEngineLabel = self.wingmanSTTEngine.shortLabel
+        speech.setMuted(!self.wingmanTTSEnabled)
+        speech.selectedVoiceIdentifier = self.wingmanTTSVoiceID
+        speech.speechRate = self.wingmanTTSSpeechRate
+        syncWingmanVoiceVocabulary()
+
+        voice.onPartialTranscript = { [weak self] partial in
+            guard let self else { return }
+            let hadText = !self.wingmanPartialTranscript.isEmpty
+            self.wingmanPartialTranscript = partial
+            self.wingmanSTTEngineLabel = self.voice.activeEngineLabel
+            if self.isWingmanActive && (hadText != !partial.isEmpty) {
+                self.refreshWingmanPanelLayout(focusInput: false)
+            }
+        }
+        voice.sttTranscribeHandler = { [weak self] wavData, _ in
+            guard let self else {
+                throw NSError(domain: "SoteriaSTT", code: 1, userInfo: [NSLocalizedDescriptionKey: "App state unavailable."])
+            }
+            let engineWire = (self.wingmanSTTEngine == .localWhisper) ? "local_whisper" : "cloud_whisper"
+            var params: [String: Any] = [
+                "audio_base64": wavData.base64EncodedString(),
+                "format": "wav",
+                "engine": engineWire,
+            ]
+            let endpoint = self.wingmanSTTEndpointURL.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !endpoint.isEmpty {
+                params["endpoint"] = endpoint
+            }
+            let model = self.wingmanSTTModel.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !model.isEmpty {
+                params["model"] = model
+            }
+            let runningApps = NSWorkspace.shared.runningApplications
+                .filter { $0.activationPolicy == .regular }
+                .compactMap(\.localizedName)
+            let combinedVocab = VoiceDictationManager.buildContextualVocabulary(
+                extra: self.voice.contextualVocabulary,
+                runningAppNames: runningApps
+            )
+            let vocab = combinedVocab.prefix(32).joined(separator: ", ")
+            if !vocab.isEmpty {
+                params["prompt"] = vocab
+            }
+            let resp = try await self.client.call("wingman.transcribe", params: params)
+            let ok = (resp["ok"] as? Bool) ?? false
+            let text = ((resp["text"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            if let used = resp["engine_used"] as? String, !used.isEmpty {
+                self.wingmanSTTEngineLabel = used.replacingOccurrences(of: "cloud_whisper:", with: "Whisper · ")
+                    .replacingOccurrences(of: "local_whisper:", with: "Local · ")
+            }
+            if !ok {
+                let errMsg = (resp["message"] as? String) ?? "Transcription backend unavailable."
+                throw NSError(domain: "SoteriaSTT", code: 2, userInfo: [NSLocalizedDescriptionKey: errMsg])
+            }
+            return text
+        }
 
         overlay.onEmergencyStop = { [weak self] in
             Task { @MainActor [weak self] in
@@ -1891,7 +2269,9 @@ public final class AppState: ObservableObject {
                 }
             }
             let isRunningTests = ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
-            if !hasCompletedOnboarding && !isRunningTests && !CommandLine.arguments.contains("--wingman") {
+            let isWingmanPreview = CommandLine.arguments.contains("--wingman")
+                || CommandLine.arguments.contains("--wingman-deck")
+            if !hasCompletedOnboarding && !isRunningTests && !isWingmanPreview {
                 showOnboarding = true
             }
             if CommandLine.arguments.contains("--inspect-runtime") {
@@ -1912,7 +2292,50 @@ public final class AppState: ObservableObject {
             if CommandLine.arguments.contains("--settings-usage") {
                 openSettings(tab: .usage)
             }
-            if CommandLine.arguments.contains("--wingman") {
+            if CommandLine.arguments.contains("--wingman-deck") {
+                let prevDeck = defaults.object(forKey: "soteria.wingmanShowControlDeck")
+                let prevDrawer = defaults.object(forKey: "soteria.wingmanShowTranscriptDrawer")
+                enterWingman()
+                disarmVoiceForTyping()
+                wingmanCompactOrbMode = false
+                wingmanShowControlDeck = true
+                wingmanShowTranscriptDrawer = true
+                wingmanPartialTranscript = "Open Chrome and check the latest release notes…"
+                wingmanSTTEngineLabel = "Enhanced"
+                wingmanTranscriptHistory = [
+                    WingmanTranscriptEntry(
+                        role: .user,
+                        text: "Switch to Chrome and check Soteria build status",
+                        targetApp: "Google Chrome",
+                        latencyMs: 214,
+                        engine: "Whisper · groq",
+                        canRetry: true
+                    ),
+                    WingmanTranscriptEntry(
+                        role: .action,
+                        text: "Focused Google Chrome window",
+                        targetApp: "Google Chrome",
+                        latencyMs: 42
+                    ),
+                    WingmanTranscriptEntry(
+                        role: .assistant,
+                        text: "Build is green on main — all 81 Swift tests and 271 Rust tests pass.",
+                        targetApp: "Google Chrome",
+                        latencyMs: 1180
+                    ),
+                ]
+                if let prevDeck {
+                    defaults.set(prevDeck, forKey: "soteria.wingmanShowControlDeck")
+                } else {
+                    defaults.removeObject(forKey: "soteria.wingmanShowControlDeck")
+                }
+                if let prevDrawer {
+                    defaults.set(prevDrawer, forKey: "soteria.wingmanShowTranscriptDrawer")
+                } else {
+                    defaults.removeObject(forKey: "soteria.wingmanShowTranscriptDrawer")
+                }
+                refreshWingmanPanelLayout(focusInput: false)
+            } else if CommandLine.arguments.contains("--wingman") {
                 enterWingman()
             }
         } catch {
@@ -1944,6 +2367,9 @@ public final class AppState: ObservableObject {
                 let dAdd = (p["diff_added"] as? Int) ?? 0
                 let dRem = (p["diff_removed"] as? Int) ?? 0
                 let dFiles = (p["diff_files"] as? Int) ?? 0
+                let aAdd = (p["agent_added"] as? Int) ?? 0
+                let aRem = (p["agent_removed"] as? Int) ?? 0
+                let aFiles = (p["agent_files"] as? Int) ?? 0
                 let sessArr = (p["sessions"] as? [[String: Any]]) ?? []
                 let items = sessArr.compactMap(decodeSessionItem)
                 return ProjectFolder(
@@ -1953,6 +2379,9 @@ public final class AppState: ObservableObject {
                     diffAdded: dAdd,
                     diffRemoved: dRem,
                     diffFiles: dFiles,
+                    agentAdded: aAdd,
+                    agentRemoved: aRem,
+                    agentFiles: aFiles,
                     sessions: items
                 )
             }
@@ -2780,9 +3209,11 @@ public final class AppState: ObservableObject {
                 Task { await self.refreshModelCatalog(live: false) }
             }
             if item.workspaceRoot != nil {
-                Task { await self.refreshWorkspaceDiff() }
+                self.agentDiff = nil
+                Task { await self.refreshWorkspaceDiff(preferAgentIfPresent: true) }
             } else {
                 self.workspaceDiff = nil
+                self.agentDiff = nil
                 self.showChangesDrawer = false
             }
         } catch {
@@ -2810,6 +3241,7 @@ public final class AppState: ObservableObject {
         messages = []
         lastErrorMessage = nil
         workspaceDiff = nil
+        agentDiff = nil
         showChangesDrawer = false
         syncActiveSessionLiveState()
         if hadActive {
@@ -4063,6 +4495,251 @@ public final class AppState: ObservableObject {
         syncWingmanCornerControls()
     }
 
+    // MARK: - Enterprise Voice / STT & Control Deck Actions
+
+    public func syncWingmanVoiceVocabulary() {
+        let extra = wingmanCustomVocabulary
+            .split(whereSeparator: { $0 == "," || $0 == "\n" || $0 == ";" })
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        voice.contextualVocabulary = VoiceDictationManager.buildContextualVocabulary(
+            extra: extra,
+            runningAppNames: runningApps.map(\.name)
+        )
+    }
+
+    public func appendWingmanTranscript(_ entry: WingmanTranscriptEntry) {
+        wingmanTranscriptHistory.append(entry)
+        if wingmanTranscriptHistory.count > 160 {
+            wingmanTranscriptHistory.removeFirst(wingmanTranscriptHistory.count - 160)
+        }
+    }
+
+    public func toggleWingmanMute() {
+        isWingmanMuted.toggle()
+        voice.setMuted(isWingmanMuted)
+        if isWingmanMuted {
+            wingmanPartialTranscript = ""
+            dictationAudioLevel = 0
+            if wingmanTaskPhase == .listening {
+                wingmanStatusLine = "Muted"
+            }
+        } else if isDictating || voice.isListening {
+            wingmanStatusLine = "Listening"
+        }
+        refreshWingmanPanelLayout(focusInput: false)
+    }
+
+    public func toggleWingmanPauseResume() {
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            if self.wingmanTaskPhase == .paused || self.isOverlayPaused {
+                await self.resumeWingmanTask()
+            } else if self.isWingmanStreaming || self.wingmanTaskPhase == .running {
+                await self.pauseWingmanTask()
+            } else {
+                self.togglePauseOverlay()
+            }
+        }
+    }
+
+    public func setWingmanInputMode(_ mode: WingmanInputMode) {
+        wingmanInputMode = mode
+        switch mode {
+        case .typeOnly:
+            disarmVoiceForTyping()
+            wingmanCompactOrbMode = false
+            refreshWingmanPanelLayout(focusInput: true)
+        case .pushToTalk:
+            wingmanContinuousVoice = false
+            if isDictating || voice.isListening {
+                voice.stop { [weak self] listening in
+                    self?.isDictating = listening
+                    self?.dictationAudioLevel = 0
+                }
+            }
+            wingmanStatusLine = "Hold to talk"
+            refreshWingmanPanelLayout(focusInput: false)
+        case .handsFree:
+            wingmanContinuousVoice = true
+            if isWingmanActive && !isOverlayPaused && !isWingmanMuted && !isDictating {
+                startWingmanVoice(collapseToCompactOrb: wingmanCompactOrbMode, continuous: true)
+            }
+            refreshWingmanPanelLayout(focusInput: false)
+        }
+    }
+
+    public func setWingmanSTTEngine(_ engine: WingmanSTTEngine) {
+        wingmanSTTEngine = engine
+        wingmanSTTEngineLabel = engine.shortLabel
+        if engine.isWhisper {
+            Task { await refreshWingmanSTTStatus() }
+        }
+    }
+
+    public func selectWingmanMicrophone(_ id: String?) {
+        let normalized = (id?.isEmpty == true) ? nil : id
+        wingmanSelectedMicID = normalized
+        voice.selectMicrophone(id: normalized)
+    }
+
+    public func toggleWingmanTTS() {
+        wingmanTTSEnabled.toggle()
+        speech.setMuted(!wingmanTTSEnabled)
+        if !wingmanTTSEnabled {
+            speech.stopSpeaking()
+        }
+    }
+
+    public func toggleWingmanOverlayVisibility() {
+        wingmanOverlayVisible.toggle()
+        if !wingmanOverlayVisible {
+            overlay.deactivatePersistentSecondCursor()
+            overlay.dismissOnScreenReply()
+        }
+    }
+
+    public func startNewWingmanSession() {
+        wingmanTranscriptHistory.removeAll()
+        wingmanPartialTranscript = ""
+        wingmanErrorMessage = nil
+        wingmanStreamingReply = ""
+        enterWingman(
+            hideMainWindow: false,
+            presentPanel: presentWingmanOverlaysOnScreen,
+            forceNewSession: true
+        )
+    }
+
+    public func toggleWingmanControlDeck() {
+        wingmanShowControlDeck.toggle()
+        refreshWingmanPanelLayout(focusInput: false)
+    }
+
+    public func toggleWingmanTranscriptDrawer() {
+        wingmanShowTranscriptDrawer.toggle()
+        refreshWingmanPanelLayout(focusInput: false)
+    }
+
+    public func clearWingmanTranscriptHistory() {
+        wingmanTranscriptHistory.removeAll()
+        refreshWingmanPanelLayout(focusInput: false)
+    }
+
+    public func discardWingmanPartialTranscript() {
+        wingmanPartialTranscript = ""
+        voice.discardCurrentUtterance()
+        refreshWingmanPanelLayout(focusInput: false)
+    }
+
+    public func retryWingmanUtterance(_ entry: WingmanTranscriptEntry) {
+        let trimmed = entry.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        Task { await sendWingmanPrompt(trimmed, isVoiceSubmission: false) }
+    }
+
+    public func editAndResendWingmanUtterance(_ entry: WingmanTranscriptEntry) {
+        disarmVoiceForTyping()
+        isUpdatingDraftFromVoice = true
+        wingmanDraftPrompt = entry.text
+        isUpdatingDraftFromVoice = false
+        wingmanCompactOrbMode = false
+        refreshWingmanPanelLayout(focusInput: true)
+    }
+
+    public func selectWingmanTargetDisplay(_ displayID: CGDirectDisplayID) {
+        wingmanTargetDisplayID = UInt32(displayID)
+    }
+
+    public func pushToTalkBegan() {
+        guard wingmanInputMode == .pushToTalk else { return }
+        if isWingmanMuted {
+            isWingmanMuted = false
+            voice.setMuted(false)
+        }
+        speech.bargeInStop()
+        if !voice.isListening {
+            startWingmanVoice(collapseToCompactOrb: wingmanCompactOrbMode, continuous: false)
+        }
+        voice.pushToTalkBegan()
+    }
+
+    public func pushToTalkEnded() {
+        guard wingmanInputMode == .pushToTalk else { return }
+        voice.pushToTalkEnded()
+    }
+
+    public func openVoiceSettings() {
+        showMainWindow()
+        openSettings(tab: .computerUse)
+    }
+
+    public func refreshWingmanSTTStatus() async {
+        var params: [String: Any] = [:]
+        let ep = wingmanSTTEndpointURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !ep.isEmpty {
+            params["local_endpoint"] = ep
+        }
+        guard let resp = try? await client.call("wingman.stt_status", params: params) else {
+            return
+        }
+        var status = WingmanSTTStatus()
+        status.appleEnhanced = (resp["apple_enhanced"] as? Bool) ?? true
+        status.appleOnDevice = (resp["apple_on_device"] as? Bool) ?? true
+        status.cloudWhisperReady = (resp["cloud_whisper_ready"] as? Bool) ?? false
+        status.cloudProvider = resp["cloud_provider"] as? String
+        status.cloudDefaultModel = resp["cloud_default_model"] as? String
+        status.localWhisperReady = (resp["local_whisper_ready"] as? Bool) ?? false
+        status.localWhisperBackend = resp["local_whisper_backend"] as? String
+        status.localWhisperHint = resp["local_whisper_hint"] as? String
+        wingmanSTTStatus = status
+    }
+
+    public func testWingmanMicrophone() {
+        if wingmanIsTestingMic {
+            wingmanIsTestingMic = false
+            voice.stop { [weak self] listening in
+                self?.isDictating = listening
+                self?.dictationAudioLevel = 0
+            }
+            return
+        }
+        wingmanIsTestingMic = true
+        wingmanMicTestResult = ""
+        wingmanMicTestLatencyMs = nil
+        syncWingmanVoiceVocabulary()
+        voice.setMuted(false)
+        voice.start(
+            currentDraft: "",
+            silenceAutoSubmitSeconds: wingmanEndpointSilenceSeconds,
+            continuous: false,
+            onUpdate: { [weak self] updated in
+                guard let self else { return }
+                self.wingmanMicTestResult = updated
+                self.wingmanSTTEngineLabel = self.voice.activeEngineLabel
+                self.dictationAudioLevel = self.voice.audioLevel
+            },
+            onAutoSubmit: { [weak self] finalSpoken in
+                guard let self else { return }
+                self.wingmanMicTestResult = finalSpoken
+                self.wingmanMicTestLatencyMs = self.voice.lastLatencyMs
+                self.wingmanSTTEngineLabel = self.voice.activeEngineLabel
+                self.wingmanIsTestingMic = false
+            },
+            onStateChange: { [weak self] listening in
+                guard let self else { return }
+                self.isDictating = listening
+                if !listening {
+                    self.dictationAudioLevel = 0
+                    self.wingmanIsTestingMic = false
+                    if let err = self.voice.errorMessage, !err.isEmpty, self.wingmanMicTestResult.isEmpty {
+                        self.wingmanMicTestResult = err
+                    }
+                }
+            }
+        )
+    }
+
     private func persistWingmanWorkRecords() {
         if let encoded = try? JSONEncoder().encode(Array(wingmanWorkRecords.prefix(100))) {
             defaults.set(encoded, forKey: "soteria.wingmanWorkRecords")
@@ -4100,6 +4777,7 @@ public final class AppState: ObservableObject {
     }
 
     public func startWingmanVoice(collapseToCompactOrb: Bool = false, continuous: Bool = true) {
+        guard wingmanInputMode != .typeOnly else { return }
         if isOverlayPaused {
             isOverlayPaused = false
             overlay.isScreenAuraPaused = false
@@ -4108,18 +4786,29 @@ public final class AppState: ObservableObject {
         if collapseToCompactOrb {
             wingmanCompactOrbMode = true
         }
+        syncWingmanVoiceVocabulary()
+        let effectiveContinuous = (wingmanInputMode == .pushToTalk) ? false : continuous
         let sessionFlowID = activeWingmanFlowID
-        voice.setLocalTTSSpeaking(speech.speakingMessageID != nil)
+        voice.setMuted(isWingmanMuted)
+        voice.setLocalTTSSpeaking(speech.isSpeaking || speech.speakingMessageID != nil)
         voice.start(
             currentDraft: wingmanDraftPrompt,
-            silenceAutoSubmitSeconds: continuous ? 0.42 : 0.90,
-            continuous: continuous,
+            silenceAutoSubmitSeconds: wingmanEndpointSilenceSeconds,
+            continuous: effectiveContinuous,
             onUpdate: { [weak self] updated in
                 guard let self, self.isWingmanActive, self.activeWingmanFlowID == sessionFlowID else { return }
-                self.voice.setLocalTTSSpeaking(self.speech.speakingMessageID != nil)
-                self.isUpdatingDraftFromVoice = true
-                self.wingmanDraftPrompt = updated
-                self.isUpdatingDraftFromVoice = false
+                let speaking = self.speech.isSpeaking || self.speech.speakingMessageID != nil
+                self.voice.setLocalTTSSpeaking(speaking)
+                if speaking && !updated.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    self.speech.bargeInStop()
+                }
+                self.wingmanPartialTranscript = updated
+                self.wingmanSTTEngineLabel = self.voice.activeEngineLabel
+                if !self.wingmanCompactOrbMode {
+                    self.isUpdatingDraftFromVoice = true
+                    self.wingmanDraftPrompt = updated
+                    self.isUpdatingDraftFromVoice = false
+                }
                 self.dictationAudioLevel = self.voice.audioLevel
             },
             onAutoSubmit: { [weak self] spoken in
@@ -4131,6 +4820,7 @@ public final class AppState: ObservableObject {
                     }
                     let cleaned = spoken.trimmingCharacters(in: .whitespacesAndNewlines)
                     guard !cleaned.isEmpty else { return }
+                    self.wingmanPartialTranscript = ""
                     self.isUpdatingDraftFromVoice = true
                     self.wingmanDraftPrompt = ""
                     self.isUpdatingDraftFromVoice = false
@@ -4233,13 +4923,25 @@ public final class AppState: ObservableObject {
         let isLiveSideChannel = isWingmanStreaming || wingmanTaskPhase == .paused
 
         // Capture into visible state BEFORE clearing the draft box so the user never sees a blank stall.
+        speech.bargeInStop()
         wingmanErrorMessage = nil
         wingmanReplyDismissed = false
+        wingmanPartialTranscript = ""
         wingmanTaskGoal = text
         activeWingmanInstruction = text
         isUpdatingDraftFromVoice = true
         wingmanDraftPrompt = ""
         isUpdatingDraftFromVoice = false
+        appendWingmanTranscript(
+            WingmanTranscriptEntry(
+                role: .user,
+                text: text,
+                targetApp: selectedTargetApp?.name,
+                latencyMs: isVoiceSubmission ? voice.lastLatencyMs : nil,
+                engine: isVoiceSubmission ? voice.activeEngineLabel : "Typed",
+                canRetry: true
+            )
+        )
 
         if isLiveSideChannel {
             wingmanStatusLine = "Adjusting…"
@@ -4930,6 +5632,16 @@ public final class AppState: ObservableObject {
                 if let summary = params["summary"] as? String, !summary.isEmpty {
                     activeWingmanActions.append(summary)
                     wingmanStatusLine = summary
+                    let appUsed = params["app_used"] as? String
+                    let durMs = (params["exec_ms"] as? Int) ?? (params["duration_ms"] as? Int)
+                    appendWingmanTranscript(
+                        WingmanTranscriptEntry(
+                            role: .action,
+                            text: summary,
+                            targetApp: (appUsed?.isEmpty == false) ? appUsed : nil,
+                            latencyMs: durMs
+                        )
+                    )
                     if summary.hasPrefix("Updated memory") {
                         showToast("Updated memory")
                         Task { await refreshUserMemory() }
@@ -4995,7 +5707,20 @@ public final class AppState: ObservableObject {
                 wingmanStreamingReply = finalReply
 
                 if !wasCancelled {
-                    if !finalReply.isEmpty && !wingmanReplyDismissed {
+                    if !finalReply.isEmpty {
+                        appendWingmanTranscript(
+                            WingmanTranscriptEntry(
+                                role: .assistant,
+                                text: finalReply,
+                                targetApp: activeWingmanAppsUsed.last,
+                                latencyMs: params["duration_ms"] as? Int
+                            )
+                        )
+                        if wingmanTTSEnabled && !speech.isMuted && presentWingmanOverlaysOnScreen {
+                            speech.speak(text: finalReply)
+                        }
+                    }
+                    if !finalReply.isEmpty && !wingmanReplyDismissed && wingmanOverlayVisible {
                         overlay.presentOnScreenReply(
                             text: finalReply,
                             activeAction: nil,
@@ -5062,7 +5787,15 @@ public final class AppState: ObservableObject {
                         stuckLoop: isStuckLoop
                     )
                     wingmanErrorMessage = resolved.displayMessage
-                    if resolved.shouldShowOnScreen {
+                    appendWingmanTranscript(
+                        WingmanTranscriptEntry(
+                            role: .error,
+                            text: resolved.displayMessage,
+                            errorKind: errorKind.isEmpty ? (isStuckLoop ? "stuck_loop" : nil) : errorKind,
+                            canRetry: !activeWingmanInstruction.isEmpty
+                        )
+                    )
+                    if resolved.shouldShowOnScreen && wingmanOverlayVisible {
                         overlay.presentOnScreenReply(
                             text: resolved.displayMessage,
                             activeAction: nil,
@@ -5723,9 +6456,115 @@ public final class AppState: ObservableObject {
         }
     }
 
-    public func refreshWorkspaceDiff(scope: String? = nil) async {
+    private static func decodeDiffReport(_ res: [String: Any], fallbackRoot: String, fallbackScope: String) -> WorkspaceDiffReport {
+        let rawFiles = (res["files"] as? [[String: Any]]) ?? []
+        let files: [DiffFileItem] = rawFiles.compactMap { f in
+            guard let path = f["path"] as? String else { return nil }
+            let rawHunks = (f["hunks"] as? [[String: Any]]) ?? []
+            let hunks: [DiffHunkItem] = rawHunks.enumerated().map { hIdx, h in
+                let header = (h["header"] as? String) ?? "@@"
+                let rawLines = (h["lines"] as? [[String: Any]]) ?? []
+                let lines: [DiffLineItem] = rawLines.enumerated().map { lIdx, l in
+                    DiffLineItem(
+                        id: "\(path)-h\(hIdx)-l\(lIdx)",
+                        kind: (l["kind"] as? String) ?? "ctx",
+                        oldLine: l["old_line"] as? Int,
+                        newLine: l["new_line"] as? Int,
+                        text: (l["text"] as? String) ?? ""
+                    )
+                }
+                return DiffHunkItem(id: "\(path)-h\(hIdx)", header: header, lines: lines)
+            }
+            return DiffFileItem(
+                path: path,
+                status: (f["status"] as? String) ?? "M",
+                added: (f["added"] as? Int) ?? 0,
+                removed: (f["removed"] as? Int) ?? 0,
+                hunks: hunks
+            )
+        }
+        return WorkspaceDiffReport(
+            isGit: (res["is_git"] as? Bool) ?? false,
+            root: (res["root"] as? String) ?? fallbackRoot,
+            branch: res["branch"] as? String,
+            baseBranch: res["base_branch"] as? String,
+            scope: (res["scope"] as? String) ?? fallbackScope,
+            totalAdded: (res["total_added"] as? Int) ?? 0,
+            totalRemoved: (res["total_removed"] as? Int) ?? 0,
+            fileCount: (res["file_count"] as? Int) ?? files.count,
+            untrackedCount: (res["untracked_count"] as? Int) ?? 0,
+            truncated: (res["truncated"] as? Bool) ?? false,
+            files: files
+        )
+    }
+
+    public func refreshAgentDiff(selectAgentScopeIfNonEmpty: Bool = false) async {
+        guard let session = activeSession else {
+            agentDiff = nil
+            return
+        }
+        do {
+            let res = try await client.call("thread.agent_diff", params: [
+                "session_id": session.id,
+            ])
+            let report = Self.decodeDiffReport(
+                res,
+                fallbackRoot: session.workspaceRoot ?? session.cwd,
+                fallbackScope: "agent"
+            )
+            // Guard against stale async completion after switching threads.
+            guard activeSession?.id == session.id else { return }
+            self.agentDiff = report
+            if selectAgentScopeIfNonEmpty {
+                self.diffScope = Self.preferredDiffScope(
+                    hasAgentChanges: Self.shouldShowDiffBadge(added: report.totalAdded, removed: report.totalRemoved)
+                        || report.fileCount > 0
+                )
+            }
+            // Keep sidebar thread & project agent totals live.
+            let sid = session.id
+            self.projects = self.projects.map { proj in
+                guard proj.sessions.contains(where: { $0.id == sid }) else { return proj }
+                let updatedSessions = proj.sessions.map { s -> SessionItem in
+                    guard s.id == sid else { return s }
+                    return SessionItem(
+                        id: s.id,
+                        cwd: s.cwd,
+                        workspaceRoot: s.workspaceRoot,
+                        title: s.title,
+                        model: s.model,
+                        provider: s.provider,
+                        updatedAt: s.updatedAt,
+                        agentAdded: report.totalAdded,
+                        agentRemoved: report.totalRemoved,
+                        agentFiles: report.fileCount
+                    )
+                }
+                let pAdd = updatedSessions.reduce(0) { $0 + $1.agentAdded }
+                let pRem = updatedSessions.reduce(0) { $0 + $1.agentRemoved }
+                let pFiles = updatedSessions.reduce(0) { $0 + $1.agentFiles }
+                return ProjectFolder(
+                    root: proj.root,
+                    name: proj.name,
+                    branch: report.branch ?? proj.branch,
+                    diffAdded: proj.diffAdded,
+                    diffRemoved: proj.diffRemoved,
+                    diffFiles: proj.diffFiles,
+                    agentAdded: pAdd,
+                    agentRemoved: pRem,
+                    agentFiles: pFiles,
+                    sessions: updatedSessions
+                )
+            }
+        } catch {
+            // Non-fatal
+        }
+    }
+
+    public func refreshWorkspaceDiff(scope: String? = nil, preferAgentIfPresent: Bool = false) async {
         guard let ws = activeSession?.workspaceRoot else {
             workspaceDiff = nil
+            agentDiff = nil
             return
         }
         if let scope {
@@ -5734,53 +6573,16 @@ public final class AppState: ObservableObject {
         isLoadingDiff = true
         defer { isLoadingDiff = false }
 
+        await refreshAgentDiff(selectAgentScopeIfNonEmpty: scope == nil && preferAgentIfPresent)
+
+        let effectiveScope = diffScope == "agent" ? "uncommitted" : diffScope
         do {
             let res = try await client.call("workspace.diff", params: [
                 "workspace_root": ws,
-                "scope": diffScope,
+                "scope": effectiveScope,
             ])
-            let rawFiles = (res["files"] as? [[String: Any]]) ?? []
-            let files: [DiffFileItem] = rawFiles.compactMap { f in
-                guard let path = f["path"] as? String else { return nil }
-                let rawHunks = (f["hunks"] as? [[String: Any]]) ?? []
-                let hunks: [DiffHunkItem] = rawHunks.enumerated().map { hIdx, h in
-                    let header = (h["header"] as? String) ?? "@@"
-                    let rawLines = (h["lines"] as? [[String: Any]]) ?? []
-                    let lines: [DiffLineItem] = rawLines.enumerated().map { lIdx, l in
-                        DiffLineItem(
-                            id: "\(path)-h\(hIdx)-l\(lIdx)",
-                            kind: (l["kind"] as? String) ?? "ctx",
-                            oldLine: l["old_line"] as? Int,
-                            newLine: l["new_line"] as? Int,
-                            text: (l["text"] as? String) ?? ""
-                        )
-                    }
-                    return DiffHunkItem(id: "\(path)-h\(hIdx)", header: header, lines: lines)
-                }
-                return DiffFileItem(
-                    path: path,
-                    status: (f["status"] as? String) ?? "M",
-                    added: (f["added"] as? Int) ?? 0,
-                    removed: (f["removed"] as? Int) ?? 0,
-                    hunks: hunks
-                )
-            }
-            let report = WorkspaceDiffReport(
-                isGit: (res["is_git"] as? Bool) ?? false,
-                root: (res["root"] as? String) ?? ws,
-                branch: res["branch"] as? String,
-                baseBranch: res["base_branch"] as? String,
-                scope: (res["scope"] as? String) ?? diffScope,
-                totalAdded: (res["total_added"] as? Int) ?? 0,
-                totalRemoved: (res["total_removed"] as? Int) ?? 0,
-                fileCount: (res["file_count"] as? Int) ?? files.count,
-                untrackedCount: (res["untracked_count"] as? Int) ?? 0,
-                truncated: (res["truncated"] as? Bool) ?? false,
-                files: files
-            )
+            let report = Self.decodeDiffReport(res, fallbackRoot: ws, fallbackScope: effectiveScope)
             self.workspaceDiff = report
-            // Keep sidebar project row diff stats strictly synchronized with the Changes inspector
-            // and top floating pill whenever uncommitted stats are refreshed.
             if report.isGit && report.scope == "uncommitted" {
                 let normalizedReportRoot = URL(fileURLWithPath: report.root).standardizedFileURL.path
                 let normalizedWs = URL(fileURLWithPath: ws).standardizedFileURL.path
@@ -5794,6 +6596,9 @@ public final class AppState: ObservableObject {
                         diffAdded: report.totalAdded,
                         diffRemoved: report.totalRemoved,
                         diffFiles: report.fileCount,
+                        agentAdded: proj.agentAdded,
+                        agentRemoved: proj.agentRemoved,
+                        agentFiles: proj.agentFiles,
                         sessions: proj.sessions
                     )
                 }
@@ -5870,7 +6675,10 @@ public final class AppState: ObservableObject {
             title: title,
             model: raw["model"] as? String,
             provider: raw["provider"] as? String,
-            updatedAt: (raw["updatedAt"] as? String) ?? ""
+            updatedAt: (raw["updatedAt"] as? String) ?? "",
+            agentAdded: (raw["agentAdded"] as? Int) ?? 0,
+            agentRemoved: (raw["agentRemoved"] as? Int) ?? 0,
+            agentFiles: (raw["agentFiles"] as? Int) ?? 0
         )
     }
 

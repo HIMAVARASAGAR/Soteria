@@ -1,0 +1,54 @@
+name: Windows Desktop Build
+
+on:
+  push:
+    branches: [main, perf/computer-use]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Rust (x86_64-pc-windows-msvc)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Test Rust workspace on Windows
+        run: cargo test --workspace
+
+      - name: Build Windows Rust sidecar binary (soteria.exe)
+        run: |
+          cargo build --release --bin soteria --target x86_64-pc-windows-msvc
+          New-Item -ItemType Directory -Force -Path windows/src-tauri/binaries | Out-Null
+          Copy-Item target/x86_64-pc-windows-msvc/release/soteria.exe windows/src-tauri/binaries/soteria-x86_64-pc-windows-msvc.exe
+
+      - name: Install frontend dependencies & typecheck
+        working-directory: windows
+        run: |
+          npm install
+          npm run build
+
+      - name: Build Tauri v2 installers (.msi + .exe)
+        working-directory: windows
+        run: npx tauri build --target x86_64-pc-windows-msvc
+
+      - name: Upload Windows installers
+        uses: actions/upload-artifact@v4
+        with:
+          name: soteria-windows-installers
+          path: |
+            windows/src-tauri/target/x86_64-pc-windows-msvc/release/bundle/msi/*.msi
+            windows/src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/*.exe

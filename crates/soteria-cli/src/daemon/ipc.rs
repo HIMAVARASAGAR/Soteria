@@ -3,6 +3,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::path::Path;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+#[cfg(unix)]
 use tokio::net::UnixStream;
 
 pub const FRAME_KIND_JSON: u8 = 0x01;
@@ -173,6 +174,46 @@ pub fn verify_peer_connection(stream: &UnixStream, _enforce_team_id: bool) -> Re
     let cred = stream.peer_cred()?;
     if cred.uid() != unsafe { libc::geteuid() } {
         bail!("UDS peer UID mismatch");
+    }
+    Ok(())
+}
+
+/// Returns the deterministic per-user Windows Named Pipe endpoint for `soteria daemon`.
+#[cfg(any(windows, test))]
+pub fn default_windows_pipe_name() -> String {
+    let raw_user = std::env::var("USERNAME")
+        .or_else(|_| std::env::var("USER"))
+        .unwrap_or_else(|_| "default".into());
+    let safe_user: String = raw_user
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    format!(r"\\.\pipe\soteria-{safe_user}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn windows_pipe_name_uses_expected_prefix() {
+        let name = default_windows_pipe_name();
+        assert!(name.starts_with(r"\\.\pipe\soteria-"));
+        assert!(!name.contains(' '));
+    }
+}
+
+#[cfg(windows)]
+pub fn ensure_secure_socket_dir(dir: &Path) -> Result<()> {
+    if !dir.exists() {
+        std::fs::create_dir_all(dir)
+            .with_context(|| format!("create daemon dir {}", dir.display()))?;
     }
     Ok(())
 }

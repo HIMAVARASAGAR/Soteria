@@ -11,6 +11,7 @@ pub mod knowledge;
 pub mod macos_native;
 pub mod memory;
 pub mod shadow_interface;
+pub mod windows_native;
 pub mod worker;
 
 pub use aci::{

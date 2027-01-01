@@ -106,6 +106,11 @@ if [[ "${INSTALL_TO_APPLICATIONS:-1}" == "1" ]]; then
   "$LSREGISTER" -u "$APP_OUT" >/dev/null 2>&1 || true
   rm -rf "$APP_OUT"
   "$LSREGISTER" -f "$INSTALLED_APP" >/dev/null 2>&1 || true
+  # Evict stale IconServices / Dock tile caches so pinned Dock icons never show an older logo.
+  if [[ "${REFRESH_DOCK_ICON_CACHE:-1}" == "1" ]]; then
+    killall iconservicesagent >/dev/null 2>&1 || true
+    killall Dock >/dev/null 2>&1 || true
+  fi
   FINAL_APP="$INSTALLED_APP"
 fi
 

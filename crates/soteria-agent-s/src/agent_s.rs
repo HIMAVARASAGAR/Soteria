@@ -939,6 +939,36 @@ fn reflection_indicates_incomplete(reflection: Option<&str>) -> Option<String> {
     if text.is_empty() {
         return None;
     }
+    // Parse structured `Status:` field emitted by the refactored reflection agent first.
+    if let Some(status_line) = text
+        .lines()
+        .find(|l| l.trim_start().to_ascii_lowercase().starts_with("status:"))
+    {
+        let status = status_line
+            .split_once(':')
+            .map(|(_, v)| v.trim().to_ascii_uppercase())
+            .unwrap_or_default();
+        if status.starts_with("COMPLETE") {
+            return None;
+        }
+        if matches!(
+            status.as_str(),
+            "STALLED" | "FAILED" | "BLOCKED" | "CONTRADICTED"
+        ) || status.starts_with("STALLED")
+            || status.starts_with("FAILED")
+            || status.starts_with("BLOCKED")
+            || status.starts_with("CONTRADICTED")
+        {
+            let problem = text
+                .lines()
+                .find(|l| l.trim_start().to_ascii_lowercase().starts_with("problem:"))
+                .map(str::trim)
+                .filter(|p| !p.to_ascii_lowercase().ends_with("none"))
+                .unwrap_or(status_line.trim());
+            return Some(problem.chars().take(180).collect());
+        }
+    }
+    // Backward-compatible fallback for legacy free-form reflections.
     let lower = text.to_ascii_lowercase();
     let red_flags = [
         "not yet complete",
@@ -1118,5 +1148,29 @@ async fn build_final_observation_summary(
         Some(soteria_core::redaction::redact_secrets(
             &soteria_core::redaction::sanitize_terminal_text(&parts.join("\n")),
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reflection_parser_handles_structured_statuses_and_legacy_fallback() {
+        let stalled = "Status: STALLED\nEvidence: same screen twice\nProblem: submit button did not react\nRecovery: CHANGE_APPROACH\nConfidence: HIGH";
+        assert_eq!(
+            reflection_indicates_incomplete(Some(stalled)).as_deref(),
+            Some("Problem: submit button did not react")
+        );
+
+        let complete = "Status: COMPLETE\nEvidence: results visible\nProblem: none\nRecovery: STOP_COMPLETE\nConfidence: HIGH";
+        assert!(reflection_indicates_incomplete(Some(complete)).is_none());
+
+        let progressing = "Status: PROGRESSING\nEvidence: form filled\nProblem: none\nRecovery: NONE\nConfidence: MEDIUM";
+        assert!(reflection_indicates_incomplete(Some(progressing)).is_none());
+
+        let legacy_bad = "The trajectory is not yet complete; the wrong page is open.";
+        assert!(reflection_indicates_incomplete(Some(legacy_bad)).is_some());
+        assert!(reflection_indicates_incomplete(Some("")).is_none());
     }
 }

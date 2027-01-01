@@ -69,6 +69,50 @@ pub struct ProjectGroup {
     pub sessions: Vec<SessionRecord>,
 }
 
+/// Maximum file size tracked verbatim inside `thread_agent_changes` (256 KiB).
+pub const MAX_AGENT_CHANGE_TEXT_BYTES: usize = 256 * 1024;
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentDiffSummary {
+    pub added: usize,
+    pub removed: usize,
+    pub changed_files: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadAgentChangeRecord {
+    pub thread_id: String,
+    pub workspace_path: String,
+    pub rel_path: String,
+    pub baseline_exists: bool,
+    pub baseline_content: String,
+    pub latest_exists: bool,
+    pub latest_content: String,
+    pub added_lines: usize,
+    pub removed_lines: usize,
+    pub updated_at: String,
+}
+
+/// Exact net line diff counts (`added`, `removed`) between two UTF-8 snapshots.
+pub fn compute_line_diff_counts(before: &str, after: &str) -> (usize, usize) {
+    if before == after {
+        return (0, 0);
+    }
+    let diff = similar::TextDiff::from_lines(before, after);
+    let mut added = 0usize;
+    let mut removed = 0usize;
+    for change in diff.iter_all_changes() {
+        match change.tag() {
+            similar::ChangeTag::Insert => added += 1,
+            similar::ChangeTag::Delete => removed += 1,
+            similar::ChangeTag::Equal => {}
+        }
+    }
+    (added, removed)
+}
+
 fn session_record(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionRecord> {
     Ok(SessionRecord {
         id: row.get(0)?,
@@ -388,6 +432,22 @@ impl StorageDb {
                 payload_json TEXT NOT NULL,
                 PRIMARY KEY (session_id, seq)
             );
+
+            CREATE TABLE IF NOT EXISTS thread_agent_changes (
+                thread_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+                workspace_path TEXT NOT NULL,
+                rel_path TEXT NOT NULL,
+                baseline_exists INTEGER NOT NULL CHECK (baseline_exists IN (0, 1)),
+                baseline_content TEXT NOT NULL,
+                latest_exists INTEGER NOT NULL CHECK (latest_exists IN (0, 1)),
+                latest_content TEXT NOT NULL,
+                added_lines INTEGER NOT NULL,
+                removed_lines INTEGER NOT NULL,
+                updated_at TEXT NOT NULL,
+                PRIMARY KEY (thread_id, rel_path)
+            );
+            CREATE INDEX IF NOT EXISTS idx_thread_agent_changes_thread
+                ON thread_agent_changes(thread_id);
             ",
         )?;
         let _ = conn.execute("ALTER TABLE sessions ADD COLUMN title TEXT", []);
@@ -761,6 +821,189 @@ impl StorageDb {
             b_ts.cmp(a_ts).then_with(|| a.name.cmp(&b.name))
         });
         Ok(out)
+    }
+
+    /// Record an agent-authored mutation for `(thread_id, rel_path)`.
+    ///
+    /// Preserves the very first pre-edit baseline captured for that file within the thread so
+    /// repeated edits compute exact net `+added / -removed` without double-counting. If the
+    /// latest content reverts exactly to the baseline, the record is deleted.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_thread_agent_change(
+        &self,
+        thread_id: &str,
+        workspace_path: &str,
+        rel_path: &str,
+        pre_exists: bool,
+        pre_content: &str,
+        post_exists: bool,
+        post_content: &str,
+    ) -> Result<(), StorageError> {
+        let rel = rel_path.trim().replace('\\', "/");
+        if thread_id.trim().is_empty() || rel.is_empty() {
+            return Ok(());
+        }
+        if pre_content.len() > MAX_AGENT_CHANGE_TEXT_BYTES
+            || post_content.len() > MAX_AGENT_CHANGE_TEXT_BYTES
+        {
+            return Ok(());
+        }
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        let session_exists: bool = conn
+            .query_row(
+                "SELECT 1 FROM sessions WHERE id = ?1 LIMIT 1",
+                params![thread_id],
+                |_| Ok(true),
+            )
+            .optional()?
+            .unwrap_or(false);
+        if !session_exists {
+            return Ok(());
+        }
+
+        let existing: Option<(i64, String)> = conn
+            .query_row(
+                "SELECT baseline_exists, baseline_content
+                 FROM thread_agent_changes
+                 WHERE thread_id = ?1 AND rel_path = ?2",
+                params![thread_id, &rel],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+
+        let (base_exists, base_content) = match existing {
+            Some((exists_int, content)) => (exists_int != 0, content),
+            None => (pre_exists, pre_content.to_string()),
+        };
+
+        if base_exists == post_exists && base_content == post_content {
+            conn.execute(
+                "DELETE FROM thread_agent_changes WHERE thread_id = ?1 AND rel_path = ?2",
+                params![thread_id, &rel],
+            )?;
+            return Ok(());
+        }
+
+        let old_text = if base_exists {
+            base_content.as_str()
+        } else {
+            ""
+        };
+        let new_text = if post_exists { post_content } else { "" };
+        let (added_lines, removed_lines) = compute_line_diff_counts(old_text, new_text);
+        let now = Utc::now().to_rfc3339();
+
+        conn.execute(
+            "INSERT INTO thread_agent_changes (
+                thread_id, workspace_path, rel_path,
+                baseline_exists, baseline_content,
+                latest_exists, latest_content,
+                added_lines, removed_lines, updated_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+            ON CONFLICT(thread_id, rel_path) DO UPDATE SET
+                workspace_path = excluded.workspace_path,
+                latest_exists = excluded.latest_exists,
+                latest_content = excluded.latest_content,
+                added_lines = excluded.added_lines,
+                removed_lines = excluded.removed_lines,
+                updated_at = excluded.updated_at",
+            params![
+                thread_id,
+                workspace_path,
+                &rel,
+                if base_exists { 1i64 } else { 0i64 },
+                base_content,
+                if post_exists { 1i64 } else { 0i64 },
+                post_content,
+                added_lines as i64,
+                removed_lines as i64,
+                now,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn thread_agent_diff_summary(
+        &self,
+        thread_id: &str,
+    ) -> Result<AgentDiffSummary, StorageError> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        let (added, removed, changed_files): (i64, i64, i64) = conn.query_row(
+            "SELECT COALESCE(SUM(added_lines), 0), COALESCE(SUM(removed_lines), 0), COUNT(*)
+             FROM thread_agent_changes
+             WHERE thread_id = ?1",
+            params![thread_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )?;
+        Ok(AgentDiffSummary {
+            added: added.max(0) as usize,
+            removed: removed.max(0) as usize,
+            changed_files: changed_files.max(0) as usize,
+        })
+    }
+
+    pub fn all_thread_agent_diff_summaries(
+        &self,
+    ) -> Result<BTreeMap<String, AgentDiffSummary>, StorageError> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT thread_id, COALESCE(SUM(added_lines), 0), COALESCE(SUM(removed_lines), 0), COUNT(*)
+             FROM thread_agent_changes
+             GROUP BY thread_id",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            let id: String = row.get(0)?;
+            let added: i64 = row.get(1)?;
+            let removed: i64 = row.get(2)?;
+            let changed_files: i64 = row.get(3)?;
+            Ok((
+                id,
+                AgentDiffSummary {
+                    added: added.max(0) as usize,
+                    removed: removed.max(0) as usize,
+                    changed_files: changed_files.max(0) as usize,
+                },
+            ))
+        })?;
+        let mut map = BTreeMap::new();
+        for item in rows {
+            let (id, summary) = item?;
+            map.insert(id, summary);
+        }
+        Ok(map)
+    }
+
+    pub fn list_thread_agent_changes(
+        &self,
+        thread_id: &str,
+    ) -> Result<Vec<ThreadAgentChangeRecord>, StorageError> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT thread_id, workspace_path, rel_path,
+                    baseline_exists, baseline_content,
+                    latest_exists, latest_content,
+                    added_lines, removed_lines, updated_at
+             FROM thread_agent_changes
+             WHERE thread_id = ?1
+             ORDER BY rel_path ASC",
+        )?;
+        let rows = stmt
+            .query_map(params![thread_id], |row| {
+                Ok(ThreadAgentChangeRecord {
+                    thread_id: row.get(0)?,
+                    workspace_path: row.get(1)?,
+                    rel_path: row.get(2)?,
+                    baseline_exists: row.get::<_, i64>(3)? != 0,
+                    baseline_content: row.get(4)?,
+                    latest_exists: row.get::<_, i64>(5)? != 0,
+                    latest_content: row.get(6)?,
+                    added_lines: row.get::<_, i64>(7)?.max(0) as usize,
+                    removed_lines: row.get::<_, i64>(8)?.max(0) as usize,
+                    updated_at: row.get(9)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
     }
 
     pub fn list_standalone_sessions(

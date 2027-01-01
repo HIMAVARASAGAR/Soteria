@@ -9,11 +9,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.regular)
         Self.applyBundledOrFallbackAppIcon()
+        SoteriaDockTileController.shared.installIfNeeded { [weak self] win in
+            self?.isMainAppWindow(win) == true
+        }
+        SoteriaDockTileController.shared.playOpen()
         Self.ensureStandardEditMenu()
         DispatchQueue.main.async {
             Self.ensureStandardEditMenu()
         }
         NSApp.activate(ignoringOtherApps: true)
+    }
+
+    @MainActor
+    private func isMainAppWindow(_ win: NSWindow) -> Bool {
+        !(win is NSPanel)
+            && win.canBecomeMain
+            && win.styleMask.contains(.titled)
+            && win.level == .normal
+            && (state?.overlay.isOverlayWindow(win) != true)
     }
 
     /// Ensures the standard macOS Edit menu (`Undo`, `Redo`, `Cut`, `Copy`, `Paste`, `Delete`,
@@ -90,6 +103,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    private var isCompletingTerminate = false
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        if isCompletingTerminate || NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+            return .terminateNow
+        }
+        isCompletingTerminate = true
+        SoteriaDockTileController.shared.playClose {
+            sender.reply(toApplicationShouldTerminate: true)
+        }
+        return .terminateLater
+    }
+
     func applicationWillTerminate(_ notification: Notification) {
         guard let state else { return }
         let sem = DispatchSemaphore(value: 0)
@@ -105,13 +131,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-        let existingMain = sender.windows.filter { win in
-            !(win is NSPanel)
-                && win.canBecomeMain
-                && win.styleMask.contains(.titled)
-                && win.level == .normal
-                && (state?.overlay.isOverlayWindow(win) != true)
-        }
+        SoteriaDockTileController.shared.playOpen()
+        let existingMain = sender.windows.filter { isMainAppWindow($0) }
         if let first = existingMain.first, flag {
             if first.isMiniaturized {
                 first.deminiaturize(nil)
@@ -157,6 +178,7 @@ enum SoteriaLauncher {
     private static let guiLaunchFlags: Set<String> = [
         "--reset-onboarding",
         "--wingman",
+        "--wingman-deck",
         "--changes",
         "--inspect-runtime",
         "--model-picker",

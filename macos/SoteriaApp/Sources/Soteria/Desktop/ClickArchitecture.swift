@@ -117,10 +117,10 @@ public enum ClickPhysics {
     public static let interClickGapMs: Int = 25
     public static let postClickSettleMinMs: Int = 150
     public static let postClickSettleMaxMs: Int = 250
-    public static let adaptiveSettleMinMs: Int = 35
-    public static let adaptiveSettlePollMs: Int = 20
-    public static let adaptiveSettleStableMs: Int = 25
-    public static let adaptiveSettleMaxMs: Int = 200
+    public static let adaptiveSettleMinMs: Int = 160
+    public static let adaptiveSettlePollMs: Int = 25
+    public static let adaptiveSettleStableMs: Int = 40
+    public static let adaptiveSettleMaxMs: Int = 280
     public static let pollSliceMs: Int = 10
 
     /// Purposeful velocity hint for `DesktopOverlayEngine.moveFloatingCursor`:
@@ -541,12 +541,23 @@ public enum OverlayClickGuard {
         return try perform()
     }
 
+    /// Safely converts an `NSWindow.windowNumber` (`Int`) to `CGWindowID` (`UInt32`).
+    /// Special AppKit windows such as `NSStatusBarWindow` can report `windowNumber` values
+    /// like `0x1_0000_0000` (outside `UInt32`), which trap on unchecked `CGWindowID(_:)`.
+    public static func safeCGWindowID(from windowNumber: Int) -> CGWindowID? {
+        guard windowNumber > 0, let id = CGWindowID(exactly: windowNumber), id != kCGNullWindowID else {
+            return nil
+        }
+        return id
+    }
+
     @MainActor
     public static func activeRegisteredOverlayWindows() -> [NSWindow] {
         let excludedIDs = WingmanOverlayWindowRegistry.shared.excludedWindowIDs()
         guard !excludedIDs.isEmpty else { return [] }
         return NSApp.windows.filter { win in
-            win.windowNumber > 0 && excludedIDs.contains(CGWindowID(win.windowNumber))
+            guard let id = safeCGWindowID(from: win.windowNumber) else { return false }
+            return excludedIDs.contains(id)
         }
     }
 }

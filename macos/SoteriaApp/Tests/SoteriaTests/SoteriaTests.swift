@@ -1726,12 +1726,12 @@ final class SoteriaTests: XCTestCase {
         XCTAssertEqual(midArc.x, 50, accuracy: 0.01)
         XCTAssertEqual(midArc.y, 20, accuracy: 0.01)
 
-        // 7. Morphing WingmanHUDView (compact 332pt capsule -> auto-expanded capsule -> compact 3D Cloud Orb)
+        // 7. Morphing WingmanHUDView (compact 376pt capsule -> auto-expanded capsule -> compact 3D Cloud Orb)
         //    and pure-white headerless WingmanOnScreenReplyCard lay out cleanly in both light and dark modes
-        XCTAssertEqual(WingmanHUDView.preferredCapsuleWidth(for: ""), 332, accuracy: 0.5)
+        XCTAssertEqual(WingmanHUDView.preferredCapsuleWidth(for: ""), 376, accuracy: 0.5)
         let expandedCapsuleWidth = WingmanHUDView.preferredCapsuleWidth(for: "change the background of the text t")
         XCTAssertGreaterThan(expandedCapsuleWidth, 420)
-        XCTAssertLessThanOrEqual(expandedCapsuleWidth, 556)
+        XCTAssertLessThanOrEqual(expandedCapsuleWidth, 600)
 
         state.wingmanCompactOrbMode = false
         state.wingmanDraftPrompt = ""
@@ -1746,7 +1746,7 @@ final class SoteriaTests: XCTestCase {
                 .environment(\.colorScheme, scheme)
             )
             hudHost.layoutSubtreeIfNeeded()
-            XCTAssertGreaterThanOrEqual(hudHost.fittingSize.width, 332)
+            XCTAssertGreaterThanOrEqual(hudHost.fittingSize.width, 376)
             XCTAssertGreaterThanOrEqual(hudHost.fittingSize.height, 48)
 
             let replyText = "1. Quick Selection (W) is highlighted in the left toolbar. I'll use it to select the sharp blossoms."
@@ -3742,5 +3742,359 @@ final class SoteriaTests: XCTestCase {
         XCTAssertTrue(VoiceDictationManager.shouldDispatchAudioLevel(lastLevel: 0.2, newLevel: 0.5, elapsed: 0.04))
         // Clean decay back to zero always publishes immediately.
         XCTAssertTrue(VoiceDictationManager.shouldDispatchAudioLevel(lastLevel: 0.05, newLevel: 0.0, elapsed: 0.0))
+    }
+
+    @MainActor
+    func testAgentDiffBadgeVisibilityAndPreferredInspectorScope() {
+        XCTAssertFalse(AppState.shouldShowDiffBadge(added: 0, removed: 0))
+        XCTAssertTrue(AppState.shouldShowDiffBadge(added: 3, removed: 0))
+        XCTAssertTrue(AppState.shouldShowDiffBadge(added: 0, removed: 2))
+        XCTAssertTrue(AppState.shouldShowDiffBadge(added: 4, removed: 1))
+
+        XCTAssertEqual(AppState.preferredDiffScope(hasAgentChanges: true), "agent")
+        XCTAssertEqual(AppState.preferredDiffScope(hasAgentChanges: false), "uncommitted")
+
+        let suiteName = "in.himavarasagar.soteria.tests.agentdiff.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let state = AppState(defaults: defaults)
+
+        // With no active session and no agent diff, badge totals are zero and hidden.
+        XCTAssertEqual(state.activeThreadAgentAdded, 0)
+        XCTAssertEqual(state.activeThreadAgentRemoved, 0)
+        XCTAssertFalse(state.hasActiveThreadAgentChanges)
+
+        let repoDiff = WorkspaceDiffReport(
+            isGit: true,
+            root: "/tmp/repo",
+            branch: "main",
+            baseBranch: nil,
+            scope: "uncommitted",
+            totalAdded: 999,
+            totalRemoved: 500,
+            fileCount: 5,
+            untrackedCount: 1,
+            truncated: false,
+            files: []
+        )
+        let threadAgentDiff = WorkspaceDiffReport(
+            isGit: true,
+            root: "/tmp/repo",
+            branch: "main",
+            baseBranch: nil,
+            scope: "agent",
+            totalAdded: 12,
+            totalRemoved: 4,
+            fileCount: 1,
+            untrackedCount: 0,
+            truncated: false,
+            files: [
+                DiffFileItem(path: "src/main.rs", status: "M", added: 12, removed: 4, hunks: [])
+            ]
+        )
+
+        // Raw repo diff alone must NOT show the agent-authored diff pill.
+        state.workspaceDiff = repoDiff
+        XCTAssertFalse(state.hasActiveThreadAgentChanges)
+
+        // Once thread agent diff is present, badge tracks ONLY agent totals and Agent scope displays it.
+        state.agentDiff = threadAgentDiff
+        XCTAssertTrue(state.hasActiveThreadAgentChanges)
+        XCTAssertEqual(state.activeThreadAgentAdded, 12)
+        XCTAssertEqual(state.activeThreadAgentRemoved, 4)
+
+        state.diffScope = "agent"
+        XCTAssertEqual(state.displayedDiffReport?.scope, "agent")
+        XCTAssertEqual(state.displayedDiffReport?.totalAdded, 12)
+        XCTAssertEqual(state.displayedDiffReport?.totalRemoved, 4)
+
+        state.diffScope = "uncommitted"
+        XCTAssertEqual(state.displayedDiffReport?.scope, "uncommitted")
+        XCTAssertEqual(state.displayedDiffReport?.totalAdded, 999)
+    }
+
+    @MainActor
+    func testDockTileAnimatesFromCurrentStateAndStopsOnSettle() {
+        let mid = SoteriaDockTileView.interpolate(from: .open, to: .closed, progress: 0.5)
+        XCTAssertGreaterThan(mid.morph, 0.5) // ease-out cubic passes halfway > 0.5
+        XCTAssertLessThan(mid.morph, 1.0)
+        XCTAssertGreaterThan(mid.rotationDegrees, 90.0)
+        XCTAssertLessThan(mid.glyphScale, 1.0)
+
+        let tile = SoteriaDockTileView(frame: NSRect(x: 0, y: 0, width: 128, height: 128))
+        tile.snap(to: .closed)
+        XCTAssertEqual(tile.currentState, .closed)
+        XCTAssertFalse(tile.isAnimating)
+
+        // Start opening, then interrupt mid-flight to close from the current state (no snap).
+        tile.animate(to: .open, duration: 0.5, reduceMotion: false, dockTile: nil)
+        XCTAssertTrue(tile.isAnimating)
+        tile.stepAnimation(now: CACurrentMediaTime() + 0.2, dockTile: nil)
+        let interruptedMorph = tile.currentState.morph
+        XCTAssertGreaterThan(interruptedMorph, 0.0)
+        XCTAssertLessThan(interruptedMorph, 1.0)
+
+        var completed = false
+        tile.animate(to: .closed, duration: 0.2, reduceMotion: false, dockTile: nil) {
+            completed = true
+        }
+        // First tick starts exactly at the interrupted state.
+        XCTAssertEqual(tile.currentState.morph, interruptedMorph, accuracy: 0.02)
+        // Advancing past duration settles to exact target and stops timer (0% idle CPU).
+        tile.stepAnimation(now: CACurrentMediaTime() + 1.0, dockTile: nil)
+        XCTAssertEqual(tile.currentState, .closed)
+        XCTAssertFalse(tile.isAnimating)
+        XCTAssertTrue(completed)
+    }
+
+    func testVoiceDictationEncodeWAVHeaderAndPCM16Conversion() {
+        let pcm16 = VoiceDictationManager.float32ToPCM16([-1.5, -1.0, 0.0, 0.5, 1.0, 2.0])
+        XCTAssertEqual(pcm16[0], -32767)
+        XCTAssertEqual(pcm16[1], -32767)
+        XCTAssertEqual(pcm16[2], 0)
+        XCTAssertEqual(pcm16[3], 16384)
+        XCTAssertEqual(pcm16[4], 32767)
+        XCTAssertEqual(pcm16[5], 32767)
+
+        let wav = VoiceDictationManager.encodeWAV(pcm16: pcm16, sampleRate: 16_000)
+        XCTAssertEqual(wav.count, 44 + pcm16.count * 2)
+
+        func readASCII(_ offset: Int, _ length: Int) -> String {
+            String(data: wav.subdata(in: offset..<(offset + length)), encoding: .ascii) ?? ""
+        }
+        func readU32LE(_ offset: Int) -> UInt32 {
+            let b = [UInt8](wav.subdata(in: offset..<(offset + 4)))
+            return UInt32(b[0]) | (UInt32(b[1]) << 8) | (UInt32(b[2]) << 16) | (UInt32(b[3]) << 24)
+        }
+        func readU16LE(_ offset: Int) -> UInt16 {
+            let b = [UInt8](wav.subdata(in: offset..<(offset + 2)))
+            return UInt16(b[0]) | (UInt16(b[1]) << 8)
+        }
+
+        XCTAssertEqual(readASCII(0, 4), "RIFF")
+        XCTAssertEqual(readU32LE(4), UInt32(36 + pcm16.count * 2))
+        XCTAssertEqual(readASCII(8, 4), "WAVE")
+        XCTAssertEqual(readASCII(12, 4), "fmt ")
+        XCTAssertEqual(readU32LE(16), 16)
+        XCTAssertEqual(readU16LE(20), 1)
+        XCTAssertEqual(readU16LE(22), 1)
+        XCTAssertEqual(readU32LE(24), 16_000)
+        XCTAssertEqual(readU32LE(28), 32_000)
+        XCTAssertEqual(readU16LE(32), 2)
+        XCTAssertEqual(readU16LE(34), 16)
+        XCTAssertEqual(readASCII(36, 4), "data")
+        XCTAssertEqual(readU32LE(40), UInt32(pcm16.count * 2))
+
+        // Verify exact little-endian payload sample round-trip.
+        let sample4 = Int16(bitPattern: readU16LE(44 + 4 * 2))
+        XCTAssertEqual(sample4, 32767)
+        let sample0 = Int16(bitPattern: readU16LE(44))
+        XCTAssertEqual(sample0, -32767)
+    }
+
+    func testVoiceDictationAdaptiveVADThresholdAndEndpointing() {
+        XCTAssertEqual(VoiceDictationManager.defaultEndpointSilenceSeconds, 1.90, accuracy: 0.001)
+        XCTAssertEqual(VoiceDictationManager.clampEndpointSilence(0.10), 0.60, accuracy: 0.001)
+        XCTAssertEqual(VoiceDictationManager.clampEndpointSilence(5.00), 3.50, accuracy: 0.001)
+        XCTAssertEqual(VoiceDictationManager.clampEndpointSilence(1.25), 1.25, accuracy: 0.001)
+        XCTAssertEqual(VoiceDictationManager.clampEndpointSilence(.nan), 1.90, accuracy: 0.001)
+
+        // Default natural endpointing is 1.90s; short interrupts stay fast (<= 0.30s).
+        XCTAssertEqual(
+            VoiceDictationManager.silenceEndpointDuration(
+                for: "open Xcode and run the unit tests",
+                defaultSeconds: VoiceDictationManager.defaultEndpointSilenceSeconds
+            ),
+            1.90,
+            accuracy: 0.001
+        )
+        for interrupt in ["stop", "wait", "pause", "cancel", "resume"] {
+            XCTAssertLessThanOrEqual(
+                VoiceDictationManager.silenceEndpointDuration(
+                    for: interrupt,
+                    defaultSeconds: VoiceDictationManager.defaultEndpointSilenceSeconds
+                ),
+                0.30
+            )
+        }
+
+        // Higher sensitivity lowers VAD threshold; louder noise floor raises it within bounds.
+        let quietStrict = VoiceDictationManager.computeAdaptiveVADThreshold(noiseFloorRMS: 0.002, sensitivity: 0.1)
+        let quietSensitive = VoiceDictationManager.computeAdaptiveVADThreshold(noiseFloorRMS: 0.002, sensitivity: 0.9)
+        XCTAssertLessThan(quietSensitive, quietStrict)
+
+        let loudRoom = VoiceDictationManager.computeAdaptiveVADThreshold(noiseFloorRMS: 0.04, sensitivity: 0.55)
+        XCTAssertGreaterThan(loudRoom, quietStrict)
+        XCTAssertGreaterThanOrEqual(VoiceDictationManager.computeAdaptiveVADThreshold(noiseFloorRMS: 0.0, sensitivity: 1.0), 0.007)
+        XCTAssertLessThanOrEqual(VoiceDictationManager.computeAdaptiveVADThreshold(noiseFloorRMS: 1.0, sensitivity: 0.0), 0.085)
+    }
+
+    func testVoiceDictationContextualVocabularyAndFlushRules() {
+        let tooLong = String(repeating: "x", count: 80)
+        let manyExtras = (0..<120).map { "Term\($0)" }
+        let vocab = VoiceDictationManager.buildContextualVocabulary(
+            extra: ["  soteria ", "CustomTool", "", tooLong, "customtool"],
+            runningAppNames: ["Brave Browser", "Xcode"]
+        )
+        XCTAssertEqual(vocab.first, "soteria")
+        XCTAssertTrue(vocab.contains("CustomTool"))
+        XCTAssertEqual(vocab.filter { $0.lowercased() == "customtool" }.count, 1)
+        XCTAssertEqual(vocab.filter { $0.lowercased() == "soteria" }.count, 1)
+        XCTAssertTrue(vocab.contains("Brave Browser"))
+        XCTAssertTrue(vocab.contains("Wingman"))
+        XCTAssertFalse(vocab.contains(tooLong))
+
+        let capped = VoiceDictationManager.buildContextualVocabulary(extra: manyExtras, runningAppNames: [])
+        XCTAssertEqual(capped.count, 100)
+
+        XCTAssertTrue(VoiceDictationManager.shouldFlushFinalizedUtterance(isFinal: true, alreadySubmitted: false, transcript: "Open Brave"))
+        XCTAssertFalse(VoiceDictationManager.shouldFlushFinalizedUtterance(isFinal: true, alreadySubmitted: true, transcript: "Open Brave"))
+        XCTAssertFalse(VoiceDictationManager.shouldFlushFinalizedUtterance(isFinal: false, alreadySubmitted: false, transcript: "Open Brave"))
+        XCTAssertFalse(VoiceDictationManager.shouldFlushFinalizedUtterance(isFinal: true, alreadySubmitted: false, transcript: "okay"))
+    }
+
+    @MainActor
+    func testWingmanInputModeSTTEngineMuteAndControlDeckStateWiring() throws {
+        // Enum raw-value round-trips & metadata.
+        for mode in WingmanInputMode.allCases {
+            XCTAssertEqual(WingmanInputMode(rawValue: mode.rawValue), mode)
+            XCTAssertFalse(mode.label.isEmpty)
+        }
+        for engine in WingmanSTTEngine.allCases {
+            XCTAssertEqual(WingmanSTTEngine(rawValue: engine.rawValue), engine)
+            XCTAssertFalse(engine.label.isEmpty)
+            XCTAssertFalse(engine.shortLabel.isEmpty)
+        }
+        XCTAssertTrue(WingmanSTTEngine.cloudWhisper.isWhisper)
+        XCTAssertTrue(WingmanSTTEngine.localWhisper.isWhisper)
+        XCTAssertFalse(WingmanSTTEngine.appleEnhanced.isWhisper)
+        XCTAssertFalse(WingmanSTTEngine.appleOnDevice.isWhisper)
+
+        // AppState persisted defaults isolation + control wiring.
+        let suiteName = "soteria.test.wingman.controls.\(UUID().uuidString)"
+        let testDefaults = UserDefaults(suiteName: suiteName)!
+        defer { testDefaults.removePersistentDomain(forName: suiteName) }
+
+        let state = AppState(defaults: testDefaults)
+        XCTAssertEqual(state.wingmanInputMode, .handsFree)
+        XCTAssertEqual(state.wingmanSTTEngine, .appleEnhanced)
+        XCTAssertEqual(state.wingmanEndpointSilenceSeconds, 1.90, accuracy: 0.001)
+        XCTAssertFalse(state.isWingmanMuted)
+
+        state.setWingmanSTTEngine(.cloudWhisper)
+        XCTAssertEqual(state.wingmanSTTEngine, .cloudWhisper)
+        XCTAssertEqual(state.wingmanSTTEngineLabel, WingmanSTTEngine.cloudWhisper.shortLabel)
+        XCTAssertEqual(state.voice.activeEngineLabel, WingmanSTTEngine.cloudWhisper.shortLabel)
+
+        state.setWingmanSTTEngine(.appleOnDevice)
+        XCTAssertEqual(state.voice.activeEngineLabel, WingmanSTTEngine.appleOnDevice.shortLabel)
+
+        state.wingmanPartialTranscript = "open Safari"
+        state.toggleWingmanMute()
+        XCTAssertTrue(state.isWingmanMuted)
+        XCTAssertTrue(state.voice.isMuted)
+        XCTAssertEqual(state.wingmanPartialTranscript, "")
+        XCTAssertFalse(state.voice.isSpeechDetected)
+
+        state.toggleWingmanMute()
+        XCTAssertFalse(state.isWingmanMuted)
+        XCTAssertFalse(state.voice.isMuted)
+
+        state.setWingmanInputMode(.pushToTalk)
+        XCTAssertEqual(state.wingmanInputMode, .pushToTalk)
+        XCTAssertFalse(state.wingmanContinuousVoice)
+        state.setWingmanInputMode(.typeOnly)
+        XCTAssertEqual(state.wingmanInputMode, .typeOnly)
+        XCTAssertFalse(state.wingmanCompactOrbMode)
+
+        state.toggleWingmanControlDeck()
+        XCTAssertTrue(state.wingmanShowControlDeck)
+        state.toggleWingmanTranscriptDrawer()
+        XCTAssertTrue(state.wingmanShowTranscriptDrawer)
+
+        state.wingmanPartialTranscript = "testing partial"
+        state.discardWingmanPartialTranscript()
+        XCTAssertEqual(state.wingmanPartialTranscript, "")
+
+        // WingmanTranscriptEntry Codable round-trip.
+        let entry = WingmanTranscriptEntry(
+            role: .user,
+            text: "Open Xcode",
+            targetApp: "Xcode",
+            latencyMs: 214,
+            engine: "Whisper",
+            errorKind: nil,
+            canRetry: true
+        )
+        let encoded = try JSONEncoder().encode(entry)
+        let decoded = try JSONDecoder().decode(WingmanTranscriptEntry.self, from: encoded)
+        XCTAssertEqual(decoded.text, "Open Xcode")
+        XCTAssertEqual(decoded.targetApp, "Xcode")
+        XCTAssertEqual(decoded.latencyMs, 214)
+        XCTAssertEqual(decoded.engine, "Whisper")
+        XCTAssertTrue(decoded.canRetry)
+
+        state.wingmanTranscriptHistory = [decoded]
+        state.clearWingmanTranscriptHistory()
+        XCTAssertTrue(state.wingmanTranscriptHistory.isEmpty)
+    }
+
+    func testSafeCGWindowIDRejectsStatusBarOverflowValues() {
+        XCTAssertNil(OverlayClickGuard.safeCGWindowID(from: -1))
+        XCTAssertNil(OverlayClickGuard.safeCGWindowID(from: 0))
+        XCTAssertNil(OverlayClickGuard.safeCGWindowID(from: 0x1_0000_0000)) // NSStatusBarWindow crash value
+        XCTAssertNil(OverlayClickGuard.safeCGWindowID(from: Int.max))
+        XCTAssertEqual(OverlayClickGuard.safeCGWindowID(from: 1), 1)
+        XCTAssertEqual(OverlayClickGuard.safeCGWindowID(from: Int(UInt32.max)), UInt32.max)
+    }
+
+    func testSensitiveRedactionSkipsOccludedWindowsAndDevChatTitles() {
+        // Innocent dev/AI chat titles mentioning "API key" must NOT black out the window.
+        XCTAssertFalse(
+            LiveScreenStreamEngine.isSensitiveWindow(
+                ownerName: "Claude",
+                bundleID: "com.anthropic.claudefordesktop",
+                windowTitle: "API key manager in Rust — Claude"
+            )
+        )
+        XCTAssertTrue(
+            LiveScreenStreamEngine.isSensitiveWindow(
+                ownerName: "1Password",
+                bundleID: "com.1password.1password",
+                windowTitle: "Vault"
+            )
+        )
+        XCTAssertTrue(
+            LiveScreenStreamEngine.isSensitiveWindow(
+                ownerName: "Safari",
+                bundleID: "com.apple.Safari",
+                windowTitle: "Enter Master Password"
+            )
+        )
+
+        // Fully occluded sensitive window -> zero redaction boxes.
+        let behind = CGRect(x: 310, y: 254, width: 1119, height: 664)
+        let frontFull = CGRect(x: 0, y: 38, width: 1710, height: 996)
+        XCTAssertTrue(
+            LiveScreenStreamEngine.visibleUncoveredRects(target: behind, occluders: [frontFull]).isEmpty
+        )
+
+        // Partially occluded sensitive window -> redacts only the exposed strip(s).
+        let target = CGRect(x: 100, y: 100, width: 200, height: 100)
+        let frontLeft = CGRect(x: 0, y: 0, width: 200, height: 300)
+        let uncovered = LiveScreenStreamEngine.visibleUncoveredRects(target: target, occluders: [frontLeft])
+        XCTAssertEqual(uncovered.count, 1)
+        XCTAssertEqual(uncovered[0], CGRect(x: 200, y: 100, width: 100, height: 100))
+    }
+
+    func testWingmanSelfAuditClipboardPasteAndContextualApps() {
+        XCTAssertFalse(WingmanDesktopExecutor.shouldUseClipboardPaste(for: "hello world"))
+        XCTAssertTrue(WingmanDesktopExecutor.shouldUseClipboardPaste(for: String(repeating: "a", count: 40)))
+        XCTAssertTrue(WingmanDesktopExecutor.shouldUseClipboardPaste(for: "line 1\nline 2"))
+
+        let vocab = VoiceDictationManager.buildContextualVocabulary(extra: [], runningAppNames: ["Google Chrome"])
+        XCTAssertTrue(vocab.contains("Antigravity"))
+        XCTAssertTrue(vocab.contains("icon"))
+        XCTAssertTrue(vocab.contains("Google Chrome"))
     }
 }

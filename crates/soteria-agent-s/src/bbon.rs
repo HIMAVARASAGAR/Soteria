@@ -4,7 +4,8 @@
 use crate::aci::GroundedCommand;
 use crate::desktop_env::RgbaCanvas;
 use crate::formatters::{
-    FormatChecker, call_llm_formatted, split_thinking_response, thoughts_answer_tag_check,
+    FormatChecker, call_llm_formatted, evidence_answer_tag_check, integer_answer_check,
+    split_thinking_response,
 };
 use crate::memory::{BEHAVIOR_NARRATOR_SYSTEM_PROMPT, VLM_EVALUATOR_PROMPT_COMPARATIVE_BASELINE};
 use base64::Engine as _;
@@ -151,7 +152,7 @@ impl BehaviorNarrator {
 
         let checkers: Vec<FormatChecker> = vec![Box::new(|r| {
             let s = r.to_string();
-            Box::pin(async move { thoughts_answer_tag_check(&s).map_err(str::to_string) })
+            Box::pin(async move { evidence_answer_tag_check(&s).map_err(str::to_string) })
         })];
 
         let response = call_llm_formatted(
@@ -184,6 +185,34 @@ impl BehaviorNarrator {
             fact_answer: format!("Fact Caption from Screenshot {screenshot_num}: {ans}"),
         })
     }
+}
+
+/// Validates and parses a `ComparativeJudge` response strictly.
+/// Requires `<evidence>` (or `<summary>`/`<thoughts>`) + `<answer>` tags and an integer index
+/// within `1..=trajectory_count`, returning `(0_based_index, raw_answer, evidence)`.
+pub fn parse_comparative_judge_response(
+    response: &str,
+    trajectory_count: usize,
+) -> Result<(usize, String, String), String> {
+    if trajectory_count == 0 {
+        return Err("No trajectories to compare".into());
+    }
+    evidence_answer_tag_check(response)
+        .map_err(|e| format!("Invalid ComparativeJudge output: {e}"))?;
+    integer_answer_check(response).map_err(|e| format!("Invalid ComparativeJudge output: {e}"))?;
+    let (answer, evidence) = split_thinking_response(response);
+    let idx = answer.trim().parse::<usize>().map_err(|_| {
+        format!(
+            "Invalid ComparativeJudge integer index: `{}`",
+            answer.trim()
+        )
+    })?;
+    if idx < 1 || idx > trajectory_count {
+        return Err(format!(
+            "ComparativeJudge selected out-of-range trajectory index {idx} (expected 1..={trajectory_count})"
+        ));
+    }
+    Ok((idx - 1, answer, evidence))
 }
 
 pub struct ComparativeJudge;
@@ -231,16 +260,165 @@ impl ComparativeJudge {
             });
         }
 
-        let response = call_llm_formatted(provider, model, msgs, &[], Reasoning::Default, cancel)
+        let max_idx = trajectories.len();
+        let checkers: Vec<FormatChecker> = vec![
+            Box::new(|r| {
+                let s = r.to_string();
+                Box::pin(async move { evidence_answer_tag_check(&s).map_err(str::to_string) })
+            }),
+            Box::new(move |r| {
+                let s = r.to_string();
+                Box::pin(async move {
+                    integer_answer_check(&s).map_err(str::to_string)?;
+                    let (ans, _) = split_thinking_response(&s);
+                    let idx = ans
+                        .trim()
+                        .parse::<usize>()
+                        .map_err(|_| "Answer must be a valid integer index.".to_string())?;
+                    if idx < 1 || idx > max_idx {
+                        return Err(format!(
+                            "Selected index {idx} is out of range (expected 1..={max_idx})."
+                        ));
+                    }
+                    Ok(())
+                })
+            }),
+        ];
+
+        let response =
+            call_llm_formatted(provider, model, msgs, &checkers, Reasoning::Default, cancel)
+                .await
+                .map_err(|e| format!("ComparativeJudge failed: {e}"))?;
+        let (chosen, answer, evidence) =
+            parse_comparative_judge_response(&response, trajectories.len())?;
+        Ok((Some(chosen), answer, evidence))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use async_trait::async_trait;
+    use soteria_providers::{ProviderChatRequest, ProviderError, ProviderKind, StreamChunk};
+    use tokio::sync::mpsc;
+
+    struct StaticReplyProvider(String);
+
+    #[async_trait]
+    impl ProviderAdapter for StaticReplyProvider {
+        fn kind(&self) -> ProviderKind {
+            ProviderKind::OpenAiCompatible
+        }
+        fn model(&self) -> &str {
+            "judge-mock"
+        }
+        async fn stream_chat(
+            &self,
+            _req: ProviderChatRequest,
+            tx: mpsc::Sender<StreamChunk>,
+            _cancel: CancellationToken,
+        ) -> Result<(), ProviderError> {
+            let _ = tx.send(StreamChunk::TextDelta(self.0.clone())).await;
+            let _ = tx
+                .send(StreamChunk::Done {
+                    finish_reason: "stop".into(),
+                })
+                .await;
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn comparative_judge_parser_validates_tags_type_and_bounds() {
+        let valid =
+            "<evidence>Trajectory 2 completed search cleanly.</evidence>\n<answer>2</answer>";
+        assert_eq!(
+            parse_comparative_judge_response(valid, 3).unwrap(),
+            (
+                1,
+                "2".into(),
+                "Trajectory 2 completed search cleanly.".into()
+            )
+        );
+        let legacy = "<thoughts>Checked both outcomes.</thoughts>\n<answer>1</answer>";
+        assert_eq!(parse_comparative_judge_response(legacy, 2).unwrap().0, 0);
+        assert!(parse_comparative_judge_response("2", 3).is_err());
+        assert!(parse_comparative_judge_response("<answer>2</answer>", 3).is_err());
+        assert!(parse_comparative_judge_response("<evidence>ok</evidence>", 3).is_err());
+        assert!(
+            parse_comparative_judge_response("<evidence>ok</evidence><answer>two</answer>", 3)
+                .is_err()
+        );
+        assert!(
+            parse_comparative_judge_response("<evidence>ok</evidence><answer>0</answer>", 3)
+                .is_err()
+        );
+        assert!(
+            parse_comparative_judge_response("<evidence>ok</evidence><answer>4</answer>", 3)
+                .is_err()
+        );
+        assert!(
+            parse_comparative_judge_response("<evidence>ok</evidence><answer>1</answer>", 0)
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn comparative_judge_rejects_malformed_and_out_of_range_model_output() {
+        let trajs = vec![
+            TrajectorySummary {
+                label: "A".into(),
+                initial_screenshot_png: vec![],
+                final_screenshot_png: vec![],
+                fact_captions: vec!["a".into()],
+            },
+            TrajectorySummary {
+                label: "B".into(),
+                initial_screenshot_png: vec![],
+                final_screenshot_png: vec![],
+                fact_captions: vec!["b".into()],
+            },
+        ];
+
+        let bad_tag = StaticReplyProvider("just pick 1".into());
+        assert!(
+            ComparativeJudge::select_best_trajectory(
+                "task",
+                &trajs,
+                &bad_tag,
+                "judge-mock",
+                CancellationToken::new()
+            )
             .await
-            .map_err(|e| format!("ComparativeJudge failed: {e}"))?;
-        let (answer, thoughts) = split_thinking_response(&response);
-        let chosen = answer
-            .trim()
-            .parse::<usize>()
-            .ok()
-            .filter(|&idx| idx >= 1 && idx <= trajectories.len())
-            .map(|idx| idx - 1);
-        Ok((chosen, answer, thoughts))
+            .is_err()
+        );
+
+        let out_of_range =
+            StaticReplyProvider("<evidence>Pick third</evidence><answer>3</answer>".into());
+        assert!(
+            ComparativeJudge::select_best_trajectory(
+                "task",
+                &trajs,
+                &out_of_range,
+                "judge-mock",
+                CancellationToken::new()
+            )
+            .await
+            .is_err()
+        );
+
+        let ok = StaticReplyProvider("<evidence>B succeeded</evidence><answer>2</answer>".into());
+        let (chosen, ans, ev) = ComparativeJudge::select_best_trajectory(
+            "task",
+            &trajs,
+            &ok,
+            "judge-mock",
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(chosen, Some(1));
+        assert_eq!(ans, "2");
+        assert_eq!(ev, "B succeeded");
     }
 }

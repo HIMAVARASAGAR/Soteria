@@ -9,9 +9,7 @@
     <key>CFBundleExecutable</key>
     <string>Soteria</string>
     <key>CFBundleIconFile</key>
-    <string>AppIcon</string>
-    <key>CFBundleIconName</key>
-    <string>AppIcon</string>
+    <string>AppIcon.icns</string>
     <key>CFBundleIdentifier</key>
     <string>in.himavarasagar.soteria</string>
     <key>CFBundleInfoDictionaryVersion</key>

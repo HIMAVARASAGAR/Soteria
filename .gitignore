@@ -39,6 +39,12 @@ soteria-preview-*.png
 # Local verification scratch file
 /soteria-test.txt
 
+# Windows Tauri frontend build artifacts & dependencies
+windows/node_modules/
+windows/dist/
+windows/src-tauri/target/
+windows/src-tauri/binaries/
+
 # SwiftPM / macOS build artifacts
 macos/SoteriaApp/.build/
 .swiftpm/

@@ -5,6 +5,7 @@ use std::process::Command;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DiffScope {
+    Agent,
     Uncommitted,
     Branch,
 }
@@ -12,6 +13,7 @@ pub enum DiffScope {
 impl DiffScope {
     pub fn parse(raw: Option<&str>) -> Self {
         match raw.map(str::trim).unwrap_or("uncommitted") {
+            "agent" => Self::Agent,
             "branch" => Self::Branch,
             _ => Self::Uncommitted,
         }
@@ -19,6 +21,7 @@ impl DiffScope {
 
     pub fn as_str(self) -> &'static str {
         match self {
+            Self::Agent => "agent",
             Self::Uncommitted => "uncommitted",
             Self::Branch => "branch",
         }
@@ -342,6 +345,7 @@ pub fn compute_workspace_diff(
 
     let mut base_branch = None;
     let (numstat_raw, status_raw, diff_raw) = match scope {
+        DiffScope::Agent => (String::new(), String::new(), String::new()),
         DiffScope::Branch => {
             if let Some((cand, sha)) = resolve_base_branch(&repo) {
                 base_branch = Some(cand);
@@ -460,6 +464,103 @@ pub fn compute_workspace_diff(
         branch,
         base_branch,
         scope: scope.as_str().to_string(),
+        total_added,
+        total_removed,
+        file_count,
+        untracked_count,
+        truncated,
+        files,
+    }
+}
+
+/// Build a structured unified diff report strictly from a thread's persisted agent-authored
+/// baseline-to-latest snapshots (works in both git and non-git workspaces).
+pub fn compute_thread_agent_diff(
+    changes: &[soteria_storage::ThreadAgentChangeRecord],
+    workspace_root: Option<&Path>,
+    max_lines: usize,
+) -> WorkspaceDiffReport {
+    let root_path = workspace_root
+        .map(PathBuf::from)
+        .or_else(|| changes.first().map(|c| PathBuf::from(&c.workspace_path)))
+        .unwrap_or_default();
+    let repo = resolve_repo_root(&root_path);
+    let is_git = repo.is_some();
+    let branch = repo
+        .as_deref()
+        .and_then(|r| git_stdout(r, &["rev-parse", "--abbrev-ref", "HEAD"]))
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty() && s != "HEAD");
+
+    let mut files = Vec::with_capacity(changes.len());
+    let mut total_added = 0usize;
+    let mut total_removed = 0usize;
+    let mut untracked_count = 0usize;
+    let mut remaining_budget = max_lines;
+    let mut truncated = false;
+
+    for rec in changes {
+        let status = match (rec.baseline_exists, rec.latest_exists) {
+            (false, true) => {
+                untracked_count += 1;
+                "A".to_string()
+            }
+            (true, false) => "D".to_string(),
+            _ => "M".to_string(),
+        };
+        let old_text = if rec.baseline_exists {
+            rec.baseline_content.as_str()
+        } else {
+            ""
+        };
+        let new_text = if rec.latest_exists {
+            rec.latest_content.as_str()
+        } else {
+            ""
+        };
+        let mut hunks = Vec::new();
+        if remaining_budget > 0 {
+            let unified = similar::TextDiff::from_lines(old_text, new_text)
+                .unified_diff()
+                .context_radius(3)
+                .header(
+                    &format!("a/{}", rec.rel_path),
+                    &format!("b/{}", rec.rel_path),
+                )
+                .to_string();
+            let raw_with_git_header =
+                format!("diff --git a/{p} b/{p}\n{unified}", p = rec.rel_path);
+            let (mut parsed, did_trunc) =
+                parse_unified_diff(&raw_with_git_header, remaining_budget);
+            if did_trunc {
+                truncated = true;
+            }
+            if let Some(fh) = parsed.remove(&rec.rel_path) {
+                let used: usize = fh.iter().map(|h| h.lines.len()).sum();
+                remaining_budget = remaining_budget.saturating_sub(used);
+                hunks = fh;
+            }
+        } else {
+            truncated = true;
+        }
+        total_added += rec.added_lines;
+        total_removed += rec.removed_lines;
+        files.push(DiffFileEntry {
+            path: rec.rel_path.clone(),
+            status,
+            added: rec.added_lines,
+            removed: rec.removed_lines,
+            hunks,
+        });
+    }
+
+    let file_count = files.len();
+    WorkspaceDiffReport {
+        is_git,
+        root: repo.unwrap_or(root_path).display().to_string(),
+        branch,
+        base_branch: None,
+        scope: DiffScope::Agent.as_str().to_string(),
         total_added,
         total_removed,
         file_count,

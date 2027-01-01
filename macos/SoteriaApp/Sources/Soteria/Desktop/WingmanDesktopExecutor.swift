@@ -236,6 +236,137 @@ public enum WingmanDesktopExecutor {
                 "batched_count": 1,
             ]
 
+        case "focus_app":
+            let target = ((params["target"] as? String) ?? (params["app"] as? String) ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !target.isEmpty else {
+                return errorResponse(summary: "Missing target app name or bundle ID", errorKind: "invalid_input", execMs: elapsedMs(since: actionStart))
+            }
+            let targetLower = target.lowercased()
+            let running = NSWorkspace.shared.runningApplications.filter { $0.activationPolicy == .regular }
+            let matched = running.first {
+                ($0.bundleIdentifier?.lowercased() == targetLower)
+                    || ($0.localizedName?.lowercased() == targetLower)
+            } ?? running.first {
+                ($0.bundleIdentifier?.lowercased().contains(targetLower) == true)
+                    || ($0.localizedName?.lowercased().contains(targetLower) == true)
+            }
+            var activatedName = target
+            if let app = matched {
+                activatedName = app.localizedName ?? target
+                app.unhide()
+                let ok = ClickPhysics.activateAppAndWait(pid: app.processIdentifier, isCancelled: isCancelled)
+                if !ok {
+                    return errorResponse(summary: "Cancelled activating \(activatedName)", errorKind: "cancelled", execMs: elapsedMs(since: actionStart), targetApp: activatedName)
+                }
+            } else if let appURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: target)
+                ?? findApplicationURL(matchingName: target) {
+                let config = NSWorkspace.OpenConfiguration()
+                config.activates = true
+                let opened = try? await NSWorkspace.shared.openApplication(at: appURL, configuration: config)
+                activatedName = opened?.localizedName ?? appURL.deletingPathExtension().lastPathComponent
+                _ = ClickPhysics.sleepCancellable(ms: 250, isCancelled: isCancelled)
+            } else {
+                return errorResponse(summary: "App not found: \(target)", errorKind: "target_missing", execMs: elapsedMs(since: actionStart))
+            }
+            let execMs = elapsedMs(since: actionStart)
+            let snap = await screenStream.captureAdaptiveTurnContext(
+                minSettleMs: ClickPhysics.adaptiveSettleMinMs,
+                pollIntervalMs: ClickPhysics.adaptiveSettlePollMs,
+                stableAfterChangeMs: ClickPhysics.adaptiveSettleStableMs,
+                maxSettleMs: ClickPhysics.adaptiveSettleMaxMs,
+                isCancelled: isCancelled
+            )
+            return buildResponse(
+                ok: true,
+                summary: "Focused \(activatedName)",
+                appUsed: activatedName,
+                snapshot: (snap.jpegBase64, snap.summary),
+                execMs: execMs,
+                settleMs: snap.settleMs,
+                captureMs: snap.captureMs,
+                frameReused: snap.frameReused
+            )
+
+        case "quit_app":
+            let target = ((params["target"] as? String) ?? (params["app"] as? String) ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !target.isEmpty else {
+                return errorResponse(summary: "Missing target app name or bundle ID", errorKind: "invalid_input", execMs: elapsedMs(since: actionStart))
+            }
+            let targetLower = target.lowercased()
+            let myPID = ProcessInfo.processInfo.processIdentifier
+            let running = NSWorkspace.shared.runningApplications.filter {
+                $0.activationPolicy == .regular && $0.processIdentifier != myPID
+            }
+            guard let app = running.first(where: {
+                ($0.bundleIdentifier?.lowercased() == targetLower)
+                    || ($0.localizedName?.lowercased() == targetLower)
+            }) ?? running.first(where: {
+                ($0.bundleIdentifier?.lowercased().contains(targetLower) == true)
+                    || ($0.localizedName?.lowercased().contains(targetLower) == true)
+            }) else {
+                return errorResponse(summary: "Running app not found: \(target)", errorKind: "target_missing", execMs: elapsedMs(since: actionStart))
+            }
+            let quitName = app.localizedName ?? target
+            let didQuit = app.terminate()
+            let execMs = elapsedMs(since: actionStart)
+            let snap = screenStream.instantCachedTurnContextWithMeta()
+            return buildResponse(
+                ok: didQuit,
+                summary: didQuit ? "Quit \(quitName)" : "Could not quit \(quitName)",
+                appUsed: quitName,
+                snapshot: (snap.jpegBase64, snap.summary),
+                execMs: execMs,
+                captureMs: 0,
+                frameReused: snap.frameReused
+            )
+
+        case "read_os_context":
+            let front = NSWorkspace.shared.frontmostApplication
+            let frontName = front?.localizedName ?? "Desktop"
+            let frontBundle = front?.bundleIdentifier ?? ""
+            let frontPID = front?.processIdentifier ?? 0
+            let selectedText = readSelectedTextViaAX(pid: frontPID)
+            let activeURL = readActiveBrowserURL(bundleID: frontBundle)
+            let axControls = LiveScreenStreamEngine.snapshotFrontmostAXControls(pid: frontPID, maxItems: 22)
+            let runningApps = NSWorkspace.shared.runningApplications
+                .filter { $0.activationPolicy == .regular }
+                .compactMap { app -> String? in
+                    guard let name = app.localizedName, !name.isEmpty else { return nil }
+                    if let bid = app.bundleIdentifier, !bid.isEmpty {
+                        return "\(name) (\(bid))"
+                    }
+                    return name
+                }
+            var lines: [String] = []
+            lines.append("frontmost_app: \(frontName)\(frontBundle.isEmpty ? "" : " (\(frontBundle))") pid=\(frontPID)")
+            if let url = activeURL, !url.isEmpty {
+                lines.append("active_browser_url: \(url)")
+            }
+            if let sel = selectedText, !sel.isEmpty {
+                let clipped = sel.count > 1200 ? String(sel.prefix(1200)) + "…" : sel
+                lines.append("selected_text: \(clipped)")
+            }
+            if !axControls.isEmpty {
+                lines.append("ax_controls:\n" + axControls.map { "  - \($0)" }.joined(separator: "\n"))
+            }
+            if !runningApps.isEmpty {
+                lines.append("running_apps: " + runningApps.prefix(20).joined(separator: ", "))
+            }
+            let snap = screenStream.instantCachedTurnContextWithMeta()
+            var res = buildResponse(
+                ok: true,
+                summary: lines.joined(separator: "\n"),
+                appUsed: frontName,
+                snapshot: (snap.jpegBase64, snap.summary),
+                execMs: elapsedMs(since: actionStart),
+                captureMs: 0,
+                frameReused: snap.frameReused
+            )
+            res["screen_summary"] = lines.joined(separator: "\n") + "\n" + snap.summary
+            return res
+
         case "zoom_inspect":
             let pt = resolvedPoint ?? CGPoint(x: displayBounds.midX, y: displayBounds.midY)
             let norm = DisplayCoordinateMapper.displayPointToNormalized(pt, displayBounds: displayBounds)
@@ -578,7 +709,13 @@ public enum WingmanDesktopExecutor {
                 }
             }
 
-            if !postUnicodeTextHID(text, multilineUsesShiftReturn: submit, isCancelled: isCancelled) {
+            let inserted: Bool
+            if Self.shouldUseClipboardPaste(for: text) {
+                inserted = pasteTextViaClipboardPreservingPasteboard(text, isCancelled: isCancelled)
+            } else {
+                inserted = postUnicodeTextHID(text, multilineUsesShiftReturn: submit, isCancelled: isCancelled)
+            }
+            if !inserted {
                 if presentOverlays { overlay.flashInterruptFeedback(kind: .cancel) }
                 return errorResponse(summary: "Typing cancelled", errorKind: "cancelled", execMs: elapsedMs(since: actionStart), targetApp: appLabel)
             }
@@ -1103,6 +1240,116 @@ public enum WingmanDesktopExecutor {
     /// Splits Unicode text into safe UTF-16 chunks (<= 16 units, never splitting surrogate pairs).
     /// Cancellable between every chunk so long text typing aborts immediately on `stop` / `Esc`.
     @discardableResult
+    /// Returns `true` when pasting via clipboard (`⌘V`) is safer and dramatically faster than
+    /// keystroke-by-keystroke synthesis (long text or multiline passages).
+    public nonisolated static func shouldUseClipboardPaste(for text: String) -> Bool {
+        text.count > 32 || text.contains("\n")
+    }
+
+    private static func pasteTextViaClipboardPreservingPasteboard(
+        _ text: String,
+        isCancelled: () -> Bool
+    ) -> Bool {
+        if isCancelled() { return false }
+        let pb = NSPasteboard.general
+        let previousString = pb.string(forType: .string)
+        let savedChangeCount = pb.changeCount
+        pb.clearContents()
+        pb.setString(text, forType: .string)
+        let ourChangeCount = pb.changeCount
+        if !ClickPhysics.sleepCancellable(ms: 20, isCancelled: isCancelled) {
+            if pb.changeCount == ourChangeCount {
+                pb.clearContents()
+                if let previousString { pb.setString(previousString, forType: .string) }
+            }
+            return false
+        }
+        postHIDKey(keyCode: 9, flags: .maskCommand) // Cmd+V
+        // Restore previous clipboard shortly after the target app finishes reading the pasteboard.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
+            let current = NSPasteboard.general
+            if current.changeCount == ourChangeCount && current.changeCount != savedChangeCount {
+                current.clearContents()
+                if let previousString {
+                    current.setString(previousString, forType: .string)
+                }
+            }
+        }
+        return true
+    }
+
+    private static func findApplicationURL(matchingName name: String) -> URL? {
+        let fm = FileManager.default
+        let target = name.lowercased()
+        let dirs = [
+            URL(fileURLWithPath: "/Applications"),
+            URL(fileURLWithPath: "/System/Applications"),
+            URL(fileURLWithPath: "/System/Applications/Utilities"),
+            fm.homeDirectoryForCurrentUser.appendingPathComponent("Applications"),
+        ]
+        for dir in dirs {
+            guard let items = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) else { continue }
+            if let hit = items.first(where: {
+                $0.pathExtension.lowercased() == "app" &&
+                    $0.deletingPathExtension().lastPathComponent.lowercased() == target
+            }) {
+                return hit
+            }
+            if let fuzzy = items.first(where: {
+                $0.pathExtension.lowercased() == "app" &&
+                    $0.deletingPathExtension().lastPathComponent.lowercased().contains(target)
+            }) {
+                return fuzzy
+            }
+        }
+        return nil
+    }
+
+    private static func readSelectedTextViaAX(pid: pid_t) -> String? {
+        guard pid > 0, AXIsProcessTrusted() else { return nil }
+        let appElem = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(appElem, 0.08)
+        var focusedRef: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(appElem, kAXFocusedUIElementAttribute as CFString, &focusedRef) == .success,
+              let focusedObj = focusedRef else {
+            return nil
+        }
+        let focusedElem = unsafeBitCast(focusedObj, to: AXUIElement.self)
+        var roleRef: CFTypeRef?
+        if AXUIElementCopyAttributeValue(focusedElem, kAXRoleAttribute as CFString, &roleRef) == .success,
+           (roleRef as? String) == "AXSecureTextField" {
+            return nil
+        }
+        var selectedRef: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(focusedElem, kAXSelectedTextAttribute as CFString, &selectedRef) == .success,
+              let text = selectedRef as? String,
+              !text.isEmpty else {
+            return nil
+        }
+        return text
+    }
+
+    private static func readActiveBrowserURL(bundleID: String) -> String? {
+        let scriptSource: String?
+        switch bundleID.lowercased() {
+        case "com.google.chrome":
+            scriptSource = #"tell application "Google Chrome" to if (count of windows) > 0 then get URL of active tab of front window"#
+        case "com.brave.browser":
+            scriptSource = #"tell application "Brave Browser" to if (count of windows) > 0 then get URL of active tab of front window"#
+        case "com.apple.safari":
+            scriptSource = #"tell application "Safari" to if (count of windows) > 0 then get URL of front document"#
+        case "company.thebrowser.browser":
+            scriptSource = #"tell application "Arc" to if (count of windows) > 0 then get URL of active tab of front window"#
+        default:
+            scriptSource = nil
+        }
+        guard let src = scriptSource, let script = NSAppleScript(source: src) else { return nil }
+        var errInfo: NSDictionary?
+        let out = script.executeAndReturnError(&errInfo)
+        guard errInfo == nil else { return nil }
+        return out.stringValue
+    }
+
     public nonisolated static func postUnicodeTextHID(
         _ text: String,
         multilineUsesShiftReturn: Bool,

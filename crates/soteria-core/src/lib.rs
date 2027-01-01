@@ -1,5 +1,6 @@
 //! Core domain types, versioned semantic events, themes, redaction, and shared invariants for Soteria.
 
+pub mod agent_foundation;
 pub mod brand;
 pub mod events;
 pub mod redaction;

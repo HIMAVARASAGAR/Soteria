@@ -360,7 +360,9 @@ public struct WingmanHUDView: View {
 
     private var wingmanAccent: Color { SoteriaTheme.wingmanAccent }
     private var capsuleInk: Color { SoteriaTheme.textPrimary }
-    private var capsulePlaceholderInk: Color { SoteriaTheme.textTertiary }
+    private var capsulePlaceholderInk: Color {
+        SoteriaTheme.textSecondary.opacity(colorScheme == .dark ? 0.86 : 0.82)
+    }
 
     private var permissionsReady: Bool {
         privacy.screenRecordingGranted && privacy.accessibilityGranted
@@ -371,14 +373,14 @@ public struct WingmanHUDView: View {
     }
 
     /// Computes the dynamic auto-expanding stadium width:
-    /// starts compact at `332pt` (`|Control computer  🎙️ [■]`) and glides smoothly up to `556pt` as text grows.
+    /// starts compact at `376pt` to fit inline Mute/Deck/Orb/Stop controls cleanly and glides smoothly up to `600pt`.
     public static func preferredCapsuleWidth(for draftText: String) -> CGFloat {
         let trimmed = draftText
-        guard !trimmed.isEmpty else { return 332 }
+        guard !trimmed.isEmpty else { return 376 }
         let measured = (trimmed as NSString).size(
-            withAttributes: [.font: NSFont.systemFont(ofSize: 15.5, weight: .regular)]
+            withAttributes: [.font: NSFont.systemFont(ofSize: 15, weight: .regular)]
         ).width
-        return min(556, max(332, ceil(measured) + 196))
+        return min(600, max(376, ceil(measured) + 252))
     }
 
     private var capsuleWidth: CGFloat {
@@ -391,21 +393,58 @@ public struct WingmanHUDView: View {
         state.wingmanCompactOrbMode
     }
 
+    private var showPartialTranscriptPill: Bool {
+        !state.wingmanPartialTranscript.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            || (state.voice.isSpeechDetected && !state.isWingmanMuted)
+            || state.voice.isTranscribing
+    }
+
     private var hasAttachedDrawer: Bool {
         !permissionsReady || state.wingmanPendingApproval != nil || state.showWingmanWorkLog
     }
 
     public var body: some View {
-        VStack(alignment: .center, spacing: 10) {
+        VStack(alignment: .center, spacing: 9) {
+            // Hidden global panel keyboard shortcuts inside the keyable HUD
+            ZStack {
+                Button("") {
+                    SoteriaHaptics.alignment()
+                    state.toggleWingmanMute()
+                }
+                .keyboardShortcut("m", modifiers: [.command])
+
+                Button("") {
+                    SoteriaHaptics.alignment()
+                    state.toggleWingmanControlDeck()
+                }
+                .keyboardShortcut(".", modifiers: [.command])
+            }
+            .frame(width: 0, height: 0)
+            .opacity(0)
+            .accessibilityHidden(true)
+
             morphingLiquidGlassHUD
 
-            if state.showWingmanStatusCard {
+            if showPartialTranscriptPill {
+                WingmanPartialTranscriptPill()
+                    .environmentObject(state)
+                    .transition(.opacity.combined(with: .move(edge: .top)).combined(with: .scale(scale: 0.96, anchor: .top)))
+            }
+
+            if state.wingmanShowControlDeck {
+                WingmanQuickControlDeck(voice: state.voice)
+                    .environmentObject(state)
+                    .frame(width: 472)
+                    .transition(.opacity.combined(with: .move(edge: .top)).combined(with: .scale(scale: 0.97, anchor: .top)))
+            }
+
+            if state.showWingmanStatusCard && !state.wingmanShowTranscriptDrawer {
                 liveStatusCard
-                    .frame(width: 348)
+                    .frame(width: 376)
                     .transition(.opacity.combined(with: .move(edge: .top)))
             }
 
-            if let err = state.wingmanErrorMessage, !err.isEmpty {
+            if let err = state.wingmanErrorMessage, !err.isEmpty, !state.wingmanShowTranscriptDrawer {
                 HStack(spacing: 6) {
                     Image(systemName: "exclamationmark.triangle.fill")
                         .font(.system(size: 10.5))
@@ -414,6 +453,16 @@ public struct WingmanHUDView: View {
                         .font(.system(size: 11.5, weight: .medium))
                         .foregroundStyle(SoteriaTheme.textPrimary)
                         .lineLimit(2)
+                    Spacer(minLength: 4)
+                    if let lastUser = state.wingmanTranscriptHistory.last(where: { $0.role == .user }) {
+                        Button("Retry") {
+                            SoteriaHaptics.alignment()
+                            state.retryWingmanUtterance(lastUser)
+                        }
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(SoteriaTheme.wingmanAccent)
+                        .buttonStyle(.plain)
+                    }
                 }
                 .padding(.horizontal, 12)
                 .padding(.vertical, 6)
@@ -422,18 +471,28 @@ public struct WingmanHUDView: View {
                     RoundedRectangle(cornerRadius: 10, style: .continuous)
                         .strokeBorder(SoteriaTheme.warning.opacity(contrast == .increased ? 0.65 : 0.40), lineWidth: contrast == .increased ? 1.0 : 0.8)
                 )
-                .frame(maxWidth: 424)
+                .frame(maxWidth: 472)
                 .transition(.opacity.combined(with: .move(edge: .top)))
             }
 
-            if hasAttachedDrawer {
+            if state.wingmanShowTranscriptDrawer {
+                WingmanActivityDrawerView()
+                    .environmentObject(state)
+                    .frame(width: 472)
+                    .transition(.opacity.combined(with: .move(edge: .top)))
+            }
+
+            if hasAttachedDrawer && !state.wingmanShowTranscriptDrawer {
                 attachedCardsStack
-                    .frame(width: 424)
+                    .frame(width: 472)
                     .transition(.opacity.combined(with: .move(edge: .top)))
             }
         }
         .padding(.horizontal, 18)
-        .padding(.vertical, 16)
+        .padding(.vertical, 14)
+        .animation(SoteriaMotion.resolve(SoteriaMotion.snappy, reduceMotion: reduceMotion), value: showPartialTranscriptPill)
+        .animation(SoteriaMotion.resolve(SoteriaMotion.smooth, reduceMotion: reduceMotion), value: state.wingmanShowControlDeck)
+        .animation(SoteriaMotion.resolve(SoteriaMotion.smooth, reduceMotion: reduceMotion), value: state.wingmanShowTranscriptDrawer)
         .onChange(of: state.wingmanDraftPrompt) { _, _ in
             state.notifyUserEditedWingmanDraft()
             DispatchQueue.main.async {
@@ -449,6 +508,26 @@ public struct WingmanHUDView: View {
             }
         }
         .onChange(of: state.showWingmanStatusCard) { _, _ in
+            DispatchQueue.main.async {
+                state.refreshWingmanPanelLayout(focusInput: false)
+            }
+        }
+        .onChange(of: showPartialTranscriptPill) { _, _ in
+            DispatchQueue.main.async {
+                state.refreshWingmanPanelLayout(focusInput: false)
+            }
+        }
+        .onChange(of: state.wingmanShowControlDeck) { _, _ in
+            DispatchQueue.main.async {
+                state.refreshWingmanPanelLayout(focusInput: false)
+            }
+        }
+        .onChange(of: state.wingmanShowTranscriptDrawer) { _, _ in
+            DispatchQueue.main.async {
+                state.refreshWingmanPanelLayout(focusInput: false)
+            }
+        }
+        .onChange(of: state.wingmanTranscriptHistory.count) { _, _ in
             DispatchQueue.main.async {
                 state.refreshWingmanPanelLayout(focusInput: false)
             }
@@ -506,13 +585,18 @@ public struct WingmanHUDView: View {
                                         .foregroundStyle(capsuleInk.opacity(0.68))
                                 }
                                 .transition(.opacity.combined(with: .scale(scale: 0.88)))
+                            } else if state.isWingmanMuted && !state.isWingmanStreaming {
+                                Image(systemName: "mic.slash.fill")
+                                    .font(.system(size: 16, weight: .semibold))
+                                    .foregroundStyle(SoteriaTheme.danger)
+                                    .transition(.opacity.combined(with: .scale(scale: 0.86)))
                             } else if state.isWingmanStreaming && !state.isDictating {
                                 WingmanCircularWorkingGlyph()
                                     .transition(.opacity.combined(with: .scale(scale: 0.84)))
                             } else {
                                 WingmanCircularWaveformGlyph(
                                     audioLevel: state.dictationAudioLevel,
-                                    isListening: state.isDictating
+                                    isListening: state.isDictating && !state.isWingmanMuted
                                 )
                                 .transition(.opacity.combined(with: .scale(scale: 0.84)))
                             }
@@ -526,6 +610,24 @@ public struct WingmanHUDView: View {
                         withAnimation(SoteriaMotion.resolve(SoteriaMotion.snappy, reduceMotion: reduceMotion)) {
                             hoveringOrb = inside
                         }
+                    }
+
+                    // Subtle hover deck trigger affordance on the orb edge (zero clutter at rest)
+                    if hoveringOrb {
+                        Button {
+                            SoteriaHaptics.alignment()
+                            state.toggleWingmanControlDeck()
+                        } label: {
+                            Image(systemName: state.wingmanShowControlDeck ? "chevron.up" : "slider.horizontal.3")
+                                .font(.system(size: 8.5, weight: .bold))
+                                .foregroundStyle(state.wingmanShowControlDeck ? SoteriaTheme.wingmanAccent : SoteriaTheme.textPrimary)
+                                .frame(width: 20, height: 20)
+                                .soteriaMaterialSurface(role: .floating, in: Circle())
+                        }
+                        .buttonStyle(.plain)
+                        .offset(x: orbSize * 0.36, y: orbSize * 0.34)
+                        .help("Toggle Quick-Control Deck (⌘.)")
+                        .transition(.scale(scale: 0.78).combined(with: .opacity))
                     }
 
                     // Tiny hover stop affordance badge when actively streaming
@@ -550,22 +652,56 @@ public struct WingmanHUDView: View {
                 .animation(SoteriaMotion.resolve(SoteriaMotion.smooth, reduceMotion: reduceMotion), value: amp)
                 .transition(.opacity.combined(with: .scale(scale: 0.88)))
             } else {
-                HStack(spacing: 10) {
+                HStack(spacing: 6) {
+                    // Compact live waveform / engine indicator chip on left
+                    Button {
+                        SoteriaHaptics.alignment()
+                        state.toggleWingmanControlDeck()
+                    } label: {
+                        HStack(spacing: 4.5) {
+                            if state.isWingmanMuted {
+                                Image(systemName: "mic.slash.fill")
+                                    .font(.system(size: 9.5, weight: .semibold))
+                                    .foregroundStyle(SoteriaTheme.danger)
+                            } else {
+                                WingmanMiniWaveform(
+                                    audioLevel: state.dictationAudioLevel,
+                                    isActive: state.isDictating || state.voice.isSpeechDetected,
+                                    tint: (state.isDictating || state.voice.isSpeechDetected) ? wingmanAccent : SoteriaTheme.textSecondary,
+                                    maxHeight: 11
+                                )
+                            }
+                            Text(state.isWingmanMuted ? "Muted" : state.wingmanSTTEngine.shortLabel)
+                                .font(.system(size: 9.5, weight: .semibold))
+                                .foregroundStyle(state.isWingmanMuted ? SoteriaTheme.danger : SoteriaTheme.textPrimary.opacity(0.88))
+                                .lineLimit(1)
+                                .fixedSize()
+                        }
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 4)
+                        .background(
+                            state.isWingmanMuted ? SoteriaTheme.dangerSoft : SoteriaTheme.surfaceHover,
+                            in: Capsule()
+                        )
+                    }
+                    .buttonStyle(TactileButtonStyle(cornerRadius: 10, hoverFill: SoteriaTheme.selectedWash, pressedScale: 0.95))
+                    .help("Speech engine & controls (⌘.)")
+
                     ZStack(alignment: .leading) {
                         if state.wingmanDraftPrompt.isEmpty {
-                            HStack(spacing: 7) {
+                            HStack(spacing: 6) {
                                 if state.isWingmanStreaming || state.wingmanTaskPhase == .running {
                                     ProgressView()
                                         .controlSize(.mini)
                                         .scaleEffect(0.75)
                                     Text(state.wingmanTaskGoal.isEmpty ? "Thinking…" : state.wingmanTaskGoal)
-                                        .font(.system(size: 14.5, weight: .medium))
+                                        .font(.system(size: 14, weight: .medium))
                                         .foregroundStyle(capsuleInk.opacity(0.78))
                                         .lineLimit(1)
                                         .truncationMode(.tail)
                                 } else {
                                     Text(capsulePlaceholder)
-                                        .font(.system(size: 15.5, weight: .regular))
+                                        .font(.system(size: 14.5, weight: .regular))
                                         .foregroundStyle(capsulePlaceholderInk)
                                         .lineLimit(1)
                                 }
@@ -575,7 +711,7 @@ public struct WingmanHUDView: View {
 
                         TextField("", text: $state.wingmanDraftPrompt)
                             .textFieldStyle(.plain)
-                            .font(.system(size: 15.5, weight: .regular))
+                            .font(.system(size: 14.5, weight: .regular))
                             .foregroundStyle(capsuleInk)
                             .tint(wingmanAccent)
                             .focused($promptFocused)
@@ -587,51 +723,114 @@ public struct WingmanHUDView: View {
 
                     if screenStream.redactedWindowCount > 0 {
                         Image(systemName: "lock.shield.fill")
-                            .font(.system(size: 12, weight: .semibold))
+                            .font(.system(size: 11.5, weight: .semibold))
                             .foregroundStyle(SoteriaTheme.textSecondary)
                             .help("\(screenStream.redactedWindowCount) sensitive window(s) masked from live screen feed")
                     }
 
-                    // Clean outline microphone icon (`🎙️`) -> morphs into 52x52 round voice orb (`⌘D`)
+                    // Mute / Unmute Mic (⌘M)
+                    Button {
+                        SoteriaHaptics.alignment()
+                        state.toggleWingmanMute()
+                    } label: {
+                        Image(systemName: state.isWingmanMuted ? "mic.slash.fill" : "mic")
+                            .font(.system(size: 13.5, weight: .medium))
+                            .foregroundStyle(state.isWingmanMuted ? SoteriaTheme.danger : capsuleInk.opacity(0.76))
+                            .frame(width: 26, height: 28)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(TactileButtonStyle(cornerRadius: 10, isActive: state.isWingmanMuted, activeFill: SoteriaTheme.dangerSoft))
+                    .help(state.isWingmanMuted ? "Unmute mic (⌘M)" : "Mute mic (⌘M)")
+
+                    // Pause / Resume live whenever running or paused
+                    if state.wingmanTaskPhase == .running || state.wingmanTaskPhase == .paused {
+                        Button {
+                            SoteriaHaptics.alignment()
+                            state.toggleWingmanPauseResume()
+                        } label: {
+                            Image(systemName: state.wingmanTaskPhase == .paused ? "play.fill" : "pause.fill")
+                                .font(.system(size: 11, weight: .bold))
+                                .foregroundStyle(state.wingmanTaskPhase == .paused ? wingmanAccent : capsuleInk.opacity(0.84))
+                                .frame(width: 26, height: 28)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(
+                            TactileButtonStyle(
+                                cornerRadius: 10,
+                                isActive: state.wingmanTaskPhase == .paused,
+                                activeFill: wingmanAccent.opacity(0.16)
+                            )
+                        )
+                        .help(state.wingmanTaskPhase == .paused ? "Resume task" : "Pause task")
+                    }
+
+                    // Quick-Control Deck toggle (⌘.)
+                    Button {
+                        SoteriaHaptics.alignment()
+                        state.toggleWingmanControlDeck()
+                    } label: {
+                        Image(systemName: "slider.horizontal.3")
+                            .font(.system(size: 13, weight: .medium))
+                            .foregroundStyle(state.wingmanShowControlDeck ? wingmanAccent : capsuleInk.opacity(0.76))
+                            .frame(width: 26, height: 28)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(
+                        TactileButtonStyle(
+                            cornerRadius: 10,
+                            isActive: state.wingmanShowControlDeck,
+                            activeFill: wingmanAccent.opacity(0.14)
+                        )
+                    )
+                    .help("Toggle Quick-Control Deck (⌘.)")
+
+                    // Orb toggle (⌘D)
                     Button {
                         state.toggleWingmanVoiceOrb()
                     } label: {
-                        Image(systemName: state.isDictating ? "waveform" : "mic")
-                            .font(.system(size: 16.5, weight: .medium))
-                            .foregroundStyle(state.isDictating ? wingmanAccent : capsuleInk.opacity(0.84))
-                            .frame(width: 28, height: 32)
+                        Image(systemName: "waveform")
+                            .font(.system(size: 13.5, weight: .medium))
+                            .foregroundStyle(state.isDictating ? wingmanAccent : capsuleInk.opacity(0.76))
+                            .frame(width: 26, height: 28)
                             .contentShape(Rectangle())
                     }
-                    .buttonStyle(.plain)
-                    .help("Speak to Wingman (⌘D)")
+                    .buttonStyle(TactileButtonStyle(cornerRadius: 10))
+                    .help("Switch to compact voice orb (⌘D)")
 
-                    // High-contrast circular stop / close button (`[■]`)
-                    if showStopCircleInCapsule {
-                        Button {
-                            if state.isWingmanStreaming {
-                                Task { await state.cancelWingmanTurn() }
-                            } else if state.isDictating {
-                                state.muteAndExpandWingmanBar()
+                    // High-contrast circular Send / Stop morph button
+                    Button {
+                        if hasDraft && !state.isWingmanStreaming {
+                            SoteriaHaptics.alignment()
+                            state.submitWingmanDraftFromUI()
+                        } else if state.isWingmanStreaming {
+                            Task { await state.cancelWingmanTurn() }
+                        } else if state.isDictating {
+                            state.muteAndExpandWingmanBar()
+                        } else {
+                            state.exitWingman(expandMainWindow: false)
+                        }
+                    } label: {
+                        ZStack {
+                            Circle()
+                                .fill(hasDraft && !state.isWingmanStreaming ? wingmanAccent : SoteriaTheme.textPrimary)
+                                .frame(width: 32, height: 32)
+                            if hasDraft && !state.isWingmanStreaming {
+                                Image(systemName: "arrow.up")
+                                    .font(.system(size: 13, weight: .bold))
+                                    .foregroundStyle(SoteriaTheme.onAccent)
                             } else {
-                                state.exitWingman(expandMainWindow: false)
-                            }
-                        } label: {
-                            ZStack {
-                                Circle()
-                                    .fill(SoteriaTheme.textPrimary)
-                                    .frame(width: 33, height: 33)
                                 RoundedRectangle(cornerRadius: 2.3, style: .continuous)
                                     .fill(SoteriaTheme.invertedInk)
                                     .frame(width: 10.5, height: 10.5)
                             }
                         }
-                        .buttonStyle(.plain)
-                        .help(state.isWingmanStreaming ? "Stop Wingman (Esc × 2)" : "Close Wingman (Esc)")
-                        .transition(.scale(scale: 0.85).combined(with: .opacity))
+                        .contentTransition(.symbolEffect(.replace))
                     }
+                    .buttonStyle(TactileButtonStyle(cornerRadius: 16, hoverFill: nil, pressedScale: 0.92))
+                    .help(hasDraft && !state.isWingmanStreaming ? "Send (↩)" : (state.isWingmanStreaming ? "Stop Wingman (Esc × 2)" : "Close Wingman (Esc)"))
                 }
-                .padding(.leading, 21)
-                .padding(.trailing, showStopCircleInCapsule ? 8 : 16)
+                .padding(.leading, 9)
+                .padding(.trailing, 8)
                 .transition(.opacity)
             }
         }
@@ -647,9 +846,9 @@ public struct WingmanHUDView: View {
                             .fill(
                                 LinearGradient(
                                     colors: [
-                                        SoteriaTheme.elevated.opacity(isDark ? 0.56 : 0.64),
-                                        SoteriaTheme.elevated.opacity(isDark ? 0.34 : 0.38),
-                                        SoteriaTheme.elevated.opacity(isDark ? 0.46 : 0.52),
+                                        SoteriaTheme.elevated.opacity(isDark ? 0.78 : 0.72),
+                                        SoteriaTheme.elevated.opacity(isDark ? 0.68 : 0.56),
+                                        SoteriaTheme.elevated.opacity(isDark ? 0.74 : 0.66),
                                     ],
                                     startPoint: .top,
                                     endPoint: .bottom
@@ -819,6 +1018,12 @@ public struct WingmanHUDView: View {
         }
         if state.isOverlayPaused {
             return "Paused — type to resume…"
+        }
+        if state.isWingmanMuted {
+            return "Mic muted — type command…"
+        }
+        if state.wingmanInputMode == .pushToTalk {
+            return "Hold to talk or type…"
         }
         return "Control computer"
     }

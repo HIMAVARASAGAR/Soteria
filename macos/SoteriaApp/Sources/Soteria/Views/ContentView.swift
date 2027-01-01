@@ -352,6 +352,9 @@ private struct SidebarRail: View {
                 diffAdded: project.diffAdded,
                 diffRemoved: project.diffRemoved,
                 diffFiles: project.diffFiles,
+                agentAdded: project.agentAdded,
+                agentRemoved: project.agentRemoved,
+                agentFiles: project.agentFiles,
                 sessions: matchingSessions
             )
         }
@@ -692,16 +695,16 @@ private struct ProjectFolderRow: View {
                     }
                     .buttonStyle(TactileButtonStyle(cornerRadius: 6, hoverFill: SoteriaTheme.selectedWash))
                     .help("New chat in \(displayName)")
-                } else if project.diffAdded > 0 || project.diffRemoved > 0 {
+                } else if AppState.shouldShowDiffBadge(added: project.agentAdded, removed: project.agentRemoved) {
                     HStack(spacing: 2.5) {
-                        if project.diffAdded > 0 {
-                            Text("+\(Self.compactDiffCount(project.diffAdded))")
+                        if project.agentAdded > 0 {
+                            Text("+\(Self.compactDiffCount(project.agentAdded))")
                                 .foregroundStyle(SoteriaTheme.diffAddInk)
                                 .contentTransition(.numericText())
                                 .lineLimit(1)
                         }
-                        if project.diffRemoved > 0 {
-                            Text("-\(Self.compactDiffCount(project.diffRemoved))")
+                        if project.agentRemoved > 0 {
+                            Text("-\(Self.compactDiffCount(project.agentRemoved))")
                                 .foregroundStyle(SoteriaTheme.diffDelInk)
                                 .contentTransition(.numericText())
                                 .lineLimit(1)
@@ -711,8 +714,8 @@ private struct ProjectFolderRow: View {
                     .lineLimit(1)
                     .fixedSize(horizontal: true, vertical: false)
                     .layoutPriority(1)
-                    .animation(SoteriaMotion.resolve(SoteriaMotion.snappy, reduceMotion: reduceMotion), value: project.diffAdded)
-                    .animation(SoteriaMotion.resolve(SoteriaMotion.snappy, reduceMotion: reduceMotion), value: project.diffRemoved)
+                    .animation(SoteriaMotion.resolve(SoteriaMotion.snappy, reduceMotion: reduceMotion), value: project.agentAdded)
+                    .animation(SoteriaMotion.resolve(SoteriaMotion.snappy, reduceMotion: reduceMotion), value: project.agentRemoved)
                 }
             }
             .padding(.horizontal, 9)
@@ -863,6 +866,23 @@ private struct SidebarChatRow: View {
                         .foregroundStyle(SoteriaTheme.accent)
                         .symbolEffect(.pulse, options: .repeating, isActive: !reduceMotion)
                         .help("Soteria is working in this thread")
+                } else if AppState.shouldShowDiffBadge(added: session.agentAdded, removed: session.agentRemoved) {
+                    HStack(spacing: 2.5) {
+                        if session.agentAdded > 0 {
+                            Text("+\(session.agentAdded)")
+                                .foregroundStyle(SoteriaTheme.diffAddInk)
+                                .contentTransition(.numericText())
+                                .lineLimit(1)
+                        }
+                        if session.agentRemoved > 0 {
+                            Text("-\(session.agentRemoved)")
+                                .foregroundStyle(SoteriaTheme.diffDelInk)
+                                .contentTransition(.numericText())
+                                .lineLimit(1)
+                        }
+                    }
+                    .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                    .fixedSize(horizontal: true, vertical: false)
                 } else if !timestamp.isEmpty {
                     Text(timestamp)
                         .font(.system(size: 10.5))
@@ -1245,22 +1265,27 @@ private struct MainConversationPane: View {
                 // Top-right grouped glass capsule + circular inspector toggle
                 HStack(spacing: 7) {
                     HStack(spacing: 1) {
-                        if let diff = state.workspaceDiff, diff.isGit, (diff.totalAdded > 0 || diff.totalRemoved > 0) {
+                        if state.hasActiveThreadAgentChanges {
                             Button {
                                 SoteriaHaptics.alignment()
                                 withAnimation(SoteriaMotion.resolve(SoteriaMotion.gentle, reduceMotion: reduceMotion)) {
+                                    state.diffScope = "agent"
                                     state.inspectorTab = .changes
                                     state.isInspectorVisible = true
                                 }
-                                Task { await state.refreshWorkspaceDiff() }
+                                Task { await state.refreshWorkspaceDiff(scope: "agent") }
                             } label: {
-                                DiffStatBadge(added: diff.totalAdded, removed: diff.totalRemoved, compact: true)
-                                    .padding(.horizontal, 8)
-                                    .frame(height: 26)
-                                    .contentShape(Rectangle())
+                                DiffStatBadge(
+                                    added: state.activeThreadAgentAdded,
+                                    removed: state.activeThreadAgentRemoved,
+                                    compact: true
+                                )
+                                .padding(.horizontal, 8)
+                                .frame(height: 26)
+                                .contentShape(Rectangle())
                             }
                             .buttonStyle(TactileButtonStyle(cornerRadius: 13))
-                            .help("Open Changes Inspector (⌘⇧D)")
+                            .help("Open Agent Changes (⌘⇧D)")
 
                             Rectangle()
                                 .fill(SoteriaTheme.hairline)

@@ -1,3 +1,4 @@
+import AVFoundation
 import Speech
 import SwiftUI
 
@@ -39,6 +40,7 @@ struct ComputerUseSettingsSection: View {
                 noProvidersRow
             }
 
+            voiceTranscriptionGroup
             preferencesGroup
             openWindowsGroup
             recordedWorkGroup
@@ -46,8 +48,10 @@ struct ComputerUseSettingsSection: View {
         }
         .onAppear {
             syncDraftFromState()
+            state.voice.refreshAvailableMicrophones()
             Task {
                 await state.refreshComputerUse()
+                await state.refreshWingmanSTTStatus()
                 syncDraftFromState()
                 if state.shouldAutoRefreshModels() {
                     await state.refreshModelCatalog(live: true)
@@ -332,6 +336,420 @@ struct ComputerUseSettingsSection: View {
         }
     }
 
+    // MARK: - Voice & Transcription (Enterprise STT + TTS)
+
+    private var sttAvailabilityBadge: (label: String, color: Color) {
+        let st = state.wingmanSTTStatus
+        switch state.wingmanSTTEngine {
+        case .appleEnhanced:
+            return (st.appleEnhanced ? "Ready" : "Unavailable", st.appleEnhanced ? SoteriaTheme.success : SoteriaTheme.amber)
+        case .appleOnDevice:
+            return (st.appleOnDevice ? "Offline ready" : "Download needed", st.appleOnDevice ? SoteriaTheme.success : SoteriaTheme.amber)
+        case .cloudWhisper:
+            if st.cloudWhisperReady {
+                let prov = st.cloudProvider.map { "Ready · \($0)" } ?? "Ready"
+                return (prov, SoteriaTheme.success)
+            }
+            return ("API key needed", SoteriaTheme.amber)
+        case .localWhisper:
+            if st.localWhisperReady {
+                let backend = st.localWhisperBackend.map { "Ready · \($0)" } ?? "Ready"
+                return (backend, SoteriaTheme.success)
+            }
+            return ("Not detected", SoteriaTheme.amber)
+        }
+    }
+
+    private var voiceTranscriptionGroup: some View {
+        let badge = sttAvailabilityBadge
+        let availableVoices = state.speech.availableVoices()
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                SettingsGroupTitle("Voice & Transcription")
+                Spacer()
+                HStack(spacing: 5) {
+                    Circle()
+                        .fill(badge.color)
+                        .frame(width: 6, height: 6)
+                    Text(badge.label)
+                        .font(.system(size: 11, weight: .medium, design: .monospaced))
+                        .foregroundStyle(SoteriaTheme.textSecondary)
+                }
+            }
+
+            SettingsCard {
+                VStack(spacing: 0) {
+                    // Input Microphone + Refresh + Test Dictation
+                    HStack(spacing: 10) {
+                        Text("Microphone")
+                            .font(.system(size: 13, weight: .medium))
+                            .foregroundStyle(SoteriaTheme.textPrimary)
+
+                        Spacer(minLength: 8)
+
+                        Picker(
+                            "",
+                            selection: Binding<String>(
+                                get: { state.wingmanSelectedMicID ?? "" },
+                                set: { next in state.selectWingmanMicrophone(next.isEmpty ? nil : next) }
+                            )
+                        ) {
+                            Text("System Default").tag("")
+                            ForEach(state.voice.availableMicrophones) { dev in
+                                Text(dev.isDefault ? "\(dev.name) (Default)" : dev.name).tag(dev.id)
+                            }
+                        }
+                        .labelsHidden()
+                        .frame(width: 220)
+
+                        Button {
+                            SoteriaHaptics.alignment()
+                            state.voice.refreshAvailableMicrophones()
+                        } label: {
+                            Image(systemName: "arrow.clockwise")
+                                .font(.system(size: 11, weight: .medium))
+                        }
+                        .buttonStyle(SoteriaIconButtonStyle(size: 26, cornerRadius: 6))
+                        .help("Refresh available microphones")
+                    }
+                    .padding(.horizontal, 16)
+                    .frame(height: 44)
+
+                    HairlineSeparator()
+
+                    // Live RMS meter + Test Dictation button
+                    HStack(spacing: 12) {
+                        Text("Input level")
+                            .font(.system(size: 12.5, weight: .medium))
+                            .foregroundStyle(SoteriaTheme.textSecondary)
+
+                        GeometryReader { geo in
+                            let level = min(max(state.dictationAudioLevel, 0), 1)
+                            ZStack(alignment: .leading) {
+                                Capsule()
+                                    .fill(SoteriaTheme.well)
+                                    .overlay(Capsule().strokeBorder(SoteriaTheme.hairlineBorder, lineWidth: 1))
+                                Capsule()
+                                    .fill(
+                                        level > 0.04
+                                            ? SoteriaTheme.accent
+                                            : SoteriaTheme.textTertiary.opacity(0.35)
+                                    )
+                                    .frame(width: max(6, geo.size.width * level))
+                                    .animation(
+                                        SoteriaMotion.resolve(SoteriaMotion.snappy, reduceMotion: reduceMotion),
+                                        value: level
+                                    )
+                            }
+                        }
+                        .frame(height: 8)
+
+                        Button {
+                            SoteriaHaptics.alignment()
+                            state.testWingmanMicrophone()
+                        } label: {
+                            HStack(spacing: 5) {
+                                Image(systemName: state.wingmanIsTestingMic ? "stop.fill" : "waveform")
+                                    .font(.system(size: 10.5, weight: .semibold))
+                                Text(state.wingmanIsTestingMic ? "Stop Test" : "Test Dictation")
+                            }
+                        }
+                        .buttonStyle(SoteriaSecondaryButtonStyle())
+                    }
+                    .padding(.horizontal, 16)
+                    .frame(height: 42)
+
+                    if !state.wingmanMicTestResult.isEmpty || state.wingmanIsTestingMic {
+                        HStack(spacing: 8) {
+                            Text(state.wingmanMicTestResult.isEmpty ? "Listening… speak a short phrase" : state.wingmanMicTestResult)
+                                .font(.system(size: 11.5, design: .monospaced))
+                                .foregroundStyle(state.wingmanMicTestResult.isEmpty ? SoteriaTheme.textTertiary : SoteriaTheme.textPrimary)
+                                .lineLimit(2)
+                                .textSelection(.enabled)
+                            Spacer(minLength: 6)
+                            Text(state.wingmanSTTEngineLabel)
+                                .font(.system(size: 10, weight: .medium, design: .monospaced))
+                                .foregroundStyle(SoteriaTheme.accent)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(SoteriaTheme.accentSoft, in: Capsule())
+                            if let ms = state.wingmanMicTestLatencyMs {
+                                Text("\(ms)ms")
+                                    .font(.system(size: 10, design: .monospaced))
+                                    .foregroundStyle(SoteriaTheme.textTertiary)
+                            }
+                        }
+                        .padding(.horizontal, 16)
+                        .padding(.bottom, 10)
+                    }
+
+                    HairlineSeparator()
+
+                    // Input Mode
+                    HStack(spacing: 12) {
+                        Text("Input mode")
+                            .font(.system(size: 13, weight: .medium))
+                            .foregroundStyle(SoteriaTheme.textPrimary)
+                        Spacer()
+                        Picker(
+                            "",
+                            selection: Binding<WingmanInputMode>(
+                                get: { state.wingmanInputMode },
+                                set: { state.setWingmanInputMode($0) }
+                            )
+                        ) {
+                            Text("Hands-Free").tag(WingmanInputMode.handsFree)
+                            Text("Push-to-Talk").tag(WingmanInputMode.pushToTalk)
+                            Text("Type Only").tag(WingmanInputMode.typeOnly)
+                        }
+                        .pickerStyle(.segmented)
+                        .frame(width: 268)
+                    }
+                    .padding(.horizontal, 16)
+                    .frame(height: 42)
+
+                    HairlineSeparator()
+
+                    // STT Engine Picker
+                    HStack(spacing: 12) {
+                        Text("Transcription engine")
+                            .font(.system(size: 13, weight: .medium))
+                            .foregroundStyle(SoteriaTheme.textPrimary)
+                        Spacer()
+                        Picker(
+                            "",
+                            selection: Binding<WingmanSTTEngine>(
+                                get: { state.wingmanSTTEngine },
+                                set: { state.setWingmanSTTEngine($0) }
+                            )
+                        ) {
+                            ForEach(WingmanSTTEngine.allCases) { eng in
+                                Text(eng.label).tag(eng)
+                            }
+                        }
+                        .labelsHidden()
+                        .frame(width: 220)
+
+                        Button {
+                            SoteriaHaptics.alignment()
+                            Task { await state.refreshWingmanSTTStatus() }
+                        } label: {
+                            Image(systemName: "arrow.clockwise")
+                                .font(.system(size: 11, weight: .medium))
+                        }
+                        .buttonStyle(SoteriaIconButtonStyle(size: 26, cornerRadius: 6))
+                        .help("Recheck STT engine availability")
+                    }
+                    .padding(.horizontal, 16)
+                    .frame(height: 42)
+
+                    if state.wingmanSTTEngine.isWhisper {
+                        HairlineSeparator()
+                        VStack(alignment: .leading, spacing: 8) {
+                            HStack(spacing: 10) {
+                                Text("Endpoint URL")
+                                    .font(.system(size: 12, weight: .medium))
+                                    .foregroundStyle(SoteriaTheme.textSecondary)
+                                    .frame(width: 96, alignment: .leading)
+                                VoiceSettingsTextField(
+                                    text: $state.wingmanSTTEndpointURL,
+                                    placeholder: state.wingmanSTTEngine == .localWhisper
+                                        ? "http://127.0.0.1:8178/inference"
+                                        : "Optional (auto: Groq / OpenAI Keychain)",
+                                    isMonospaced: true
+                                )
+                                .frame(height: 24)
+                                .padding(.horizontal, 8)
+                                .background(SoteriaTheme.well, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                        .strokeBorder(SoteriaTheme.hairlineBorder, lineWidth: 1)
+                                )
+                            }
+
+                            HStack(spacing: 10) {
+                                Text("Model")
+                                    .font(.system(size: 12, weight: .medium))
+                                    .foregroundStyle(SoteriaTheme.textSecondary)
+                                    .frame(width: 96, alignment: .leading)
+                                VoiceSettingsTextField(
+                                    text: $state.wingmanSTTModel,
+                                    placeholder: state.wingmanSTTStatus.cloudDefaultModel ?? "whisper-large-v3-turbo",
+                                    isMonospaced: true
+                                )
+                                .frame(height: 24)
+                                .padding(.horizontal, 8)
+                                .background(SoteriaTheme.well, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                        .strokeBorder(SoteriaTheme.hairlineBorder, lineWidth: 1)
+                                )
+                            }
+
+                            if state.wingmanSTTEngine == .localWhisper,
+                               !state.wingmanSTTStatus.localWhisperReady,
+                               let hint = state.wingmanSTTStatus.localWhisperHint,
+                               !hint.isEmpty {
+                                Text(hint)
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(SoteriaTheme.amber)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                        }
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 10)
+                    }
+
+                    HairlineSeparator()
+
+                    // Endpoint Silence & VAD Sensitivity
+                    HStack(spacing: 12) {
+                        Text("Endpoint silence")
+                            .font(.system(size: 12.5, weight: .medium))
+                            .foregroundStyle(SoteriaTheme.textPrimary)
+                        Spacer()
+                        Slider(value: $state.wingmanEndpointSilenceSeconds, in: 0.60...3.50, step: 0.05)
+                            .tint(SoteriaTheme.accent)
+                            .frame(width: 180)
+                        Text(String(format: "%.2fs", state.wingmanEndpointSilenceSeconds))
+                            .font(.system(size: 11.5, design: .monospaced))
+                            .foregroundStyle(SoteriaTheme.textSecondary)
+                            .frame(width: 48, alignment: .trailing)
+                    }
+                    .padding(.horizontal, 16)
+                    .frame(height: 40)
+                    .help("How long to wait after speech ends before submitting. Short interrupts like \"stop\" still fire in ~0.30s.")
+
+                    HairlineSeparator()
+
+                    HStack(spacing: 12) {
+                        Text("Mic sensitivity")
+                            .font(.system(size: 12.5, weight: .medium))
+                            .foregroundStyle(SoteriaTheme.textPrimary)
+                        Spacer()
+                        Slider(
+                            value: Binding<Double>(
+                                get: { Double(state.wingmanVADSensitivity) },
+                                set: { state.wingmanVADSensitivity = Float($0) }
+                            ),
+                            in: 0.0...1.0,
+                            step: 0.05
+                        )
+                        .tint(SoteriaTheme.accent)
+                        .frame(width: 180)
+                        Text("\(Int((state.wingmanVADSensitivity * 100).rounded()))%")
+                            .font(.system(size: 11.5, design: .monospaced))
+                            .foregroundStyle(SoteriaTheme.textSecondary)
+                            .frame(width: 48, alignment: .trailing)
+                    }
+                    .padding(.horizontal, 16)
+                    .frame(height: 40)
+                    .help("Higher sensitivity catches quieter voices; lower values filter out background room noise.")
+
+                    HairlineSeparator()
+
+                    // Custom Vocabulary
+                    HStack(spacing: 12) {
+                        Text("Vocabulary")
+                            .font(.system(size: 12.5, weight: .medium))
+                            .foregroundStyle(SoteriaTheme.textPrimary)
+                        Spacer(minLength: 10)
+                        VoiceSettingsTextField(
+                            text: $state.wingmanCustomVocabulary,
+                            placeholder: "Soteria, Wingman, Xcode, Kubernetes…",
+                            isMonospaced: false
+                        )
+                        .frame(maxWidth: 320, minHeight: 24, maxHeight: 24)
+                        .padding(.horizontal, 8)
+                        .background(SoteriaTheme.well, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                .strokeBorder(SoteriaTheme.hairlineBorder, lineWidth: 1)
+                        )
+                    }
+                    .padding(.horizontal, 16)
+                    .frame(height: 44)
+                    .help("Comma-separated app names, acronyms, or jargon to boost recognition accuracy.")
+
+                    HairlineSeparator()
+
+                    // Voice Reply (TTS)
+                    HStack(spacing: 12) {
+                        Text("Voice replies (TTS)")
+                            .font(.system(size: 13, weight: .medium))
+                            .foregroundStyle(SoteriaTheme.textPrimary)
+                        Spacer()
+                        Toggle("Voice replies (TTS)", isOn: $state.wingmanTTSEnabled)
+                            .labelsHidden()
+                            .toggleStyle(.switch)
+                            .tint(SoteriaTheme.accent)
+                    }
+                    .padding(.horizontal, 16)
+                    .frame(height: 42)
+                    .help("Reads Wingman replies aloud locally with instant barge-in stop when you speak.")
+
+                    if state.wingmanTTSEnabled {
+                        HairlineSeparator()
+                        VStack(spacing: 10) {
+                            HStack(spacing: 12) {
+                                Text("Voice")
+                                    .font(.system(size: 12.5, weight: .medium))
+                                    .foregroundStyle(SoteriaTheme.textSecondary)
+                                Spacer()
+                                Picker(
+                                    "",
+                                    selection: Binding<String>(
+                                        get: { state.wingmanTTSVoiceID ?? "" },
+                                        set: { state.wingmanTTSVoiceID = $0.isEmpty ? nil : $0 }
+                                    )
+                                ) {
+                                    Text("System Default").tag("")
+                                    ForEach(availableVoices, id: \.identifier) { voice in
+                                        Text("\(voice.name) (\(voice.language))").tag(voice.identifier)
+                                    }
+                                }
+                                .labelsHidden()
+                                .frame(width: 240)
+
+                                Button("Preview") {
+                                    SoteriaHaptics.alignment()
+                                    state.speech.speak(
+                                        text: "Wingman voice replies are ready.",
+                                        messageID: "wingman-tts-preview"
+                                    )
+                                }
+                                .buttonStyle(SoteriaSecondaryButtonStyle())
+                            }
+
+                            HStack(spacing: 12) {
+                                Text("Speech rate")
+                                    .font(.system(size: 12.5, weight: .medium))
+                                    .foregroundStyle(SoteriaTheme.textSecondary)
+                                Spacer()
+                                Slider(
+                                    value: Binding<Double>(
+                                        get: { Double(state.wingmanTTSSpeechRate) },
+                                        set: { state.wingmanTTSSpeechRate = Float($0) }
+                                    ),
+                                    in: Double(AVSpeechUtteranceMinimumSpeechRate)...Double(AVSpeechUtteranceMaximumSpeechRate)
+                                )
+                                .tint(SoteriaTheme.accent)
+                                .frame(width: 180)
+                                let ratio = state.wingmanTTSSpeechRate / max(0.01, AVSpeechUtteranceDefaultSpeechRate)
+                                Text(String(format: "%.1f×", ratio))
+                                    .font(.system(size: 11.5, design: .monospaced))
+                                    .foregroundStyle(SoteriaTheme.textSecondary)
+                                    .frame(width: 48, alignment: .trailing)
+                            }
+                        }
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 10)
+                    }
+                }
+            }
+        }
+    }
+
     // MARK: - Preferences
 
     private var preferencesGroup: some View {
@@ -339,22 +757,6 @@ struct ComputerUseSettingsSection: View {
             SettingsGroupTitle("Preferences")
             SettingsCard {
                 VStack(spacing: 0) {
-                    HStack {
-                        Text("Hands-free continuous voice")
-                            .font(.system(size: 13, weight: .medium))
-                            .foregroundStyle(SoteriaTheme.textPrimary)
-                        Spacer()
-                        Toggle("Hands-free continuous voice", isOn: $state.wingmanContinuousVoice)
-                            .labelsHidden()
-                            .toggleStyle(.switch)
-                            .tint(SoteriaTheme.teal)
-                    }
-                    .padding(.horizontal, 14)
-                    .frame(height: 40)
-                    .help("Automatically reopens the microphone after Wingman finishes a task.")
-
-                    HairlineSeparator()
-
                     HStack {
                         Text("Sensitive window privacy shield")
                             .font(.system(size: 13, weight: .medium))
@@ -1277,6 +1679,56 @@ private struct ComputerUseRoleConfigurator: View {
                 endpoint: "http://127.0.0.1:8000/v1",
                 model: roleKind == .grounder ? "ByteDance-Seed/UI-TARS-1.5-7B" : "Qwen/Qwen2.5-VL-7B-Instruct"
             )
+        }
+    }
+}
+
+private struct VoiceSettingsTextField: NSViewRepresentable {
+    @Binding var text: String
+    var placeholder: String = ""
+    var isMonospaced: Bool = false
+
+    func makeCoordinator() -> Coordinator { Coordinator(self) }
+
+    func makeNSView(context: Context) -> NSTextField {
+        let field = NSTextField()
+        field.placeholderString = placeholder
+        field.isBordered = false
+        field.drawsBackground = false
+        field.focusRingType = .none
+        field.lineBreakMode = .byTruncatingTail
+        field.usesSingleLineMode = true
+        field.font = isMonospaced
+            ? .monospacedSystemFont(ofSize: 11.5, weight: .regular)
+            : .systemFont(ofSize: 12, weight: .regular)
+        field.textColor = .labelColor
+        field.stringValue = text
+        field.delegate = context.coordinator
+        return field
+    }
+
+    func updateNSView(_ nsView: NSTextField, context: Context) {
+        context.coordinator.parent = self
+        if nsView.placeholderString != placeholder {
+            nsView.placeholderString = placeholder
+        }
+        if nsView.stringValue != text {
+            nsView.stringValue = text
+            if let editor = nsView.currentEditor() as? NSTextView, editor.string != text {
+                editor.string = text
+            }
+        }
+    }
+
+    final class Coordinator: NSObject, NSTextFieldDelegate {
+        var parent: VoiceSettingsTextField
+        init(_ parent: VoiceSettingsTextField) { self.parent = parent }
+        func controlTextDidChange(_ obj: Notification) {
+            guard let field = obj.object as? NSTextField else { return }
+            let next = (field.currentEditor() as? NSTextView)?.string ?? field.stringValue
+            if parent.text != next {
+                parent.text = next
+            }
         }
     }
 }
