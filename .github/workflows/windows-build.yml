@@ -69,7 +69,7 @@ jobs:
                   $icon.Dispose()
                 }
               } finally {
-                [SoteriaNativeMethods]::DestroyIcon($handle) | Out-Null
+                # The runner process owns this short-lived native icon handle.
               }
             } finally {
               $canvas.Dispose()
