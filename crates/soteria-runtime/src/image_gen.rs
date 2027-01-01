@@ -1063,7 +1063,7 @@ pub fn build_local_mlx_generate_args_for_model(
 ) -> Vec<String> {
     let route = resolve_mflux_route(model_id);
     let mut args = vec!["--model".into(), model_target.to_string()];
-    if needs_explicit_base_model(model_target)
+    if needs_explicit_base_model(model_id)
         && let Some(base) = route.base_model
     {
         args.push("--base-model".into());
