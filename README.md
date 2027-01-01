@@ -226,7 +226,26 @@ shasum -a 256 -c SHA256SUMS
 ./bin/soteria --version
 ```
 
-> Verified on **macOS 27.2.1 arm64**. Windows support (`windows/` Tauri v2 + `windows_native.rs` + Named Pipes) includes a verified frontend build and GitHub Actions workflow ([`windows-build.yml`](.github/workflows/windows-build.yml)) for `.msi`/`.exe` installers; native Windows execution remains pending CI/hardware testing. Earlier macOS versions, Intel Macs, and Linux are unverified. Release archives carry an ad hoc signature without Apple notarization, so Gatekeeper may prompt on first launch.
+> Verified on **macOS 27.2.1 arm64**. Earlier macOS versions, Intel Macs, and Linux are unverified. Release archives carry an ad hoc signature without Apple notarization, so Gatekeeper may prompt on first launch.
+
+### 4. Windows Desktop App (`.exe` / `.msi` Preview)
+
+Windows installers are built automatically via GitHub Actions ([`windows-build.yml`](.github/workflows/windows-build.yml)) on `windows-latest`:
+
+- **Pre-built preview installers:** Open **GitHub → Actions → Windows Desktop Build**, select the latest green run on `main`, and download the **`soteria-windows-installers`** artifact (contains the NSIS `.exe` and WiX `.msi` installers).
+- **Build locally on Windows:**
+
+```powershell
+cargo build --release --bin soteria --target x86_64-pc-windows-msvc
+New-Item -ItemType Directory -Force -Path windows/src-tauri/binaries | Out-Null
+Copy-Item target/x86_64-pc-windows-msvc/release/soteria.exe windows/src-tauri/binaries/soteria-x86_64-pc-windows-msvc.exe
+cd windows
+npm install
+npm run build
+npx tauri build --target x86_64-pc-windows-msvc
+```
+
+> Windows builds (`windows/` Tauri v2 + `windows_native.rs` + Named Pipes) are not yet published on the GitHub Releases page, and live Windows desktop execution remains pending hardware/CI verification.
 
 ### 3. Build the CLI / TUI from Source
 
