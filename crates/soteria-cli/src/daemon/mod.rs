@@ -3393,7 +3393,7 @@ pub async fn run_daemon(args: DaemonArgs, fallback_config_dir: Option<PathBuf>) 
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use tokio::net::UnixStream;
