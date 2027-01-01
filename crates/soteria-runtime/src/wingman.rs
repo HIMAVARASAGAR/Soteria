@@ -3272,6 +3272,15 @@ fn execute_headless_fallback(req: WingmanActionRequest) -> Result<WingmanActionR
                 ..Default::default()
             })
         }
+        "wait" => {
+            let ms = req.ms.unwrap_or(0).min(60_000);
+            std::thread::sleep(std::time::Duration::from_millis(ms as u64));
+            Ok(WingmanActionResponse {
+                ok: true,
+                summary: format!("Waited {ms}ms"),
+                ..Default::default()
+            })
+        }
         "scroll" => {
             let x = req.x.unwrap_or(500.0);
             let y = req.y.unwrap_or(500.0);
