@@ -868,7 +868,7 @@ impl RuntimeTool for GlobTool {
                     .path()
                     .strip_prefix(&canon_ws)
                     .unwrap_or(rel_to_search);
-                Some(disp.display().to_string())
+                Some(disp.to_string_lossy().replace('\\', "/"))
             })
             .take(limit)
             .collect();
