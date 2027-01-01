@@ -6,8 +6,10 @@ use self::catalog::build_model_catalog;
 use self::diff::{DiffScope, compute_workspace_diff, compute_workspace_summary};
 use self::ipc::{
     PROTOCOL_MAJOR, PROTOCOL_MINOR, RpcNotification, RpcRequest, RpcResponse,
-    ensure_secure_socket_dir, read_json_frame, verify_peer_connection, write_json_frame,
+    ensure_secure_socket_dir, read_json_frame, write_json_frame,
 };
+#[cfg(unix)]
+use self::ipc::verify_peer_connection;
 use anyhow::{Context, Result};
 use clap::Args as ClapArgs;
 use serde_json::{Value, json};
