@@ -4,16 +4,15 @@
 
 # S O T E R I A
 
-**Agentic coding, native desktop control, and deterministic security — in one unified Rust + SwiftUI + Tauri workspace.**
+**A native macOS coding workspace, live desktop coworker, and deterministic security workbench — powered by Rust.**
 
-A provider-independent Rust core paired with a native macOS SwiftUI desktop app (`Soteria.app`), an in-progress Windows Tauri v2 desktop app (`windows/`), a floating desktop coworker (**Wingman**), and a fast Ratatui terminal interface — built with explicit execution boundaries.
+Soteria is an early-stage, source-first project. Its primary desktop experience is a native SwiftUI macOS app backed by a local Rust runtime. **Wingman** adds a separate, live desktop mode for screen-aware assistance and guarded interaction. A Ratatui terminal interface and an experimental Windows client are also part of the workspace.
 
 <br>
 
 [![Rust](https://img.shields.io/badge/Rust-2024-CEC5E5?style=flat-square&logo=rust&logoColor=white&labelColor=191921)](https://www.rust-lang.org/)
 [![macOS SwiftUI](https://img.shields.io/badge/macOS-SwiftUI_App-CEC5E5?style=flat-square&logo=apple&logoColor=white&labelColor=191921)](macos/SoteriaApp)
 [![Workspace](https://img.shields.io/badge/workspace-9_crates-CEC5E5?style=flat-square&labelColor=191921)](#architecture)
-[![Version](https://img.shields.io/badge/release-v0.19.0--beta.4-E3BD83?style=flat-square&labelColor=191921)](Cargo.toml)
 
 [![Stars](https://img.shields.io/github/stars/HIMAVARASAGAR/Soteria?style=flat-square&color=CEC5E5&labelColor=191921&logo=github)](https://github.com/HIMAVARASAGAR/Soteria/stargazers)
 [![Forks](https://img.shields.io/github/forks/HIMAVARASAGAR/Soteria?style=flat-square&color=CEC5E5&labelColor=191921&logo=github)](https://github.com/HIMAVARASAGAR/Soteria/forks)
@@ -193,9 +192,9 @@ This is a conceptual view of the execution boundaries, not a formal certificatio
 
 ## Quick Start
 
-### 1. Build & Run the Native macOS App (`Soteria.app`)
+### Build the native macOS app from source
 
-Requires **Apple Silicon macOS**, a Rust toolchain supporting **Edition 2024**, and **Xcode / Swift Command Line Tools**.
+Soteria's primary desktop target is **Apple Silicon macOS**. You need a recent macOS release, Xcode Command Line Tools (including Swift), and a Rust toolchain that supports Edition 2024.
 
 ```sh
 git clone https://github.com/HIMAVARASAGAR/Soteria.git
@@ -204,67 +203,26 @@ cd Soteria
 open /Applications/Soteria.app
 ```
 
-`build-macos-app.sh` compiles the release `soteria` Rust binary, builds the SwiftUI `SoteriaApp` bundle, embeds `soteria` inside `Soteria.app`, signs the bundle (using your Apple Development identity if available so macOS Screen Recording & Accessibility permissions persist across rebuilds), and installs it to `/Applications/Soteria.app`.
+The build script compiles the Rust runtime, builds the SwiftUI app, embeds the native `soteria` executable, and installs the resulting app bundle at `/Applications/Soteria.app`. The script handles local signing when a suitable Apple Development identity is available.
 
-### 2. Install the Native CLI Beta (macOS arm64)
+On first launch, macOS may ask for Screen Recording and Accessibility permissions. Grant only the permissions needed for the desktop features you intend to use.
 
-Use arm64 `npm` on Apple Silicon — the package ships the compiled Rust executable with no install scripts or Node.js/Bun runtime dependency:
+### Development build: Rust CLI and TUI
 
-```sh
-npm install -g @himavarasagar/soteria@0.19.0-beta.4
-soteria --version
-soteria --trust-read-only
-```
-
-For a standalone archive install, download the [macOS arm64 archive and `SHA256SUMS`](https://github.com/HIMAVARASAGAR/Soteria/releases/tag/v0.19.0-beta.4) into the same directory:
+The CLI and Ratatui TUI can also be built directly from the workspace:
 
 ```sh
-grep 'darwin-arm64.tar.gz$' SHA256SUMS | shasum -a 256 -c -
-tar -xzf soteria-v0.19.0-beta.4-darwin-arm64.tar.gz
-cd soteria-v0.19.0-beta.4-darwin-arm64
-shasum -a 256 -c SHA256SUMS
-./bin/soteria --version
-```
-
-> Verified on **macOS 27.2.1 arm64**. Earlier macOS versions, Intel Macs, and Linux are unverified. Release archives carry an ad hoc signature without Apple notarization, so Gatekeeper may prompt on first launch.
-
-### 4. Windows Desktop App (`.exe` / `.msi` Preview)
-
-Windows installers are built automatically via GitHub Actions ([`windows-build.yml`](.github/workflows/windows-build.yml)) on `windows-latest`:
-
-- **Pre-built preview installers:** Open **GitHub → Actions → Windows Desktop Build**, select the latest green run on `main`, and download the **`soteria-windows-installers`** artifact (contains the NSIS `.exe` and WiX `.msi` installers).
-- **Build locally on Windows:**
-
-```powershell
-cargo build --release --bin soteria --target x86_64-pc-windows-msvc
-New-Item -ItemType Directory -Force -Path windows/src-tauri/binaries | Out-Null
-Copy-Item target/x86_64-pc-windows-msvc/release/soteria.exe windows/src-tauri/binaries/soteria-x86_64-pc-windows-msvc.exe
-cd windows
-npm install
-npm run build
-npx tauri build --target x86_64-pc-windows-msvc
-```
-
-> Windows builds (`windows/` Tauri v2 + `windows_native.rs` + Named Pipes) are not yet published on the GitHub Releases page, and live Windows desktop execution remains pending hardware/CI verification.
-
-### 3. Build the CLI / TUI from Source
-
-```sh
-git clone https://github.com/HIMAVARASAGAR/Soteria.git
-cd Soteria
 cargo build --locked --release -p soteria-cli
 ./target/release/soteria
 ```
 
-Open `/provider` in the TUI (or **Settings → Providers** in `Soteria.app`) to configure a model provider. Keep API keys in local provider configuration or environment variables — never commit credentials.
+Configure a model provider in **Settings → Providers** in the macOS app or through the TUI's provider view. Keep credentials in local configuration or environment variables; never commit them.
 
-Start in explicit read-only mode when inspecting an unfamiliar repository:
+### Current platform status
 
-```sh
-./target/release/soteria --trust-read-only
-./target/release/soteria capabilities
-./target/release/soteria scan --help
-```
+- **macOS:** Native SwiftUI app and Wingman live desktop mode are the primary development targets.
+- **Windows:** The Tauri client is experimental; desktop execution and packaging still require broader verification.
+- **Coding mode:** Early WIP. Results are most reliable when you explicitly attach or select the workspace folder you want Soteria to work in.
 
 ---
 
@@ -348,7 +306,7 @@ See [the release guide](RELEASING.md) for locked builds, archive verification, a
 
 Use Soteria only on systems and repositories that you own or are explicitly authorized to inspect. Treat model-generated commands and untrusted web or UI content as data requiring validation. Enable desktop control only for intended workflows, review each permission request, and avoid exposing sensitive credentials.
 
-Do not publish API keys, provider configuration secrets, personal session exports, or raw desktop screenshots. Report security-sensitive issues privately to the maintainer through the [contact page](https://himavarasagar.link/contact).
+Do not publish API keys, provider configuration secrets, personal session exports, or raw desktop screenshots. Report security-sensitive issues privately rather than posting exploit details in a public issue.
 
 ---
 
@@ -382,6 +340,6 @@ See the [scoped MIT license](LICENSE) for first-party Rust and [historical PolyF
 
 **Soteria** · Built by [Himavara Sagar](https://github.com/HIMAVARASAGAR)
 
-[Website](https://himavarasagar.link) · [Report an issue](https://github.com/HIMAVARASAGAR/Soteria/issues) · [Star the project](https://github.com/HIMAVARASAGAR/Soteria)
+[Report an issue](https://github.com/HIMAVARASAGAR/Soteria/issues) · [Star the project](https://github.com/HIMAVARASAGAR/Soteria)
 
 </div>
