@@ -147,7 +147,7 @@ impl RepositoryIndex {
                 let Ok(rel_p) = path.strip_prefix(&self.root_dir) else {
                     continue;
                 };
-                let rel = rel_p.to_string_lossy().replace('\\\\', "/");
+                let rel = rel_p.to_string_lossy().replace('\\', "/");
                 seen.insert(rel.clone());
                 if self.index_single(&path, &rel) {
                     reindexed += 1;
