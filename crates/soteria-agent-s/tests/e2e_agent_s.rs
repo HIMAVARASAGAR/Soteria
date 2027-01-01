@@ -83,11 +83,11 @@ impl ProviderAdapter for ScriptedVisionProvider {
             }
         } else if sys.contains("code execution summarizer") {
             "Executed Python script and printed hello.".to_string()
-        } else if sys.contains("reflect on the trajectory") {
+        } else if sys.contains("Trajectory Reflection Agent") {
             "Case 2. Continue proceeding as planned.".to_string()
-        } else if sys.contains("BEFORE") && sys.contains("AFTER") {
+        } else if sys.contains("You compare BEFORE") {
             "<thoughts>Observed red click circle and updated state.</thoughts>\n<answer>- Clicked target button</answer>".to_string()
-        } else if sys.contains("impartial evaluator") {
+        } else if sys.contains("impartial trajectory evaluator") {
             "<thoughts>Trajectory 2 completed the goal cleanly.</thoughts>\n<answer>2</answer>"
                 .to_string()
         } else if last_text.contains("Your previous response was not formatted correctly") {
@@ -285,7 +285,7 @@ async fn agent_s3_rejects_premature_done_and_streams_progress() {
                     _ => None,
                 })
                 .unwrap_or("");
-            let reply = if sys.contains("reflect on the trajectory") {
+            let reply = if sys.contains("Trajectory Reflection Agent") {
                 "Case 2. Continue proceeding as planned.".to_string()
             } else {
                 let mut n = self.calls.lock().unwrap();
@@ -406,7 +406,7 @@ async fn agent_s3_rejects_done_when_reflection_reports_deviation_and_propagates_
                 .unwrap_or("");
             let reply = {
                 let mut s = self.step.lock().unwrap();
-                if sys.contains("reflect on the trajectory") {
+                if sys.contains("Trajectory Reflection Agent") {
                     if last_text.contains("agent.open") {
                         "The agent landed on a GitHub page instead of Google search results. Not yet complete.".into()
                     } else {
