@@ -53,7 +53,7 @@ fn profiles_activate_edit_restore_and_remove_independently() {
         Ok(Some(None))
     ));
     assert_eq!(db2.profiles().unwrap(), [beta]);
-    drop((resumed, rt2, db2, second, session, rt, db));
+    drop((fresh, resumed, rt2, db2, second, session, rt, db));
     std::fs::remove_dir_all(root).unwrap();
 }
 
