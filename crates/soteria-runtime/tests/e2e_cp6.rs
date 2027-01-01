@@ -210,9 +210,10 @@ for line in sys.stdin:
 #[tokio::test]
 async fn cp6_mcp_stdio_spawn_rejects_missing_windows_sandbox() {
     let ws = TempDirGuard::new("stdio-workspace");
-    let err = StdioMcpClient::spawn(&ws.0, "python", &[], &HashMap::new())
-        .await
-        .expect_err("stdio MCP must not launch without a supported sandbox");
+    let err = match StdioMcpClient::spawn(&ws.0, "python", &[], &HashMap::new()).await {
+        Ok(_) => panic!("stdio MCP must not launch without a supported sandbox"),
+        Err(err) => err,
+    };
     assert!(
         err.contains("MCP sandbox unavailable: A supported process sandbox is required"),
         "unexpected sandbox error: {err}"
