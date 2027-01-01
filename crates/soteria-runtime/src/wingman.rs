@@ -3245,7 +3245,7 @@ fn execute_headless_fallback(req: WingmanActionRequest) -> Result<WingmanActionR
         }
         "type_text" => {
             let text = req.text.as_deref().unwrap_or("");
-            let enter = req.press_enter.unwrap_or(false);
+            let enter = req.submit.unwrap_or(false);
             windows_native::type_text(text, enter)?;
             Ok(WingmanActionResponse {
                 ok: true,
@@ -3275,8 +3275,8 @@ fn execute_headless_fallback(req: WingmanActionRequest) -> Result<WingmanActionR
         "scroll" => {
             let x = req.x.unwrap_or(500.0);
             let y = req.y.unwrap_or(500.0);
-            let dx = req.dx.unwrap_or(0.0).round() as i32;
-            let dy = req.dy.unwrap_or(0.0).round() as i32;
+            let dx = req.dx.unwrap_or(0);
+            let dy = req.dy.unwrap_or(0);
             windows_native::scroll(x, y, dx, dy)?;
             Ok(WingmanActionResponse {
                 ok: true,
