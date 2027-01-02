@@ -1,0 +1,99 @@
+name: macOS DMG Release
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Existing GitHub release tag to attach the DMG to (leave empty to build only)"
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: macos-dmg-${{ github.event.release.tag_name || inputs.release_tag || github.run_id }}
+  cancel-in-progress: false
+
+jobs:
+  build-macos-dmg:
+    name: Build macOS Apple Silicon DMG
+    runs-on: macos-15
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin
+
+      - name: Verify runner architecture
+        run: |
+          test "$(uname -sm)" = "Darwin arm64"
+          xcodebuild -version
+          swift --version
+          rustc --version
+          cargo --version
+
+      - name: Build the unified macOS app
+        env:
+          INSTALL_TO_APPLICATIONS: "0"
+          SKIP_CLI_LINK: "1"
+          SOTERIA_CODESIGN_IDENTITY: "-"
+        run: ./scripts/build-macos-app.sh
+
+      - name: Package DMG
+        id: package
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          APP_PATH="$PWD/target/macos/Soteria.app"
+          DIST_DIR="$PWD/target/dist"
+          VERSION=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP_PATH/Contents/Info.plist")
+          DMG_NAME="Soteria-${VERSION}-macOS-arm64.dmg"
+          STAGING_DIR="$(mktemp -d)"
+
+          test -d "$APP_PATH/Contents/SharedSupport/bin"
+          test -x "$APP_PATH/Contents/MacOS/Soteria"
+          test -x "$APP_PATH/Contents/SharedSupport/bin/soteria"
+          "$APP_PATH/Contents/SharedSupport/bin/soteria" --version
+          "$APP_PATH/Contents/MacOS/Soteria" --version
+
+          mkdir -p "$DIST_DIR"
+          ditto "$APP_PATH" "$STAGING_DIR/Soteria.app"
+          ln -s /Applications "$STAGING_DIR/Applications"
+          hdiutil create \
+            -volname "Soteria" \
+            -srcfolder "$STAGING_DIR" \
+            -ov \
+            -format UDZO \
+            "$DIST_DIR/$DMG_NAME"
+
+          hdiutil verify "$DIST_DIR/$DMG_NAME"
+          echo "dmg_path=$DIST_DIR/$DMG_NAME" >> "$GITHUB_OUTPUT"
+          echo "dmg_name=$DMG_NAME" >> "$GITHUB_OUTPUT"
+
+      - name: Upload DMG as workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: soteria-macos-arm64-dmg
+          path: ${{ steps.package.outputs.dmg_path }}
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Attach DMG to GitHub Release
+        if: ${{ github.event_name == 'release' || inputs.release_tag != '' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.event.release.tag_name || inputs.release_tag }}
+          DMG_PATH: ${{ steps.package.outputs.dmg_path }}
+        run: |
+          set -euo pipefail
+          test -n "$RELEASE_TAG"
+          gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null
+          gh release upload "$RELEASE_TAG" "$DMG_PATH" --repo "$GITHUB_REPOSITORY" --clobber
+          echo "Attached $(basename "$DMG_PATH") to $GITHUB_REPOSITORY/releases/tag/$RELEASE_TAG"
